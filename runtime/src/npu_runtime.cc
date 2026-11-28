@@ -489,7 +489,8 @@ struct NpuRuntime::Impl {
           kernel_package.json_path, options.npu_core_count,
           peer_link, options.batch_get_token_bytes,
           options.aicpu_batch_get_mode, config.peer_local_eid,
-          options.allocation_mode == AllocationMode::kAppendOnly});
+          options.allocation_mode == AllocationMode::kAppendOnly,
+          /*enable_async_batch_put=*/backend == detail::RuntimeBackend::kUrmaAicpuGather});
 #else
       throw std::invalid_argument("AICPU UMDK support was not built");
 #endif

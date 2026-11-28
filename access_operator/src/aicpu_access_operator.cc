@@ -12,7 +12,7 @@ struct UmdkAccessOperator::Impl {
       : valid_mode(config.batch_get_mode == "gather_read" ||
                    config.batch_get_mode == "cpu_push_scatter"),
         slot_sized_staging(config.slot_sized_staging),
-        gather_read(config.batch_get_mode == "gather_read"),
+        async_batch_put(config.enable_async_batch_put && config.batch_get_mode == "gather_read"),
         session({config.kernel_json, config.workers,
                  config.peer_link, config.local_eid}),
         get(session, config.token_bytes),
@@ -27,7 +27,7 @@ struct UmdkAccessOperator::Impl {
   }
   bool valid_mode;
   bool slot_sized_staging;
-  bool gather_read;
+  const bool async_batch_put;
   aicpu_urma::UmdkSession session;
   aicpu_urma::BatchGetTransport get;
   aicpu_urma::BatchPutTransport put;
@@ -113,7 +113,7 @@ Status UmdkAccessOperator::ExecuteBatchPut(const BatchPutExecRequest& exec) {
   if (!drained.ok()) return drained;
   return impl_->put.Execute(impl_->region, exec);
 }
-bool UmdkAccessOperator::SupportsAsyncBatchPut() const { return impl_->gather_read; }
+bool UmdkAccessOperator::SupportsAsyncBatchPut() const { return impl_->async_batch_put; }
 Status UmdkAccessOperator::SubmitBatchPut(const BatchPutExecRequest& exec, bool* in_flight) {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   if (!impl_->initialized) return Status::NotInitialized("AICPU operator is not initialized");

@@ -10,6 +10,7 @@ struct UmdkAccessOperatorConfig {
   std::string batch_get_mode{"gather_read"};
   std::array<std::uint8_t, 16> local_eid{};
   bool slot_sized_staging{false};
+  bool enable_async_batch_put{true};
 };
 // Runtime adapter for the AICPU demos. gather_read and BatchPut share UMDK;
 // cpu_push_scatter owns an independent Host-side direct HCCP target.
