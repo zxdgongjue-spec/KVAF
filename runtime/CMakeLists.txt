@@ -176,3 +176,23 @@ if(KVAF_BUILD_REMOTE_CPU_SERVICE)
     set_property(TARGET kvaf_cpu_service APPEND PROPERTY BUILD_RPATH "${KVAF_URMA_LIBRARY_DIR}")
   endif()
 endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(write_probe_dir "${PROJECT_SOURCE_DIR}/tests/diagnostics")
+  if(KVAF_BUILD_REMOTE_CPU_SERVICE AND KVAF_CPU_ENABLE_URMA)
+    add_executable(kvaf_hbm_write_probe_sender "${write_probe_dir}/cpu_hbm_write_sender.cc")
+    target_include_directories(kvaf_hbm_write_probe_sender PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/src" "${KVAF_URMA_INCLUDE_DIR}")
+    target_link_libraries(kvaf_hbm_write_probe_sender PRIVATE
+      kvaf_cpu_runtime kvaf_offload_control "${KVAF_URMA_LIBRARY}" ${CMAKE_DL_LIBS})
+    set_property(TARGET kvaf_hbm_write_probe_sender APPEND PROPERTY BUILD_RPATH "${KVAF_URMA_LIBRARY_DIR}")
+  endif()
+  if(KVAF_ENABLE_AIV_BATCH_GET)
+    add_executable(kvaf_hbm_write_probe_target "${write_probe_dir}/cpu_hbm_write_target.cc")
+    target_include_directories(kvaf_hbm_write_probe_target PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src" "${ASCEND_CANN_PACKAGE_PATH}/include")
+    target_link_directories(kvaf_hbm_write_probe_target PRIVATE "${ASCEND_CANN_PACKAGE_PATH}/lib64")
+    target_link_libraries(kvaf_hbm_write_probe_target PRIVATE
+      kvaf_offload_control kvaf_peer_link kvaf_direct_hccp_session ascendcl)
+  endif()
+endif()

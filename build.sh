@@ -156,7 +156,7 @@ build_cpu() {
     -DKVAF_ENABLE_AICPU_URMA=OFF \
     -DKVAF_URMA_ROOT="$umdk_root" \
     -DKVAF_URMA_LIBRARY="$urma_library"
-  cmake --build "$build_dir" --config "$build_type" --target kvaf_cpu_service --parallel "$jobs"
+  cmake --build "$build_dir" --config "$build_type" --target kvaf_cpu_service kvaf_hbm_write_probe_sender --parallel "$jobs"
   echo "[KVAF_BUILD] CPU service: $build_dir/runtime/kvaf_cpu_service"
 }
 

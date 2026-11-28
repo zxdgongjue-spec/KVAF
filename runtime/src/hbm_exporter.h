@@ -58,8 +58,10 @@ class Exporter {
   p::ConnectionDesc connection{};
   ~Exporter() { if (!Close().ok()) std::fprintf(stderr, "OFFLOAD: quarantined HBM export\n"); }
   Status Open(const ConstBufferView& input, const std::string& eid, const p::ConnectionDesc& cpu,
-              bool npu_peer = false) {
+              bool npu_peer = false, std::uint32_t scatter_jettys = 0) {
     std::uint32_t physical{};
+    if (scatter_jettys > channels_.size() || (scatter_jettys && npu_peer))
+      return Status::InvalidArgument("invalid Scatter target Jetty count");
     if (!cpu.token) return Error("CPU Allocate omitted region token; rebuild both Offload peers");
     if (!ParseEid(eid, connection.eid)) return Status::InvalidArgument("npu_eid must contain 32 hex digits");
     if (!h::LoadDirectHccp(&api_)) return Error("load Direct HCCP API");
@@ -98,10 +100,13 @@ class Exporter {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     // Query CTP before creating the target channels, as in the reference.
-    for (std::size_t index = 0; index < channels_.size(); ++index) {
+    const auto channel_count = scatter_jettys ? scatter_jettys : channels_.size();
+    for (std::size_t index = 0; index < channel_count; ++index) {
       auto& channel = channels_[index];
       channel = std::make_unique<h::TargetChannel>(api_, context_);
-      const auto status = channel->Initialize(token_, descriptor.token, 1024, 1024, 16384);
+      const auto status = scatter_jettys && index == 0
+          ? channel->InitializeAiv(token_, descriptor.token, 1024, 16384)
+          : channel->Initialize(token_, descriptor.token, 1024, 1024, 16384);
       if (!status.ok()) return status;
       const auto& key = channel->jetty_info().key;
       if (key.size != 32) return Error("unsupported NPU Jetty ABI");
@@ -110,8 +115,9 @@ class Exporter {
     }
     std::fprintf(stderr, "[KVAF_NPU] %s commit=8bc5a2a endpoint_layout=%u jettys=%u "
         "physical=%u npu_eid=%s cpu_eid=%s hbm_flags=0x%x psn=%u\n",
-        npu_peer ? "HBM_READ_EXPORT" : "CPU_PULL_REFERENCE",
-        p::kEndpointVersion, p::kChannelCount, physical, EidHex(connection.eid).c_str(), EidHex(cpu.eid).c_str(),
+        scatter_jettys ? "HBM_WRITE_PROBE_EXPORT" : npu_peer ? "HBM_READ_EXPORT" : "CPU_PULL_REFERENCE",
+        p::kEndpointVersion, static_cast<unsigned>(channel_count), physical,
+        EidHex(connection.eid).c_str(), EidHex(cpu.eid).c_str(),
         h::MemRegFlags(true), connection.psn);
     return Status::OK();
   }
@@ -128,13 +134,14 @@ class Exporter {
     if (status.ok()) *out = memory.descriptor;
     return status;
   }
-  Status Bind(const p::ConnectionDesc& cpu) {
+  Status Bind(const p::ConnectionDesc& cpu, const char* role = "cpu_pull") {
     if (cpu.token != descriptor.token) return Error("CPU Jetty token differs from allocated region token");
     if (cpu.key_bytes != 28 || !cpu.tp || !cpu.psn) return Error("invalid CPU initiator");
     for (std::size_t index = 0; index < channels_.size(); ++index) {
+      if (!channels_[index]) break;
       h::QpImportInfoT info{};
       if (!h::ImportPeerJetty(api_, context_, cpu.key[index], cpu.key_bytes,
-          cpu.token, connection.tp, cpu.tp, connection.psn, cpu.psn, "cpu_pull",
+          cpu.token, connection.tp, cpu.tp, connection.psn, cpu.psn, role,
           &info, channels_[index]->peer_jetty_output())) return Error("import CPU initiator");
     }
     return Status::OK();
