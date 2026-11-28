@@ -39,6 +39,14 @@ class AccessOperator {
   // Called before Runtime unlocks slots referenced by this handle.
   virtual Status WaitForAccessTable(AccessTableHandle) { return Status::OK(); }
   virtual Status ExecuteBatchPut(const BatchPutExecRequest& request) = 0;
+  virtual bool SupportsAsyncBatchPut() const { return false; }
+  // Set in_flight even on error if device access cannot yet be ruled out.
+  virtual Status SubmitBatchPut(const BatchPutExecRequest&, bool*) {
+    return Status::NotImplemented("split BatchPut is not supported by this operator");
+  }
+  virtual Status FinishBatchPut(BatchPutProfile*) {
+    return Status::NotImplemented("split BatchPut is not supported by this operator");
+  }
 
   virtual Status ExecuteBatchGetRanges(const BatchGetRangesExecRequest&) {
     return Status::NotImplemented("range Get is not implemented by this backend");

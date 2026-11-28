@@ -385,11 +385,7 @@ class NpuPythonRuntime final {
     if (!Initialized()) {
       throw std::runtime_error("Runtime has not been initialized");
     }
-    CopyPrepareKeysInto(keys, &batch_put_request_.keys);
-    CopyCpuUint64SequenceInto(input_offsets, "BatchPut input_offsets",
-                              &batch_put_request_.input_offsets);
-    CopyCpuUint64SequenceInto(lengths, "BatchPut lengths",
-                              &batch_put_request_.lengths);
+    CopyPutLayout(keys, input_offsets, lengths, batch_put_request_);
     if (batch_put_request_.keys.empty() ||
         batch_put_request_.keys.size() !=
             batch_put_request_.input_offsets.size() ||
@@ -403,11 +399,64 @@ class NpuPythonRuntime final {
         ConstBufferView{source_view.data, source_view.bytes, DeviceKind::kNpu};
     BatchPutExecutionOptions execution{acl_stream};
     if (hbm_region.is_none()) {
-      execution.hbm_owner = AcquireHbmOwner(source, source_view, &execution.hbm_storage);
+      execution.hbm_owner = AcquireHbmOwner(source, source_view, &execution.hbm_storage,
+                                             !SupportsAsyncBatchPut());
     } else {
       execution.hbm_region = ResolveHbmRegion(hbm_region);
     }
     ThrowIfError(native_->core().BatchPut(batch_put_request_, std::move(execution)));
+  }
+
+  bool SupportsAsyncBatchPut() const {
+    return Initialized() && native_->core().supports_async_batch_put();
+  }
+
+  std::uint64_t PreparePut(const py::object& keys, const py::object& offsets,
+                           const py::object& lengths, bool profile) {
+    if (!Initialized()) throw std::runtime_error("Runtime has not been initialized");
+    BatchPutRequest request;
+    CopyPutLayout(keys, offsets, lengths, request);
+    std::uint64_t handle = 0;
+    ThrowIfError(native_->core().PrepareBatchPut(std::move(request), &handle, profile));
+    return handle;
+  }
+
+  void SubmitPut(std::uint64_t handle, const py::object& source, const py::object& stream) {
+    if (!Initialized()) throw std::runtime_error("Runtime has not been initialized");
+    const auto view = GetNpuTensorView(source, "BatchPut source");
+    BatchPutExecutionOptions execution{ResolveStream(stream)};
+    execution.hbm_owner = AcquireHbmOwner(source, view, &execution.hbm_storage, false);
+    if (!execution.hbm_owner) throw py::value_error("submit_put requires stable NPU Tensor storage");
+    ThrowIfError(native_->core().SubmitBatchPut(
+        handle, {view.data, view.bytes, DeviceKind::kNpu}, std::move(execution)));
+  }
+
+  py::object FinishPut(std::uint64_t handle) {
+    if (!Initialized()) throw std::runtime_error("Runtime has not been initialized");
+    BatchPutProfile profile;
+    ThrowIfError(native_->core().FinishBatchPut(handle, &profile));
+    if (!profile.enabled) return py::none();
+    py::dict fields;
+    fields["prepare_us"] = profile.prepare_ns / 1000.0;
+    fields["submit_us"] = profile.submit_ns / 1000.0;
+    fields["wait_prev_get_us"] = profile.wait_prev_get_ns / 1000.0;
+    fields["ensure_hbm_us"] = profile.ensure_hbm_ns / 1000.0;
+    fields["descriptor_prepare_us"] = profile.descriptor_prepare_ns / 1000.0;
+    fields["descriptor_upload_us"] = profile.descriptor_upload_ns / 1000.0;
+    fields["enqueue_us"] = profile.enqueue_ns / 1000.0;
+    fields["stream_wait_us"] = profile.wait_ns / 1000.0;
+    fields["status_read_us"] = profile.status_read_ns / 1000.0;
+    fields["commit_us"] = profile.commit_ns / 1000.0;
+    if (profile.device_timed) fields["device_write_us"] = profile.device_write_ns / 1000.0;
+    return fields;
+  }
+
+  bool AbortPut(std::uint64_t handle) {
+    if (!Initialized()) throw std::runtime_error("Runtime has not been initialized");
+    const auto status = native_->core().AbortBatchPut(handle);
+    if (status.code() == StatusCode::kBusy) return false;
+    ThrowIfError(status);
+    return true;
   }
 
   PythonHbmRegion RegisterHbm(const py::object& tensor) {
@@ -655,6 +704,13 @@ class NpuPythonRuntime final {
   }
 
  private:
+  void CopyPutLayout(const py::object& keys, const py::object& offsets,
+                     const py::object& lengths, BatchPutRequest& request) {
+    CopyPrepareKeysInto(keys, &request.keys);
+    CopyCpuUint64SequenceInto(offsets, "BatchPut input_offsets", &request.input_offsets);
+    CopyCpuUint64SequenceInto(lengths, "BatchPut lengths", &request.lengths);
+  }
+
   std::shared_ptr<HbmRegion> ResolveHbmRegion(const py::object& object) const {
     if (!py::isinstance<PythonHbmRegion>(object)) {
       throw py::type_error("hbm_region must be a kvaf.HbmRegion returned by this Runtime");
@@ -860,6 +916,16 @@ void BindNpuPythonRuntime(py::module_& module) {
            "with one entry per key; "
            "stream=None uses torch.npu.current_stream(). An optional hbm_region reuses "
            "an explicitly registered source allocation.")
+      .def_property_readonly("supports_async_batch_put", &NpuPythonRuntime::SupportsAsyncBatchPut)
+      .def("prepare_put", &NpuPythonRuntime::PreparePut, py::arg("keys"),
+           py::arg("input_offsets"), py::arg("lengths"), py::kw_only(), py::arg("profile") = false,
+           "Reserve DDR for an AICPU GatherRead write.")
+      .def("submit_put", &NpuPythonRuntime::SubmitPut, py::arg("handle"), py::arg("source"),
+           py::arg("stream") = py::none(), "Enqueue the prepared write and retain its source storage.")
+      .def("finish_put", &NpuPythonRuntime::FinishPut, py::arg("handle"),
+           "Wait for the submitted write and commit its keys. Return timings in microseconds if requested.")
+      .def("abort_put", &NpuPythonRuntime::AbortPut, py::arg("handle"),
+           "Cancel a reservation. Returns False while device access may still be in flight.")
       .def("prepare_access_table", &NpuPythonRuntime::PrepareAccessTable,
            py::arg("keys"))
       .def("access_table_view", &NpuPythonRuntime::AccessTableView,

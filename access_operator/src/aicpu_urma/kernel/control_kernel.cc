@@ -44,10 +44,17 @@ extern "C" __attribute__((visibility("default"))) std::uint32_t KvafAicpuUmdkCon
       case UmdkControlOp::kRegisterBuffer:
         RegisterBuffer(*args, status);
         break;
-      case UmdkControlOp::kWrite:
+      case UmdkControlOp::kWrite: {
+        const bool timing = args->timing_request == kUmdkPutTimingMagic;
+        const auto start = timing ? NowNs() : 0;
         TransferControl(true, reinterpret_cast<const UmdkTransfer*>(args->transfer_spans),
                         args->transfer_count, status);
+        if (timing) {
+          status.timing_magic = kUmdkPutTimingMagic;
+          status.timing_ns[0] = NowNs() - start;
+        }
         break;
+      }
       case UmdkControlOp::kDestroy:
         Cleanup(status);
         break;

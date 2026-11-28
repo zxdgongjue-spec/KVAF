@@ -7,6 +7,7 @@ namespace kvaf::aicpu_urma {
 
 constexpr std::uint64_t kUmdkControlMagic = 0x4b564146554d444bULL;
 constexpr std::uint32_t kUmdkHbmTimingMagic = 0x4d525431U;
+constexpr std::uint32_t kUmdkPutTimingMagic = 0x50555431U;
 // Setup slot for the control queue; data worker indices remain 0..7.
 constexpr std::uint32_t kUmdkControlQueueIndex = 8;
 enum class UmdkControlOp : std::uint32_t {
@@ -41,7 +42,7 @@ struct UmdkControlArgs {
   std::uint32_t transfer_count;
   // Selected by NpuRuntime; device/index are resolved internally from this EID.
   std::uint8_t local_eid[16];
-  std::uint32_t hbm_timing;
+  std::uint32_t timing_request;
 };
 
 struct alignas(64) UmdkControlStatus {
@@ -50,12 +51,14 @@ struct alignas(64) UmdkControlStatus {
   std::uint32_t key_bytes;
   std::uint8_t eid[16], key[32];
   char stage[64], detail[256];
-  std::uint64_t hbm_timing_magic, token_alloc_ns, segment_register_ns;
+  std::uint64_t timing_magic;
+  // Token/segment durations for HBM registration, WRITE duration in [0] for Put.
+  std::uint64_t timing_ns[2];
 };
 
 // The optional timing fields occupy the previous trailing padding.
-static_assert(offsetof(UmdkControlArgs, hbm_timing) == 676 && sizeof(UmdkControlArgs) == 680);
-static_assert(offsetof(UmdkControlStatus, hbm_timing_magic) == 424 && sizeof(UmdkControlStatus) == 448);
+static_assert(offsetof(UmdkControlArgs, timing_request) == 676 && sizeof(UmdkControlArgs) == 680);
+static_assert(offsetof(UmdkControlStatus, timing_magic) == 424 && sizeof(UmdkControlStatus) == 448);
 
 struct UmdkContext {
   std::uint64_t session{0U}, owner_pid{0U};

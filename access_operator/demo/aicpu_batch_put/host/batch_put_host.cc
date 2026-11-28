@@ -14,6 +14,13 @@ Status BatchPutTransport::Shutdown() {
   return Status::OK();
 }
 Status BatchPutTransport::Execute(const RemoteRegionDesc& region, const BatchPutExecRequest& exec) {
+  bool in_flight = false;
+  auto submitted = Submit(region, exec, &in_flight);
+  return submitted.ok() ? session_.FinishWrite() : submitted;
+}
+
+Status BatchPutTransport::Submit(const RemoteRegionDesc& region, const BatchPutExecRequest& exec,
+                                 bool* in_flight) {
   if (!exec.request || !exec.put_desc || !exec.execution.stream)
     return Status::InvalidArgument(
         "UMDK BatchPut requires initialized operator, input, destination and stream");
@@ -23,10 +30,21 @@ Status BatchPutTransport::Execute(const RemoteRegionDesc& region, const BatchPut
       request.keys.size() != request.lengths.size() ||
       request.keys.size() != exec.put_desc->entries.size())
     return Status::InvalidArgument("invalid BatchPut layout");
+  const auto stream = static_cast<aclrtStream>(exec.execution.stream);
+  aclmdlRICaptureStatus capture = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+  aclmdlRI graph = nullptr;
+  if (aclmdlRICaptureGetInfo(stream, &capture, &graph) != ACL_SUCCESS)
+    return Status::Internal("cannot query BatchPut stream capture state");
+  if (capture != ACL_MODEL_RI_CAPTURE_STATUS_NONE)
+    return Status::NotImplemented("AICPU BatchPut requires eager execution");
+  auto* profile = exec.execution.profile;
+  auto start = profile ? BatchGetProfileNowNs() : 0;
   auto ready =
       session_.Ensure(region.base, const_cast<void*>(request.input.data), request.input.bytes,
                       "put_source");
+  if (profile) profile->ensure_hbm_ns = BatchGetProfileNowNs() - start;
   if (!ready.ok()) return ready;
+  start = profile ? BatchGetProfileNowNs() : 0;
   auto& transfers = host_transfers_;
   transfers.clear();
   transfers.reserve(request.keys.size());
@@ -55,11 +73,15 @@ Status BatchPutTransport::Execute(const RemoteRegionDesc& region, const BatchPut
     transfers_ = allocation;
     capacity_ = bytes;
   }
+  if (profile) profile->descriptor_prepare_ns = BatchGetProfileNowNs() - start;
+  start = profile ? BatchGetProfileNowNs() : 0;
   if (aclrtMemcpy(transfers_, capacity_, transfers.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE) !=
       ACL_SUCCESS)
     return Status::Internal("failed to upload UMDK WRITE descriptors");
-  return session_.WriteDescriptors(reinterpret_cast<std::uint64_t>(transfers_), transfers.size(),
-                                   static_cast<aclrtStream>(exec.execution.stream), LaunchBatchPut);
+  if (profile) profile->descriptor_upload_ns = BatchGetProfileNowNs() - start;
+  BatchGetProfileScope timing(profile ? &profile->enqueue_ns : nullptr);
+  return session_.SubmitWrite(reinterpret_cast<std::uint64_t>(transfers_), transfers.size(),
+                              stream, LaunchBatchPut, in_flight, profile != nullptr);
 }
 
 }  // namespace kvaf::aicpu_urma

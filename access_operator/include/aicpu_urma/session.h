@@ -8,6 +8,7 @@
 #include "acl/acl.h"
 #include "peer_link.h"
 #include "aicpu_urma/control_abi.h"
+#include "requests.h"
 
 namespace kvaf::aicpu_urma {
 
@@ -28,21 +29,24 @@ class UmdkSession {
   // A failed launch/completion blocks reuse until Shutdown succeeds.
   Status Drain();
   using Launch = int32_t (*)(const UmdkControlArgs*, aclrtStream);
-  Status WriteDescriptors(std::uint64_t descriptors, std::uint32_t count, aclrtStream stream,
-                          Launch);
+  Status SubmitWrite(std::uint64_t descriptors, std::uint32_t count, aclrtStream stream,
+                     Launch, bool* in_flight, bool profile);
+  Status FinishWrite(BatchPutProfile* profile = nullptr);
   const UmdkSessionConfig& config() const { return config_; }
   std::uint64_t session() const { return args_.session; }
   std::uint64_t owner_pid() const { return args_.owner_pid; }
 
  private:
-  Status Run(UmdkControlOp op, UmdkControlStatus& status, aclrtStream stream = nullptr,
-             Launch launch = nullptr);
+  Status Run(UmdkControlOp op, UmdkControlStatus& status);
   Status RunHbmRegistration(UmdkControlOp op, UmdkControlStatus& status, const char* buffer_role);
   Status CompletePending(UmdkControlStatus& status);
+  Status CheckCompletion(const UmdkControlStatus& status);
   UmdkSessionConfig config_;
   UmdkControlArgs args_{};
   aclrtStream stream_{nullptr};
   aclrtStream pending_{nullptr};
+  aclrtEvent write_done_{nullptr};
+  void* write_status_{nullptr};
   bool connected_{false}, failed_{false};
   std::vector<std::pair<std::uint64_t, std::size_t>> registered_buffers_;
 };

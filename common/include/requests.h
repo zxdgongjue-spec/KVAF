@@ -103,9 +103,15 @@ struct BatchPutRequest {
   std::vector<std::uint64_t> lengths;
 };
 
-// BatchPut V1 is synchronous, but the Direct-HCCP launch still needs the
-// caller's ACL stream so preceding producer work on that stream is ordered
-// before the remote WRITE. stream is ignored by CPU/mock implementations.
+struct BatchPutProfile {
+  bool enabled{false}, device_timed{false};
+  std::uint64_t prepare_ns{}, submit_ns{}, wait_prev_get_ns{}, ensure_hbm_ns{};
+  std::uint64_t descriptor_prepare_ns{}, descriptor_upload_ns{}, enqueue_ns{};
+  std::uint64_t device_write_ns{}, wait_ns{}, status_read_ns{}, commit_ns{};
+};
+
+// Use the caller's stream to order preceding producer work before WRITE.
+// CPU/mock implementations ignore the stream.
 struct BatchPutExecutionOptions {
   void* stream{nullptr};
   // Optional owner of a stable HBM allocation, with one identity per allocation.
@@ -117,6 +123,7 @@ struct BatchPutExecutionOptions {
   // Optional explicitly registered local HBM region. When provided, RoCE
   // reuses its MR and does not register the input for this call.
   std::shared_ptr<HbmRegion> hbm_region{};
+  BatchPutProfile* profile{nullptr};
 };
 
 struct BatchFreeRequest {

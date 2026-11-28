@@ -12,6 +12,7 @@ struct UmdkAccessOperator::Impl {
       : valid_mode(config.batch_get_mode == "gather_read" ||
                    config.batch_get_mode == "cpu_push_scatter"),
         slot_sized_staging(config.slot_sized_staging),
+        gather_read(config.batch_get_mode == "gather_read"),
         session({config.kernel_json, config.workers,
                  config.peer_link, config.local_eid}),
         get(session, config.token_bytes),
@@ -26,6 +27,7 @@ struct UmdkAccessOperator::Impl {
   }
   bool valid_mode;
   bool slot_sized_staging;
+  bool gather_read;
   aicpu_urma::UmdkSession session;
   aicpu_urma::BatchGetTransport get;
   aicpu_urma::BatchPutTransport put;
@@ -110,6 +112,21 @@ Status UmdkAccessOperator::ExecuteBatchPut(const BatchPutExecRequest& exec) {
   auto drained = impl_->DrainGet();
   if (!drained.ok()) return drained;
   return impl_->put.Execute(impl_->region, exec);
+}
+bool UmdkAccessOperator::SupportsAsyncBatchPut() const { return impl_->gather_read; }
+Status UmdkAccessOperator::SubmitBatchPut(const BatchPutExecRequest& exec, bool* in_flight) {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  if (!impl_->initialized) return Status::NotInitialized("AICPU operator is not initialized");
+  auto* profile = exec.execution.profile;
+  const auto start = profile ? BatchGetProfileNowNs() : 0;
+  auto drained = impl_->DrainGet();
+  if (profile) profile->wait_prev_get_ns = BatchGetProfileNowNs() - start;
+  if (!drained.ok()) return drained;
+  return impl_->put.Submit(impl_->region, exec, in_flight);
+}
+Status UmdkAccessOperator::FinishBatchPut(BatchPutProfile* profile) {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return impl_->session.FinishWrite(profile);
 }
 Status UmdkAccessOperator::CheckBatchGetStatus(void* stream) {
   std::lock_guard<std::mutex> lock(impl_->mutex);

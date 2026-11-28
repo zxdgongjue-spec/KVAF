@@ -93,6 +93,15 @@ class RuntimeCore {
       const BatchGetExecutionOptions& execution = BatchGetExecutionOptions{});
   Status BatchPut(const BatchPutRequest& request,
                   BatchPutExecutionOptions execution = {});
+  bool supports_async_batch_put() const { return access_operator_.SupportsAsyncBatchPut(); }
+  bool has_pending_batch_puts() const { return !pending_puts_.empty(); }
+  // Host calls on a Runtime are serialized. A submitted buffer must remain
+  // valid until FinishBatchPut succeeds or Shutdown drains the operator.
+  Status PrepareBatchPut(BatchPutRequest request, std::uint64_t* handle, bool profile = false);
+  Status SubmitBatchPut(std::uint64_t handle, ConstBufferView input,
+                        BatchPutExecutionOptions execution);
+  Status FinishBatchPut(std::uint64_t handle, BatchPutProfile* profile = nullptr);
+  Status AbortBatchPut(std::uint64_t handle);
   Status BatchGetRanges(const BatchGetRangesRequest& request,
                        const BatchGetExecutionOptions& execution = {});
   Status CheckBatchGetRangesStatus(void* stream) {
@@ -107,6 +116,15 @@ class RuntimeCore {
   DdrMemoryAllocator& ddr_allocator_;
 
  private:
+  struct PendingPut {
+    BatchPutRequest request;
+    PutContext context;
+    PutAccessDesc desc;
+    BatchPutExecutionOptions execution;
+    BatchPutProfile profile;
+    bool device_complete{false};
+  };
+
   struct AccessTableState {
     LockContext lock_context;
     std::vector<Address> addresses;
@@ -130,6 +148,8 @@ class RuntimeCore {
   RemoteRegionDesc remote_region_;
   std::unordered_map<std::uint64_t, std::unique_ptr<AccessTableState>>
       access_tables_;
+  std::unordered_map<std::uint64_t, PendingPut> pending_puts_;
+  std::uint64_t submitted_put_{0};
 };
 
 }  // namespace kvaf

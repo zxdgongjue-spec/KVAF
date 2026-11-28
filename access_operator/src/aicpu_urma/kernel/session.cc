@@ -239,14 +239,14 @@ static bool CreateContext(const UmdkControlArgs& args, UmdkControlStatus& status
 
 static bool RegisterLocalBuffer(const UmdkControlArgs& args, UmdkControlStatus& status,
                                 urma_token_id_t*& token, urma_target_seg_t*& segment) {
-  const bool timing = args.hbm_timing == kUmdkHbmTimingMagic;
-  if (timing) status.hbm_timing_magic = kUmdkHbmTimingMagic;
+  const bool timing = args.timing_request == kUmdkHbmTimingMagic;
+  if (timing) status.timing_magic = kUmdkHbmTimingMagic;
   Stage(status, "urma_alloc_token_id");
   auto start = timing ? NowNs() : 0U;
   token = state.api.urma_alloc_token_id(state.context);
   if (timing) {
     const int error = errno;
-    status.token_alloc_ns = NowNs() - start;
+    status.timing_ns[0] = NowNs() - start;
     errno = error;
   }
   if (token == nullptr) return Fail(status, "urma_alloc_token_id");
@@ -262,7 +262,7 @@ static bool RegisterLocalBuffer(const UmdkControlArgs& args, UmdkControlStatus& 
   segment = state.api.urma_register_seg(state.context, &cfg);
   if (timing) {
     const int error = errno;
-    status.segment_register_ns = NowNs() - start;
+    status.timing_ns[1] = NowNs() - start;
     errno = error;
   }
   if (segment == nullptr) return Fail(status, "urma_register_seg (local HBM)");

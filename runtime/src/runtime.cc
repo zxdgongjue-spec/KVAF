@@ -1,4 +1,5 @@
 #include "runtime.h"
+#include "batch_get_profile.h"
 
 #include <atomic>
 #include <cstdint>
@@ -16,6 +17,30 @@ namespace {
 
 // Keep stale handles from aliasing a table in a reinitialized Runtime.
 std::atomic<std::uint64_t> next_access_table_id{1};
+std::atomic<std::uint64_t> next_put_id{1};
+
+Status ValidatePutLayout(const BatchPutRequest& request) {
+  if (request.keys.empty() || request.keys.size() != request.input_offsets.size() ||
+      request.keys.size() != request.lengths.size()) {
+    return Status::InvalidArgument("BatchPut keys, input_offsets, and lengths must be non-empty and equal in size");
+  }
+  for (std::size_t i = 0; i < request.keys.size(); ++i) {
+    if (request.lengths[i] == 0 || request.input_offsets[i] > UINT64_MAX - request.lengths[i])
+      return Status::InvalidArgument("BatchPut requires non-empty input ranges without overflow");
+  }
+  return Status::OK();
+}
+
+Status ValidatePutInput(const BatchPutRequest& request, ConstBufferView input) {
+  if (input.data == nullptr || input.bytes == 0)
+    return Status::InvalidArgument("BatchPut requires a non-empty input");
+  for (std::size_t i = 0; i < request.keys.size(); ++i) {
+    if (request.input_offsets[i] > input.bytes ||
+        request.lengths[i] > input.bytes - request.input_offsets[i])
+      return Status::InvalidArgument("BatchPut input_offsets and lengths must describe bytes inside input");
+  }
+  return Status::OK();
+}
 
 class HostDdrMemoryAllocator final : public DdrMemoryAllocator {
  public:
@@ -129,6 +154,13 @@ Status RuntimeCore::Shutdown() {
   // Keep ownership intact if the operator cannot drain or close its session.
   const Status operator_status = access_operator_.Shutdown();
   if (!operator_status.ok()) return operator_status;
+
+  submitted_put_ = 0;
+  for (auto it = pending_puts_.begin(); it != pending_puts_.end();) {
+    const auto status = meta_manager_.AbortPut(it->second.context);
+    if (!status.ok()) return status;
+    it = pending_puts_.erase(it);
+  }
 
   Status first_error = Status::OK();
   for (const auto& entry : access_tables_) {
@@ -256,6 +288,7 @@ Status RuntimeCore::BatchGet(const BatchGetRequest& request,
   if (!initialized_) {
     return Status::NotInitialized("Runtime has not been initialized");
   }
+  if (submitted_put_) return Status::Busy("finish the current BatchPut before reading");
   const AccessTableState* table = nullptr;
   if (request.access_table.opaque != 0) {
     table = FindAccessTable(request.access_table);
@@ -350,6 +383,7 @@ Status RuntimeCore::BatchGet(const BatchGetRequest& request,
 Status RuntimeCore::BatchGetRanges(const BatchGetRangesRequest& r,
                                   const BatchGetExecutionOptions& execution) {
   if (!initialized_) return Status::NotInitialized("Runtime has not been initialized");
+  if (submitted_put_) return Status::Busy("finish the current BatchPut before reading");
   const auto* table = FindAccessTable(r.access_table);
   if (table == nullptr) return Status::NotFound("range Get requires a live AccessTable handle");
   const auto device = r.indices.device;
@@ -412,27 +446,23 @@ Status RuntimeCore::BatchPut(const BatchPutRequest& request,
   if (!initialized_) {
     return Status::NotInitialized("Runtime has not been initialized");
   }
-  if (request.keys.empty() || request.input.data == nullptr ||
-      request.input.bytes == 0 ||
-      request.keys.size() != request.input_offsets.size() ||
-      request.keys.size() != request.lengths.size()) {
-    return Status::InvalidArgument(
-        "BatchPut keys, input_offsets, and lengths must be non-empty and equal in size");
-  }
-
-  for (std::size_t index = 0; index < request.keys.size(); ++index) {
-    const std::uint64_t offset = request.input_offsets[index];
-    const std::uint64_t length = request.lengths[index];
-    if (length == 0 || offset > request.input.bytes ||
-        length > request.input.bytes - offset) {
-      return Status::InvalidArgument(
-          "BatchPut input_offsets and lengths must describe bytes inside input");
-    }
+  if (submitted_put_) return Status::Busy("finish the current BatchPut before writing again");
+  auto status = ValidatePutLayout(request);
+  if (!status.ok()) return status;
+  status = ValidatePutInput(request, request.input);
+  if (!status.ok()) return status;
+  if (supports_async_batch_put()) {
+    std::uint64_t handle = 0;
+    status = PrepareBatchPut(request, &handle);
+    if (!status.ok()) return status;
+    status = SubmitBatchPut(handle, request.input, std::move(execution));
+    if (status.ok()) status = FinishBatchPut(handle);
+    if (!status.ok() && submitted_put_ != handle) (void)AbortBatchPut(handle);
+    return status;
   }
   PutContext put_context;
   PutAccessDesc put_desc;
-  Status status = meta_manager_.PreparePut(request.keys, request.lengths,
-                                           &put_context, &put_desc);
+  status = meta_manager_.PreparePut(request.keys, request.lengths, &put_context, &put_desc);
   if (!status.ok()) {
     return status;
   }
@@ -448,6 +478,90 @@ Status RuntimeCore::BatchPut(const BatchPutRequest& request,
     return status;
   }
   return Status::OK();
+}
+
+Status RuntimeCore::PrepareBatchPut(BatchPutRequest request, std::uint64_t* handle, bool profile) {
+  const auto start = profile ? BatchGetProfileNowNs() : 0;
+  if (!initialized_) return Status::NotInitialized("Runtime has not been initialized");
+  if (!supports_async_batch_put()) return Status::NotImplemented("split BatchPut requires AICPU GatherRead");
+  if (handle == nullptr) return Status::InvalidArgument("BatchPut handle output must not be null");
+  if (pending_puts_.size() >= 2) return Status::Busy("BatchPut permits one submitted and one prepared request");
+  auto status = ValidatePutLayout(request);
+  if (!status.ok()) return status;
+  const auto id = next_put_id.fetch_add(1, std::memory_order_relaxed);
+  auto& put = pending_puts_.try_emplace(id).first->second;
+  put.request = std::move(request);
+  put.request.input = {};
+  status = meta_manager_.PreparePut(put.request.keys, put.request.lengths, &put.context, &put.desc);
+  if (!status.ok()) {
+    pending_puts_.erase(id);
+    return status;
+  }
+  *handle = id;
+  put.profile.enabled = profile;
+  if (profile) put.profile.prepare_ns = BatchGetProfileNowNs() - start;
+  return Status::OK();
+}
+
+Status RuntimeCore::SubmitBatchPut(std::uint64_t handle, ConstBufferView input,
+                                   BatchPutExecutionOptions execution) {
+  if (!initialized_) return Status::NotInitialized("Runtime has not been initialized");
+  const auto it = pending_puts_.find(handle);
+  if (it == pending_puts_.end()) return Status::NotFound("unknown BatchPut handle");
+  if (submitted_put_) return Status::Busy("finish the current BatchPut before submitting another");
+  auto& put = it->second;
+  if (put.device_complete) return Status::InvalidState("BatchPut was already submitted");
+  auto status = ValidatePutInput(put.request, input);
+  if (!status.ok()) return status;
+  put.request.input = input;
+  put.execution = std::move(execution);
+  put.execution.profile = put.profile.enabled ? &put.profile : nullptr;
+  submitted_put_ = handle;
+  bool in_flight = false;
+  try {
+    BatchGetProfileScope timing(put.profile.enabled ? &put.profile.submit_ns : nullptr);
+    status = access_operator_.SubmitBatchPut({&put.request, &put.desc, put.execution}, &in_flight);
+  } catch (const std::bad_alloc&) {
+    status = Status::OutOfMemory("BatchPut submission allocation failed");
+  }
+  if (!in_flight && !status.ok()) {
+    submitted_put_ = 0;
+    put.execution = {};
+  }
+  return status;
+}
+
+Status RuntimeCore::FinishBatchPut(std::uint64_t handle, BatchPutProfile* profile) {
+  if (!initialized_) return Status::NotInitialized("Runtime has not been initialized");
+  const auto it = pending_puts_.find(handle);
+  if (it == pending_puts_.end()) return Status::NotFound("unknown BatchPut handle");
+  auto& put = it->second;
+  if (!put.device_complete) {
+    if (submitted_put_ != handle) return Status::InvalidState("BatchPut has not been submitted");
+    const auto status = access_operator_.FinishBatchPut(put.execution.profile);
+    if (!status.ok()) return status;
+    submitted_put_ = 0;
+    put.device_complete = true;
+  }
+  const auto start = put.profile.enabled ? BatchGetProfileNowNs() : 0;
+  const auto status = meta_manager_.CommitPut(put.context);
+  if (put.profile.enabled) put.profile.commit_ns = BatchGetProfileNowNs() - start;
+  if (status.ok()) {
+    if (profile) *profile = put.profile;
+    pending_puts_.erase(it);
+  }
+  return status;
+}
+
+Status RuntimeCore::AbortBatchPut(std::uint64_t handle) {
+  if (!initialized_) return Status::NotInitialized("Runtime has not been initialized");
+  if (submitted_put_ == handle && handle != 0)
+    return Status::Busy("cannot abort BatchPut while device access may be in flight");
+  const auto it = pending_puts_.find(handle);
+  if (it == pending_puts_.end()) return Status::NotFound("unknown BatchPut handle");
+  const auto status = meta_manager_.AbortPut(it->second.context);
+  if (status.ok()) pending_puts_.erase(it);
+  return status;
 }
 
 Status RuntimeCore::BatchFree(const BatchFreeRequest& request) {

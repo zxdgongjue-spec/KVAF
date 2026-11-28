@@ -63,7 +63,14 @@ def main(argv=None):
         sizes = [len(p) for p in payloads]
         offsets = [0, sizes[0], sizes[0] + sizes[1], sum(sizes[:3])]
         source = torch.frombuffer(bytearray(b"".join(payloads)), dtype=torch.uint8).to(device)
-        rt.batch_put([*range_keys, fixed_key], source, offsets, sizes, stream=stream)
+        assert rt.supports_async_batch_put
+        first_put = rt.prepare_put(range_keys[:2], offsets[:2], sizes[:2], profile=True)
+        rt.submit_put(first_put, source, stream=stream)
+        second_put = rt.prepare_put([range_keys[2], fixed_key], offsets[2:], sizes[2:])
+        profile = rt.finish_put(first_put)
+        assert profile["device_write_us"] > 0 and profile["stream_wait_us"] >= 0
+        rt.submit_put(second_put, source, stream=stream)
+        assert rt.finish_put(second_put) is None
         handle = rt.prepare_access_table(range_keys)
         view = rt.access_table_view(handle)
         base = rt.remote_region["base"]

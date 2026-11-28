@@ -20,6 +20,9 @@ class UmdkAccessOperator final : public AccessOperator {
   Status Initialize(const RemoteRegionDesc&) override;
   Status Shutdown() override;
   Status ExecuteBatchPut(const BatchPutExecRequest&) override;
+  bool SupportsAsyncBatchPut() const override;
+  Status SubmitBatchPut(const BatchPutExecRequest&, bool* in_flight) override;
+  Status FinishBatchPut(BatchPutProfile*) override;
   Status ExecuteBatchGet(const BatchGetExecRequest&) override;
   Status ExecuteBatchGetRanges(const BatchGetRangesExecRequest&) override;
   Status CheckBatchGetRangesStatus(void* stream) override;

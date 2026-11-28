@@ -9,9 +9,14 @@
 using namespace kvaf;
 struct Operator : AccessOperator {
   bool fail_write = false;
+  bool split_put = false;
+  bool fail_finish = false;
+  bool fail_shutdown = false;
   int fixed_get_calls = 0;
   Status Initialize(const RemoteRegionDesc&) override { return Status::OK(); }
-  Status Shutdown() override { return Status::OK(); }
+  Status Shutdown() override {
+    return fail_shutdown ? Status::Internal("failed to drain operator") : Status::OK();
+  }
   Status ExecuteBatchGet(const BatchGetExecRequest&) override {
     ++fixed_get_calls;
     return Status::OK();
@@ -22,6 +27,14 @@ struct Operator : AccessOperator {
                   static_cast<const uint8_t*>(e.request->input.data) + e.request->input_offsets[i],
                   e.request->lengths[i]);
     return fail_write ? Status::Internal("completed write failed") : Status::OK();
+  }
+  bool SupportsAsyncBatchPut() const override { return split_put; }
+  Status SubmitBatchPut(const BatchPutExecRequest& e, bool* in_flight) override {
+    *in_flight = true;
+    return ExecuteBatchPut(e);
+  }
+  Status FinishBatchPut(BatchPutProfile*) override {
+    return fail_finish ? Status::Internal("unknown WRITE completion") : Status::OK();
   }
   Status ExecuteBatchGetRanges(const BatchGetRangesExecRequest& e) override {
     const auto& r = *e.request;
@@ -40,7 +53,56 @@ template<class T> ConstBufferView Buffer(const std::vector<T>& data) {
   return {data.data(), data.size()*sizeof(T), DeviceKind::kCpu};
 }
 
+void TestSplitPut() {
+  auto meta = CreateInMemoryMetaManager(AllocationMode::kAppendOnly);
+  auto allocator = CreateHostDdrMemoryAllocator();
+  Operator op;
+  op.split_put = true;
+  RuntimeCore runtime(*meta, op, *allocator);
+  CHECK(runtime.Initialize({128,64,DeviceKind::kCpu}).ok());
+  AccessTableHandle h;
+  AccessTableView view;
+  const std::vector<uint8_t> added(8, 0xbb);
+  std::uint64_t first = 0, second = 0, extra = 0;
+  CHECK(runtime.PrepareBatchPut({{1}, {}, {0}, {8}}, &first, true).ok());
+  CHECK(runtime.FinishBatchPut(first).code() == StatusCode::kInvalidState);
+  auto owned = std::make_shared<std::vector<uint8_t>>(8, 0x42);
+  std::weak_ptr<void> storage = owned;
+  CHECK(runtime.SubmitBatchPut(first, Buffer(*owned), {nullptr, owned}).ok());
+  owned.reset();
+  CHECK(!storage.expired());
+  CHECK(runtime.PrepareAccessTable({{1}}, &h).code() == StatusCode::kNotFound);
+  CHECK(runtime.AbortBatchPut(first).code() == StatusCode::kBusy);
+  CHECK(runtime.PrepareBatchPut({{2}, {}, {0}, {8}}, &second).ok());
+  CHECK(runtime.PrepareBatchPut({{3}, {}, {0}, {8}}, &extra).code() == StatusCode::kBusy);
+  CHECK(runtime.SubmitBatchPut(second, Buffer(added), {}).code() == StatusCode::kBusy);
+  BatchPutProfile profile;
+  CHECK(runtime.FinishBatchPut(first, &profile).ok() && storage.expired());
+  CHECK(profile.enabled && !profile.device_timed);
+  CHECK(runtime.PrepareAccessTable({{1}}, &h).ok());
+  CHECK(runtime.GetAccessTableView(h, &view).ok());
+  CHECK(*reinterpret_cast<const uint8_t*>(view.addresses[0]) == 0x42);
+  CHECK(runtime.ReleaseAccessTable(h).ok());
+  CHECK(runtime.AbortBatchPut(second).ok());
+  CHECK(runtime.BatchPut({{2}, Buffer(added), {0}, {8}}).ok());
+
+  CHECK(runtime.PrepareBatchPut({{3}, {}, {0}, {8}}, &extra).ok());
+  owned = std::make_shared<std::vector<uint8_t>>(8, 0x24);
+  storage = owned;
+  CHECK(runtime.SubmitBatchPut(extra, Buffer(*owned), {nullptr, owned}).ok());
+  owned.reset();
+  op.fail_finish = true;
+  CHECK(runtime.FinishBatchPut(extra).code() == StatusCode::kInternal);
+  CHECK(runtime.BatchGetRanges({}).code() == StatusCode::kBusy);
+  CHECK(runtime.PrepareAccessTable({{3}}, &h).code() == StatusCode::kNotFound);
+  op.fail_shutdown = true;
+  CHECK(!runtime.Shutdown().ok() && !storage.expired());
+  op.fail_shutdown = false;
+  CHECK(runtime.Shutdown().ok() && storage.expired());
+}
+
 int main() {
+  TestSplitPut();
   auto meta = CreateInMemoryMetaManager(AllocationMode::kAppendOnly);
   auto allocator = CreateHostDdrMemoryAllocator();
   Operator op;
@@ -106,5 +168,6 @@ int main() {
   CHECK(view.addresses[2] == base);
   CHECK(runtime.ReleaseAccessTable(h).ok());
   CHECK(runtime.Shutdown().ok());
+
   std::cout << "APPEND_ONLY_RUNTIME_PASS: unchanged Put/range Get APIs, payload, pin, reuse and failed-write Abort\n";
 }

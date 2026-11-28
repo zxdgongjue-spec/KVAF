@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "aicpu_urma/kernel_loader.h"
+#include "batch_get_profile.h"
 
 namespace kvaf::aicpu_urma {
 
@@ -34,34 +35,34 @@ Status UmdkSession::Drain() {
   return CompletePending(status);
 }
 
-Status UmdkSession::Run(UmdkControlOp op, UmdkControlStatus& status, aclrtStream stream,
-                        Launch launch_kernel) {
+Status UmdkSession::Run(UmdkControlOp op, UmdkControlStatus& status) {
   if (failed_ && op != UmdkControlOp::kDestroy)
     return Status::InvalidState("UMDK session failed; shut down before reuse");
-  if (stream == nullptr) stream = stream_;
   args_.op = op;
   auto* device_status = reinterpret_cast<void*>(args_.status);
   if (aclrtMemset(device_status, sizeof(status), 0, sizeof(status)) != ACL_SUCCESS)
     return Status::Internal("failed to clear UMDK setup status");
-  const auto launch = launch_kernel
-                          ? launch_kernel(&args_, stream)
-                          : LaunchUmdkKernel("KvafAicpuUmdkControl", &args_, sizeof(args_), stream);
+  const auto launch = LaunchUmdkKernel("KvafAicpuUmdkControl", &args_, sizeof(args_), stream_);
   if (launch != 0) {
     failed_ = true;
     return Status::Internal("UMDK kernel launch failed");
   }
-  pending_ = stream;
+  pending_ = stream_;
   auto completed = CompletePending(status);
   if (!completed.ok()) {
     failed_ = true;
     return completed;
   }
+  return CheckCompletion(status);
+}
+
+Status UmdkSession::CheckCompletion(const UmdkControlStatus& status) {
   if (status.result != 0) {
     failed_ = true;
     std::fprintf(stderr,
                  "==============[KVAF_AICPU_URMA]=========== UMDK_SETUP_ERROR op=%u workers=%u "
                  "result=%d errno=%d stage=%s detail=%s\n",
-                 static_cast<unsigned>(op), args_.worker_count, status.result,
+                 static_cast<unsigned>(args_.op), args_.worker_count, status.result,
                  status.error_number, status.stage, status.detail);
     return Status::Internal("UMDK setup/cleanup failed");
   }
@@ -73,32 +74,50 @@ Status UmdkSession::RunHbmRegistration(UmdkControlOp op, UmdkControlStatus& stat
   const char* timing = std::getenv("KVAF_URMA_MR_TIMING");
   if (timing == nullptr || std::strcmp(timing, "1") != 0) return Run(op, status);
 
-  args_.hbm_timing = kUmdkHbmTimingMagic;
+  args_.timing_request = kUmdkHbmTimingMagic;
   const auto start = std::chrono::steady_clock::now();
   auto result = Run(op, status);
   const auto control_us = std::chrono::duration<double, std::micro>(
       std::chrono::steady_clock::now() - start).count();
-  args_.hbm_timing = 0;
-  const bool device_timed = status.hbm_timing_magic == kUmdkHbmTimingMagic;
+  args_.timing_request = 0;
+  const bool device_timed = status.timing_magic == kUmdkHbmTimingMagic;
   std::fprintf(stderr,
       "==============[KVAF_URMA_MR]=========== backend=aicpu phase=%s role=%s session=%llu bytes=%llu "
       "failed=%d control_us=%.1f device_timed=%d token_alloc_us=%.1f register_seg_us=%.1f\n",
       op == UmdkControlOp::kPrepare ? "prepare" : "register", buffer_role,
       static_cast<unsigned long long>(args_.session),
       static_cast<unsigned long long>(args_.buffer_bytes), !result.ok(), control_us, device_timed,
-      device_timed ? status.token_alloc_ns / 1000.0 : 0.0,
-      device_timed ? status.segment_register_ns / 1000.0 : 0.0);
+      device_timed ? status.timing_ns[0] / 1000.0 : 0.0,
+      device_timed ? status.timing_ns[1] / 1000.0 : 0.0);
   return result;
 }
 
 Status UmdkSession::Shutdown() {
   connected_ = false;  // A partial teardown must never be reused as a live session.
-  auto drained = Drain();
-  if (!drained.ok()) return drained;
+  if (pending_ && args_.op == UmdkControlOp::kWrite) {
+    // The write may have failed before producing a valid status. Closing the
+    // device queues below is what makes it safe to release its buffers.
+    if (aclrtSynchronizeStream(pending_) != ACL_SUCCESS)
+      return Status::Internal("UMDK WRITE stream completion failed; resources retained");
+    pending_ = nullptr;
+  } else {
+    auto drained = Drain();
+    if (!drained.ok()) return drained;
+  }
   if (args_.session != 0) {
     UmdkControlStatus status{};
     auto result = Run(UmdkControlOp::kDestroy, status);
     if (!result.ok()) return result;
+  }
+  if (write_done_) {
+    if (aclrtDestroyEvent(write_done_) != ACL_SUCCESS)
+      return Status::Internal("failed to destroy UMDK WRITE event");
+    write_done_ = nullptr;
+  }
+  if (write_status_) {
+    if (aclrtFreeHost(write_status_) != ACL_SUCCESS)
+      return Status::Internal("failed to free UMDK WRITE host status");
+    write_status_ = nullptr;
   }
   if (args_.status != 0) (void)aclrtFree(reinterpret_cast<void*>(args_.status));
   if (stream_ != nullptr) (void)aclrtDestroyStream(stream_);
@@ -199,15 +218,56 @@ Status UmdkSession::Ensure(std::uint64_t region_base, void* output, std::size_t 
   return Status::OK();
 }
 
-Status UmdkSession::WriteDescriptors(std::uint64_t descriptors, std::uint32_t count,
-                                     aclrtStream stream, Launch launch) {
+Status UmdkSession::SubmitWrite(std::uint64_t descriptors, std::uint32_t count,
+                                aclrtStream stream, Launch launch, bool* in_flight, bool profile) {
   if (failed_ || pending_)
     return Status::InvalidState("UMDK session failed; shut down before reuse");
   if (!connected_ || !stream || !descriptors || !count || count > kUmdkMaxTransfers)
     return Status::InvalidArgument("UMDK WRITE requires a connected session and descriptors");
+  if (!write_done_ && aclrtCreateEvent(&write_done_) != ACL_SUCCESS)
+    return Status::Internal("failed to create UMDK WRITE event");
+  if (!write_status_ && aclrtMallocHost(&write_status_, sizeof(UmdkControlStatus)) != ACL_SUCCESS)
+    return Status::Internal("failed to allocate UMDK WRITE host status");
   args_.transfer_spans = descriptors;
   args_.transfer_count = count;
+  args_.op = UmdkControlOp::kWrite;
+  args_.timing_request = profile ? kUmdkPutTimingMagic : 0;
+  pending_ = stream;
+  *in_flight = true;
+  auto* status = reinterpret_cast<void*>(args_.status);
+  if (aclrtMemsetAsync(status, sizeof(UmdkControlStatus), 0, sizeof(UmdkControlStatus),
+                       stream) != ACL_SUCCESS || launch(&args_, stream) != 0 ||
+      aclrtMemcpyAsync(write_status_, sizeof(UmdkControlStatus), status, sizeof(UmdkControlStatus),
+                       ACL_MEMCPY_DEVICE_TO_HOST, stream) != ACL_SUCCESS ||
+      aclrtRecordEvent(write_done_, stream) != ACL_SUCCESS) {
+    failed_ = true;
+    return Status::Internal("UMDK WRITE enqueue failed; shutdown required");
+  }
+  return Status::OK();
+}
+
+Status UmdkSession::FinishWrite(BatchPutProfile* profile) {
+  if (failed_ || !pending_ || args_.op != UmdkControlOp::kWrite)
+    return Status::InvalidState("UMDK WRITE cannot complete; check submission or shut down");
+  const auto start = profile ? BatchGetProfileNowNs() : 0;
+  if (aclrtSynchronizeEvent(write_done_) != ACL_SUCCESS) {
+    failed_ = true;
+    return Status::Internal("UMDK WRITE event completion failed; resources retained");
+  }
+  if (profile) profile->wait_ns = BatchGetProfileNowNs() - start;
+  BatchGetProfileScope timing(profile ? &profile->status_read_ns : nullptr);
   UmdkControlStatus status{};
-  return Run(UmdkControlOp::kWrite, status, stream, launch);
+  std::memcpy(&status, write_status_, sizeof(status));
+  if (status.magic != kUmdkControlMagic) {
+    failed_ = true;
+    return Status::Internal("UMDK WRITE completion status unavailable; resources retained");
+  }
+  pending_ = nullptr;
+  args_.timing_request = 0;
+  if (profile && status.timing_magic == kUmdkPutTimingMagic) {
+    profile->device_timed = true;
+    profile->device_write_ns = status.timing_ns[0];
+  }
+  return CheckCompletion(status);
 }
 }  // namespace kvaf::aicpu_urma

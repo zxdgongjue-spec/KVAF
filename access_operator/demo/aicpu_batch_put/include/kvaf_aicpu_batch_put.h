@@ -11,6 +11,7 @@ class BatchPutTransport {
  public:
   explicit BatchPutTransport(UmdkSession& session) : session_(session) {}
   Status Execute(const RemoteRegionDesc&, const BatchPutExecRequest&);
+  Status Submit(const RemoteRegionDesc&, const BatchPutExecRequest&, bool* in_flight);
   Status Shutdown();
 
  private:

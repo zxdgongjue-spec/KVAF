@@ -603,6 +603,12 @@ NpuRuntime::NpuRuntime(NpuRuntimeOptions options) : impl_(std::make_unique<Impl>
 NpuRuntime::~NpuRuntime() {
   if (impl_ != nullptr) {
     const auto status = Shutdown();
+    if (!status.ok() && impl_->runtime_core != nullptr &&
+        impl_->runtime_core->has_pending_batch_puts()) {
+      std::fprintf(stderr, "==============[KVAF]=========== retaining unfinished BatchPut resources after failed shutdown\n");
+      (void)impl_.release();
+      return;
+    }
     impl_->runtime_core.reset();
     impl_->access_operator.reset();
     if (status.ok()) impl_->ReleaseProbe();
