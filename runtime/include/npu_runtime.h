@@ -150,7 +150,7 @@ class NpuRuntime final : public Runtime {
   Status Recover(GetExecutionConfig);
 
   Status SetScatterProfiling(bool enabled);
-  Status CopyScatterProfiles(std::vector<ScatterBatchGetCoreProfile>* profiles) const;
+  Status CopyScatterProfiles(std::vector<ScatterBatchGetCoreProfile>* profiles, std::uint64_t graph_lease = 0) const;
   Status SetGatherBatchGetProfiling(bool enabled);
   Status CopyGatherBatchGetProfile(GatherBatchGetProfile* profile) const;
   Status SetBatchGetKernelProfiling(bool enabled, bool detailed = false,

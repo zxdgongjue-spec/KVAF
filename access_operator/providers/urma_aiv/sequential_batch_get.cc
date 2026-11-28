@@ -73,7 +73,7 @@ Status GatherBatchGet::FinishGetGraph(void* stream, bool discard) {
 }
 
 bool GatherBatchGet::GetGraphNeedsRecovery() const {
-  return resources_->active->graph_node && resources_->active->recovery_fenced;
+  return resources_->active->graph_node && resources_->active->graph.recovery_fenced;
 }
 
 Status GatherBatchGet::SetBatchGetKernelProfiling(bool enabled) {
@@ -143,7 +143,7 @@ Status ScatterBatchGet::FinishGetGraph(void* stream, bool discard) {
 }
 
 bool ScatterBatchGet::GetGraphNeedsRecovery() const {
-  return resources_->active->graph_node && resources_->active->recovery_fenced;
+  return resources_->active->graph_node && resources_->active->graph.recovery_fenced;
 }
 
 Status ScatterBatchGet::SetBatchGetKernelProfiling(bool enabled) {

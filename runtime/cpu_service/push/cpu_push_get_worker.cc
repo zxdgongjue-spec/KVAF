@@ -1,4 +1,5 @@
 #include "cpu_service/push/cpu_push_get_worker.h"
+#include "cpu_service/push/cpu_push_mailbox.h"
 
 #include <cstdio>
 #include <stdexcept>
@@ -31,7 +32,7 @@ void Worker::Run() {
   while (!stop_.load(std::memory_order_acquire)) {
     const auto sequence = transport_->MailboxSequence();
     if (!sequence || sequence == last) continue;
-    if (sequence <= last || sequence > UINT32_MAX) {
+    if (!ValidMailboxSequence(sequence, last)) {
       (void)transport_->Complete(sequence, Result::kSequenceError);
       return;
     }

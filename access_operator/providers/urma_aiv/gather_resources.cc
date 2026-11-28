@@ -28,7 +28,7 @@ Status GatherResources::InitializeGather() {
   args.lane_descriptor_bytes = GatherLaneDescriptorBytes(workers);
   args.lane_staging_bytes = GatherLaneStagingBytes(config.batch_get_token_bytes, workers);
   args.descriptor_offset = workers * uint64_t(kGatherScratchBytes);
-  args.workspace_bytes = args.descriptor_offset + workers * args.lane_descriptor_bytes;
+  args.workspace_bytes = args.descriptor_offset + workers * args.lane_descriptor_bytes + kGatherFailureLineBytes;
   peer::PeerRegion remote_workspace;
   const auto remote_bytes = (GatherRemoteWorkspaceBytes(config.batch_get_token_bytes, workers) + 63U) &
                             ~uint64_t{63};
@@ -55,7 +55,9 @@ Status GatherResources::InitializeGather() {
 
 Status GatherResources::Close() {
   std::lock_guard<std::mutex> lock(mutex);
-  if (progress.live_graph) return Status::Busy("release the Gather graph lease before shutdown");
+  if (progress.graphs.leases) return Status::Busy("release Gather graph leases before shutdown");
+  auto spare_status = progress.graphs.ReleaseSpareStatus();
+  if (!spare_status.ok()) return spare_status;
   // Finish pending CPU work; on errors quiesce transports before freeing memory.
   const auto execution_status = progress.health.failed ? Status::OK() :
       GatherHostOperator::Drain(View(), *active, *eager);
@@ -75,7 +77,6 @@ Status GatherResources::Close() {
   if (outputs.transport_ && KvafGatherBatchGetTransportQuiesce(outputs.transport_))
     return Error("cannot quiesce gather DMA; resources retained");
   outputs.Release(eager->output_buffer);
-  outputs.Release(outputs.retained_);
   if (workspace_buffer) KvafBatchGetLocalBufferRelease(workspace_buffer);
   workspace_buffer = nullptr;
   if (outputs.transport_) KvafBatchGetTransportDestroy(outputs.transport_);
@@ -203,7 +204,7 @@ Status GatherResources::SetProfiling(bool enabled) {
     views.Prepare(ExecutionDirection::Get);
     return Status::OK();
   }
-  if (s.progress.live_graph) return Status::InvalidState("release the Gather graph lease before profiling");
+  if (s.progress.graphs.leases) return Status::InvalidState("release Gather graph leases before profiling");
   if (s.args.probe) return Status::InvalidState("gather prefix probes cannot collect performance profiles");
   auto result = GatherHostOperator::Drain(View(), *active, *eager);
   if (!result.ok()) return result;
@@ -225,10 +226,6 @@ int GatherOutputRegistration::Acquire(const MutableBufferView& output,
 void GatherOutputRegistration::Release(KvafBatchGetLocalBuffer*& buffer) {
   if (buffer) KvafBatchGetLocalBufferRelease(std::exchange(buffer, nullptr));
 }
-void GatherOutputRegistration::Preserve(KvafBatchGetLocalBuffer*& buffer) {
-  retained_ = std::exchange(buffer, nullptr);
-}
-
 GatherLaunchView GatherResources::View() {
   return {views.View(ExecutionDirection::Get), args, progress, outputs,
           config.npu_core_count, config.batch_get_token_bytes, status_device,

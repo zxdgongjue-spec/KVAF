@@ -786,7 +786,8 @@ Status ExecutionDispatcher::CheckGetProfileReadableLocked(GetExecutionContext* i
 }
 
 Status ExecutionDispatcher::CopyGetProfileDetails(
-    GetExecutionConfig config, bool drain_pending, const std::function<Status(const AccessOperator&)>& read) {
+    GetExecutionConfig config, bool drain_pending, const std::function<Status(const AccessOperator&)>& read,
+    std::uint64_t graph_lease) {
   std::shared_lock<std::shared_mutex> life(lifecycle_);
   std::lock_guard<std::mutex> lock(get_mutex_);
   if (!ready_) return Status::NotInitialized("dispatcher is not accepting work");
@@ -794,6 +795,13 @@ Status ExecutionDispatcher::CopyGetProfileDetails(
   auto s = ResolveExecution(policy_, config, &resolved);
   if (!s.ok()) return s;
   auto* instance = FindGetInstanceLocked(resolved);
+  if (graph_lease) {
+    if (!instance) return Status::NotInitialized("Get instance has no readable profile");
+    GetGraphNode* node = nullptr;
+    auto found = FindGraphNode(instance, graph_lease, &node);
+    if (!found.ok()) return found;
+    return WithGraphNode(*node, [&](GetResourceView view) { return read(*view.operation()); });
+  }
   s = CheckGetProfileReadableLocked(instance, drain_pending);
   return s.ok() ? read(*instance->view().operation()) : s;
 }

@@ -2,7 +2,7 @@
 
 Gather 当前实现与配置见 [Gather 实现与配置](aiv_gather_prepared_prefix.md)，
 性能与排障见 [Gather 性能与排障](aiv_gather_serial_profile.md)。
-部署使用最新 Gather V11 / args 256 B，并同步更新 NPU Host 和 kernel。
+部署使用 Gather V13 / args 256 B，并同步更新 NPU Host 和 kernel。
 
 ## 数据通路
 
@@ -89,7 +89,9 @@ V8 由 AIV 把地址清单和通知 WRITE 到 CPU DDR mailbox，CPU 从本地读
 AICPU Scatter 通过 V6 交换 mailbox 和回写队列信息，握手响应为 2336 B。AICPU 经 UMDK
 WRITE 请求头和地址清单，K 端同样从本地 mailbox 读取通知。
 两条路径使用 `GetExecutionConfig("urma", "aiv", "scatter")` 与
-`GetExecutionConfig("urma", "aicpu", "scatter")`。Gather 和公共控制命令使用 V6。部署 Scatter 时同步重编 CPU 服务、NPU Host 和 Scatter kernel。
+`GetExecutionConfig("urma", "aicpu", "scatter")`。Gather 和公共控制命令使用 V6。
+升级 AICPU mailbox 时，同版本部署 K 端 CPU 服务、N 端 Host/Python 和设备端 AICPU 算子包，
+并重启服务与客户端进程。
 
 原 `direct_read` 继续使用 `kvaf_execute_batch_get_kernels.o`。三个模块独立编译，
 避免重复链接 SDK 全局符号。顺序模式接收标准 direct/旧 sequential 路径时，
@@ -108,6 +110,18 @@ python tests/python/aiv_kernel_metadata.py build-npu/bin/kvaf_scatter_batch_get_
 
 检查器无需 CANN，支持 NOTE/PROGBITS。scatter 硬件测试也会在导入 NPU 后端前
 执行该检查，避免再次加载缺少类型声明的产物。
+
+## CPU 服务共用范围
+
+| 通路 | 共用组件 | 调度策略 |
+| --- | --- | --- |
+| Gather READ | AICPU 和 AIV 使用同一 `CpuGatherWorker` 与 `CpuGatherExecutor` | AICPU 按地址组推进连续 Ready；AIV 使用自身连续前缀与协作分块 |
+| CPU Push Scatter | 共用服务框架、mailbox 顺序读取和请求头校验、URMA 通道、chunk/Jetty 分片及完成跟踪 | AICPU 保留 SGL WRITE 和分波策略；AIV 保留头尾调度和独立 Jetty 供数 |
+| AIV Gather→Push | 复用 AIV Scatter 的 Worker、Transport 和设备端 Scatter | `KVAF_SCATTER_CPU_GATHER=1` 在发送前聚合至连续 staging |
+
+历史性能对照覆盖了 656 B × 8192 miss 的 AIV Gather→Push 单图与 eager，
+以及 6 worker 的 AICPU Scatter 原生 ACL 图。这些结果对应各次测试的资源、调度和计时配置。
+本次多图串行交替、跨窗回放及性能回归仍需在配套部署的目标机上验证。
 
 ## 使用约束
 
@@ -225,15 +239,24 @@ done
 `last_call_profile`。单窗口使用 `last_call_*`，跨窗使用 `last_window_*`。
 跨窗调用和多节点图的 `aiv_wall_us` 和 `call_outside_aiv_us` 留空，避免拿局部阶段耗时拆解整次调用。
 
-推理框架可通过 `runtime.graph_resources()` 把 Scatter 节点接入调用方已有的图。
+推理框架可通过 `runtime.graph_resources()` 把 Gather 或 Scatter 节点接入调用方已有的图。
 显式管理节点时，使用 `begin_get_graph(...)` 预备每个节点的 lease，
 再将 `graph_lease=lease` 传给 `batch_get` 或 `prepare_scatter_batch_get`。
-准备发生在 capture 之前。同一 Runtime 的 Scatter 节点共享工作区，须使用同一张图和同一个 stream。
+准备发生在 capture 之前。同一执行配置可以驻留多张图，每张图可以包含多个 Gather 或
+Scatter 节点。各图及串行 eager Get 使用同一个 stream，共用 session、队列和大块工作区；
+每个图节点持有自己的状态、绑定和 Scatter profile。先预热所有图所需的最大容量。
 
-每次 replay 后通过 `check_batch_get_status(stream, graph_lease=lease)` 检查整张 Scatter 图的
-累计序号和最终状态。任一节点失败会传递到后续节点。图、stream、Tensor 和 AccessTable 的存储须保持
-有效且地址不变。销毁 ACL 图后释放 lease，失败的图使用 `discard_result=True` 清理。
-profiling 开关须在准备图资源前设置。
+完成一次或多次 replay 后，`check_batch_get_status(stream, graph_lease=lease)` 查询该节点
+最近一次完成状态。节点序号独立计数，K 端通信序号在共享传输上递增。
+Scatter 可在检查后用 `scatter_profile(graph_lease=lease)` 查询该节点的最近报告，
+profiling 开关须在准备图资源前设置。Gather 图禁用 kernel profiling 和探针。
+图、stream、Tensor 和 AccessTable 的存储须保持有效且地址不变。
+共享资源故障时，停止并销毁该配置的全部图，使用 `discard_result=True` 结束租约，再执行恢复。
+成功释放一张图后，其余图可继续使用各自的绑定和报告。
+
+在 Gather 或 Scatter 性能脚本中添加 `--acl-graph --multi-graph-check` 可先验证
+多图、同图多节点、连续回放、零和部分请求、eager/Drain 以及释放后的存续图。
+Scatter 测试带 `--kernel-profile` 时还会核对各节点的报告。
 
 普通 prepared Scatter 支持 `wait_stream=True`，在调用内等待 DMA 完成并推迟状态校验。
 它与 `synchronize=True` 互斥。图节点捕获时两者均为 false。

@@ -158,6 +158,8 @@ CPU 建立专用回写队列，返回队列及已注册 mailbox 信息。Host �
 AICPU 建立 UMDK 控制队列后才激活驻留 CPU worker。
 激活时检查本地 mailbox 为空，并 WRITE 初始完成字探测回写通道。
 这套控制协商通过现有 PeerLink 完成，无需新增 NPU listener。
+从旧轮询读协议升级 mailbox 时，K 端 CPU 服务、N 端 Host/Python 与 AICPU 算子包须配套部署，
+安装后重启 K 端服务及 N 端客户端。
 
 每轮过程如下：
 

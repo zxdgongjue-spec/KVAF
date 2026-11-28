@@ -1,4 +1,5 @@
 #include "aiv_cpu_push_get_worker.h"
+#include "cpu_push_mailbox.h"
 
 #include <cstdio>
 #include <stdexcept>
@@ -31,11 +32,9 @@ void Worker::Run() {
         static_cast<unsigned long long>(last), status.message().c_str());
   };
   while (!stop_.load(std::memory_order_acquire)) {
-    std::uint64_t sequence = 0;
-    auto status = transport_->ReadRequest(&sequence);
-    if (!status.ok()) { report("read_notify", status); return; }
+    const auto sequence = transport_->MailboxSequence();
     if (!sequence || sequence == last) continue;
-    if (sequence <= last || sequence > UINT32_MAX) {
+    if (!ValidMailboxSequence(sequence, last)) {
       report("validate_sequence", Status::InvalidState("invalid notify sequence=" +
                                                        std::to_string(sequence)));
       const auto completion = transport_->Complete(sequence, Result::kSequenceError);
@@ -43,7 +42,7 @@ void Worker::Run() {
       return;
     }
     last = sequence;
-    status = transport_->ReadDescriptor(sequence);
+    auto status = transport_->ReadDescriptor(sequence);
     if (!status.ok()) {
       // Header errors occur before any data WRITE. A transport error may
       // leave the queue poisoned; Complete then fails without reusing its slots.

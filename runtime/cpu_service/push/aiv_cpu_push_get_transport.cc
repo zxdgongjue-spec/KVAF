@@ -222,22 +222,14 @@ void Transport::PrepareCompletions() {
   SealPrepared(profiled_done_);
 }
 
-Status Transport::ReadRequest(std::uint64_t* sequence) {
-  *sequence = LoadMailboxSequence(memory_ + layout_.notify, profile_.enabled);
-  return Status::OK();
+std::uint64_t Transport::MailboxSequence() {
+  return LoadMailboxSequence(memory_ + layout_.notify, profile_.enabled);
 }
 Status Transport::ReadDescriptor(std::uint64_t sequence) {
   const bool enabled = profile_.enabled;
   profile_ = {};
   profile_.enabled = enabled;
-  const auto& r = request();
-  if (r.magic != kMagic || r.sequence != sequence || !sequence || sequence > UINT32_MAX ||
-      r.count > kMaxRequests || r.token_bytes != token_bytes_ || r.workers != workers_)
-    return Status::InvalidArgument("CPU push request header mismatch");
-  if ((r.reserved & kHeadStart) &&
-      (r.reserved_words[0] != kChunkRows || r.count <= kChunkRows))
-    return Status::InvalidArgument("CPU push descriptor prefix mismatch");
-  return Status::OK();
+  return ValidateMailboxHeader(request(), sequence, kMaxRequests, token_bytes_, workers_, true);
 }
 
 Status Transport::EnsureGatherStaging(std::uint32_t count) {
@@ -622,8 +614,7 @@ Status Transport::WaitSuffix(const std::atomic<bool>* stop) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kTimeoutMs);
   std::uint32_t polls = 0;
   for (;;) {
-    const auto sequence = __atomic_load_n(
-        reinterpret_cast<const std::uint64_t*>(memory_ + kSuffixNotifyOffset), __ATOMIC_ACQUIRE);
+    const auto sequence = LoadMailboxWord(memory_ + kSuffixNotifyOffset);
     if (sequence == request().sequence) return Status::OK();
     if (sequence > request().sequence) return Error("future descriptor suffix sequence");
     // Stop must also cancel a partial request after a device-side failure.

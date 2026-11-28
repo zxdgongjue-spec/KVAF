@@ -162,12 +162,9 @@ Status Transport::ValidateRequest(std::uint64_t sequence) {
     profile_.enabled = true;
   }
   const auto& r = request();
-  if (r.magic != kMagic || r.sequence != sequence || !sequence || sequence > UINT32_MAX ||
-      !r.count || r.count > window_capacity_ || r.token_bytes != token_bytes_ || r.workers != workers_)
-    return Status::InvalidArgument("CPU push request header mismatch");
+  const auto header = ValidateMailboxHeader(r, sequence, window_capacity_, token_bytes_, workers_, false);
+  if (!header.ok()) return header;
   const bool split = (r.reserved & kHeadStart) != 0;
-  if (split && (r.reserved_words[0] != kChunkRows || r.count <= kChunkRows))
-    return Status::InvalidArgument("CPU push descriptor prefix mismatch");
   return ValidateSources({0, split ? kChunkRows : r.count});
 }
 
@@ -406,10 +403,10 @@ Status Transport::PollPrepared(std::uint64_t id, Profile* profile) {
   }
 }
 Status Transport::WaitSuffix(const std::atomic<bool>* stop) {
-  const auto* marker = reinterpret_cast<const std::uint64_t*>(memory_ + kSuffixNotifyOffset);
+  const auto* marker = memory_ + kSuffixNotifyOffset;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kTimeoutMs);
   for (std::uint32_t polls = 0;; ++polls) {
-    const auto sequence = __atomic_load_n(marker, __ATOMIC_ACQUIRE);
+    const auto sequence = LoadMailboxWord(marker);
     if (sequence == request().sequence) return Status::OK();
     if (sequence > request().sequence) return Error("future descriptor suffix sequence");
     if ((polls & 255U) == 0U &&

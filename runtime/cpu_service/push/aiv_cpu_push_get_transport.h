@@ -25,7 +25,7 @@ class Transport {
   Status Initialize(urma_context_t*, urma_target_seg_t* source,
                     const peer::OpenAivCpuPushJettyRequest&, urma::GetTpList,
                     urma::ImportJettyEx, std::uint32_t psn, peer::OpenAivCpuPushJettyResponse*, std::uint64_t canonical_base = 0);
-  Status ReadRequest(std::uint64_t* sequence);
+  std::uint64_t MailboxSequence();
   Status ReadDescriptor(std::uint64_t sequence);
   Status WriteBatch(const std::atomic<bool>* stop = nullptr);
   Status Complete(std::uint64_t sequence, Result result);

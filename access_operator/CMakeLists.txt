@@ -78,6 +78,7 @@ if(KVAF_ENABLE_AIV_BATCH_GET)
       ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/get/direct/urma_aiv/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/get/common/aiv/host
       ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/get/gather/urma_aiv/include
       ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/get/scatter/urma_aiv/include
       ${ASCEND_CANN_PACKAGE_PATH}/include

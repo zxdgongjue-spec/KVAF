@@ -41,9 +41,12 @@ Python binding 与 kernel。连接方式和环境变量见 [AIV 路径说明](ai
 | 检查项 | Gather | Scatter |
 |---|---|---|
 | Eager | 校验零、部分和全量有效前缀，比较 checked/trusted，覆盖 SGL 1、5、6 | 校验零、部分和全量有效前缀，分别覆盖 SGL WRITE 与 CPU 聚合 push |
-| 图 | 使用 `test_aiv_gather_batch_get_perf.py --acl-graph` 验证单节点重复回放 | 使用 Scatter 性能入口的 `--acl-graph --graph-calls 8` 验证同图多节点顺序和输出 |
+| 图 | 使用 `test_aiv_gather_batch_get_perf.py --acl-graph --multi-graph-check` 验证多图和同图多节点 | 使用 Scatter 性能入口的 `--acl-graph --graph-calls 8 --multi-graph-check` 验证多图、多节点和输出，另加 `--kernel-profile` 检查节点报告 |
 | 容量与绑定 | 校验 65535/65536/65537 和多窗尾块，单节点图切换有效前缀，显式 output lease 返回不支持 | 两种 push 均校验 65535/65536/65537 和多窗尾块，单节点图切换有效前缀，显式 output lease 返回不支持 |
-| 生命周期 | 验证首次使用或预热才建链，单图存续时拒绝同配置 eager，失败图 discard 后可重建 | 验证首次使用或预热才建链，收齐同图节点租约后重建，关闭失败保留旧 owner |
+| 生命周期 | 同一 stream 上先回放 B，再回放 A，交替执行 eager/Drain 后再次回放 A，释放 B 后继续使用 A | 使用同一序列，并在多次 replay 后统一检查节点状态和最近报告 |
+
+两条路径的 `--multi-graph-check` 均覆盖未回放节点检查、零和部分请求。故障 discard 与
+同步失败保留租约的分支由 `kvaf_sequential_host_test` 注入故障覆盖。
 
 原四种 Get 的统一回归仍需执行，新增路径与其他 Put 的交叉组合按实际部署覆盖。
 

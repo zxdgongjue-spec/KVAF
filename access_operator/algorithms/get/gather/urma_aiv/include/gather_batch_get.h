@@ -4,6 +4,7 @@
 #include "execution_view.h"
 #include "kvaf_aiv_batch_get.h"
 #include "gather_batch_get_abi.h"
+#include "sequential_get_graph.h"
 
 extern "C" int32_t KvafGatherBatchGetLoadKernel(const char* path);
 extern "C" int32_t KvafGatherBatchGetLaunch(const KvafGatherBatchGetArgs* args, void* stream);
@@ -28,21 +29,16 @@ struct GatherInvocation final : ExecutionState {
   const GatherResources* owner;
   aclrtStream pending{};
   KvafBatchGetLocalBuffer* output_buffer{};
-  bool pending_profile{}, profile_valid{}, pending_status_check{}, head_start{}, recovery_fenced{};
+  bool pending_profile{}, profile_valid{}, pending_status_check{}, head_start{};
   uint64_t profile_begin_ns{};
   GatherBatchGetProfile latest_profile{};
-  struct Graph {
-    aclrtStream stream{};
-    uint64_t initial_sequence{}, output_entity{};
-    bool captured{};
-  } graph;
+  sequential_detail::GraphNodeStatus graph;
+  uint64_t graph_output_entity{};
 };
 
-// All launches share the status slab and its sequence. Recovery is scoped to
-// that physical slot, while individual graph bindings stay in the invocation.
 struct GatherProgress {
   ExecutionHealth health;
-  GatherInvocation* live_graph{};
+  sequential_detail::GraphResidency graphs;
   uint64_t sequence{};
 };
 
@@ -50,11 +46,9 @@ class GatherOutputRegistration {
  public:
   int Acquire(const MutableBufferView&, KvafBatchGetLocalBuffer**, uint64_t* entity);
   void Release(KvafBatchGetLocalBuffer*&);
-  void Preserve(KvafBatchGetLocalBuffer*&);
  private:
   friend struct GatherResources;
   KvafBatchGetTransport* transport_{};
-  KvafBatchGetLocalBuffer* retained_{};
 };
 
 struct GatherLaunchView {

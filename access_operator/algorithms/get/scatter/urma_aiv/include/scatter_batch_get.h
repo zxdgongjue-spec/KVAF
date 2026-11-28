@@ -3,6 +3,7 @@
 #include "access_operator.h"
 #include "execution_view.h"
 #include "scatter_batch_get_abi.h"
+#include "sequential_get_graph.h"
 
 extern "C" int32_t KvafScatterBatchGetLoadKernel(const char* path);
 extern "C" int32_t KvafScatterBatchGetLaunch(const KvafScatterBatchGetArgs* args, void* stream);
@@ -14,18 +15,14 @@ struct ScatterInvocation final : ExecutionState {
   bool HasPendingResources() const { return pending != nullptr; }
   const ScatterResources* owner;
   aclrtStream pending{};
-  bool prepared{}, captured{}, recovery_fenced{};
+  sequential_detail::GraphNodeStatus graph;
+  uint64_t checked_sequence{};
 };
 
 struct ScatterProgress {
   ExecutionHealth health;
-  // All nodes of this graph share the transport and status slab.
-  struct Graph {
-    aclrtStream stream{};
-    aclmdlRI id{};
-    uint32_t nodes{}, leases{};
-    bool checked{}, retiring{};
-  } graph;
+  sequential_detail::GraphResidency graphs;
+  const ScatterInvocation* last_checked_graph{};
   uint64_t sequence{};
   bool profile_ready{};
 };
@@ -53,7 +50,7 @@ class ScatterHostOperator {
                       GetProviderTiming* timing = nullptr);
   static Status PrepareGraph(const GetGraphOptions&, const ScatterLaunchView&, ScatterInvocation& node,
                              const ScatterInvocation& eager);
-  static Status CheckGraph(void*, const ScatterLaunchView&, const ScatterInvocation& node);
+  static Status CheckGraph(void*, const ScatterLaunchView&, ScatterInvocation& node);
   static Status FinishGraph(void*, bool discard, const ScatterLaunchView&, ScatterInvocation& node);
   static Status CopyProfiles(std::vector<ScatterBatchGetCoreProfile>*, const ScatterLaunchView&,
                              const ScatterInvocation& active, ScatterInvocation& eager);

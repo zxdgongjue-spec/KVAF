@@ -88,9 +88,10 @@ CPU profile 由远端服务的 KVAF_GATHER_PROFILE 单独控制，正式 E2E 关
 D2H 和校验，合同为 `synchronous_call_with_status_check`，快照复制在外层计时之外。
 二者差值包含诊断回收成本，不能全归为设备打点开销。
 
-在同一配置下加 `--acl-graph` 测量 Gather READ 图模式。每张图捕获一个 Gather 节点，
-每次回放更新设备请求序号，并复用固定输入地址、已注册的输出和工作区。计时从回放提交到设备同步返回，
-状态检查在计时之外。每个 Gather provider 同时持有一个图租约，销毁图并释放租约后可继续 eager 调用。
+在同一配置下加 `--acl-graph` 测量 Gather READ 图模式。正式计时使用单节点，
+每次回放复用固定输入地址、已注册的输出和工作区。计时从回放提交到设备同步返回，
+状态检查在计时之外。可另加 `--multi-graph-check` 验证同一 stream 上多图、多节点
+和 eager Get 的串行交替。Gather 图只测端到端，分段 profiling 继续使用 eager。
 
 ```bash
 python -u tests/python/test_aiv_gather_batch_get_perf.py --acl-graph

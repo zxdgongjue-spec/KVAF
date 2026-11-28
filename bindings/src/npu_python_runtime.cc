@@ -866,9 +866,9 @@ class NpuPythonRuntime final {
     ThrowIfError(native_->SetScatterProfiling(false));
     host_profile_enabled_ = host_profile_ready_ = false;
   }
-  py::list ScatterProfileSnapshot() const {
+  py::list ScatterProfileSnapshot(std::uint64_t graph_lease) const {
     std::vector<kvaf::ScatterBatchGetCoreProfile> profiles;
-    ThrowIfError(native_->CopyScatterProfiles(&profiles));
+    ThrowIfError(native_->CopyScatterProfiles(&profiles, graph_lease));
     py::list result;
     for (std::size_t core = 0; core < profiles.size(); ++core) {
       const auto& profile = profiles[core];
@@ -898,7 +898,7 @@ class NpuPythonRuntime final {
       item["scatter_chunks"] = profile.scatter_chunks;
       item["window_count"] = profile.window_count;
       item["wire_sequence"] = profile.wire_sequence;
-      if (!core && host_profile_enabled_ && host_profile_ready_) {
+      if (!core && !graph_lease && host_profile_enabled_ && host_profile_ready_) {
         py::dict host;
         const auto& timing = host_profile_;
         host["host_binding_ns"] = timing.total_ns;
@@ -2023,7 +2023,7 @@ void BindNpuPythonRuntime(py::module_& module) {
       .def("check_batch_get_status", &NpuPythonRuntime::CheckBatchGetStatus,
            py::arg("stream") = py::none(), py::kw_only(), py::arg("execution") = py::none(),
            py::arg("graph_lease") = 0,
-           "Synchronize and check AICPU BatchGet or a captured AIV Scatter lease outside capture.")
+           "Synchronize and check a BatchGet completion or a captured Get node outside capture.")
       .def_property_readonly("initialized", &NpuPythonRuntime::Initialized)
       .def_property_readonly("device_id", &NpuPythonRuntime::DeviceId)
       .def_property_readonly("npu_eids", &NpuPythonRuntime::NpuEids)
@@ -2072,7 +2072,8 @@ void BindNpuPythonRuntime(py::module_& module) {
       .def("start_scatter_profile", &NpuPythonRuntime::StartScatterProfile,
            "Enable optional AIV/CPU scatter timing; call after initialize.")
       .def("scatter_profile", &NpuPythonRuntime::ScatterProfileSnapshot,
-           "Drain and copy the latest scatter timing records outside the measured call.")
+           py::kw_only(), py::arg("graph_lease") = 0,
+           "Copy Scatter timing records. For a graph node, check its lease before taking the snapshot.")
       .def("stop_scatter_profile", &NpuPythonRuntime::StopScatterProfile)
       .def("prepare_scatter_batch_get", &NpuPythonRuntime::PrepareScatterBatchGet,
            py::arg("device_access_table"), py::arg("indices"), py::arg("offsets"),

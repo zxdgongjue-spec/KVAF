@@ -225,7 +225,7 @@ struct Fixture {
     args.staging_offset = Align(args.descriptor_offset + n * 8ULL);
     args.workspace_bytes = mode == KVAF_SEQ_SCATTER ?
         Align(args.staging_offset + n * uint64_t(bytes)) + sizeof(mailbox) + uint64_t(cores + 1) * 64 :
-        args.descriptor_offset + cores * lane_descriptor;
+        args.descriptor_offset + cores * lane_descriptor + kGatherFailureLineBytes;
     // Match the cache-line alignment of real registered DDR/HBM allocations.
     workspace.resize(args.workspace_bytes);
     args.workspace = Address(workspace.data());
@@ -755,7 +755,8 @@ struct Fixture {
     const auto payload_cache_lines = aiv_model::payload_cache_lines;
     const auto old_row_cache_lines = row_cache_lines;
     if (args.mode == KVAF_SEQ_GATHER)
-      std::fill(workspace.begin() + args.descriptor_offset, workspace.end(), 0xa7);
+      std::fill(workspace.begin() + args.descriptor_offset,
+                workspace.end() - kGatherFailureLineBytes, 0xa7);
     expected = output;
     if (success && active >= 0) {
       for (uint32_t core = 0; core < workers; ++core) {

@@ -110,6 +110,26 @@ int Launch(const KvafScatterBatchGetArgs* a) {
           ? status[i].sequence + 1 : args.sequence;
       status[i] = {KVAF_SEQ_STATUS_MAGIC, sequence, kernel_result,
                    kernel_result ? KVAF_SEQ_WAIT_REMOTE : KVAF_SEQ_COMPLETE, requests, 0, 0, 0};
+      if (kvaf::ScatterProfileEnabled(args.reserved)) {
+        auto* profiles = reinterpret_cast<kvaf::ScatterBatchGetCoreProfile*>(status + args.request.block_count);
+        auto& p = profiles[i];
+        p = {};
+        p.magic = kvaf::kScatterProfileMagic;
+        p.sequence = p.wire_sequence = sequence;
+        p.window_count = 1;
+        p.start_cycle = p.inputs_ready_cycle = 1;
+        p.done_cycle = 4;
+        p.finish_cycle = 5;
+        p.pipeline = kvaf::ScatterOptionEnabled(args.reserved, kvaf::kScatterPipeline);
+        p.requests = requests;
+        p.bytes = requests * args.request.token_bytes;
+        if (requests) {
+          p.scatter_start_cycle = 2;
+          p.scatter_finish_cycle = 3;
+          p.scatter_cycles = p.scatter_chunks = 1;
+        }
+        p.cpu_magic = kvaf::cpu_push::ProfileToken(sequence);
+      }
     }
     ++completed;
   }); return 0;
@@ -367,6 +387,99 @@ bool ImportPeerJetty(const DirectHccpApi&, void*, const uint8_t*, uint32_t, uint
 }
 }
 
+namespace {
+void CheckGraphLifetimes(kvaf::SequentialBatchGet& owner, const kvaf::BatchGetExecRequest& exec,
+                         bool scatter) {
+  using namespace kvaf;
+  const auto stream = exec.execution.stream;
+  const GetGraphOptions options{exec.request->output, stream, 1};
+  if (scatter) assert(owner.SetBatchGetKernelProfiling(true).ok());
+  auto first = owner.CreateExecutionState();
+  auto last = owner.CreateExecutionState();
+  auto sibling = owner.CreateExecutionState();
+  const auto prepare = [&](ExecutionState* node) {
+    node->graph_node = true;
+    assert(owner.BindExecutionState(node).ok() && owner.PrepareGetGraph(options).ok());
+  };
+  prepare(first.get());
+  prepare(last.get());
+  prepare(sibling.get());
+  assert(!owner.Shutdown().ok());
+  const auto capture = [&](ExecutionState* node, uint64_t lease, int32_t* active) {
+    auto request = *exec.request;
+    request.miss_count.data = active;
+    auto launch = exec;
+    launch.request = &request;
+    launch.execution.synchronize = false;
+    launch.execution.graph_lease = lease;
+    assert(owner.BindExecutionState(node).ok());
+    capturing = true;
+    assert(owner.ExecuteBatchGet(launch).ok() && sequences.back() == 0);
+    capturing = false;
+    auto captured = std::move(work.back());
+    work.pop_back();
+    --launches;  // A captured task counts when it is replayed.
+    return captured;
+  };
+  const auto replay = [](const std::function<void()>& captured) {
+    ++launches;
+    work.push_back(captured);
+  };
+  int32_t first_count = 1, last_count = 0, sibling_count = 1;
+  const auto a1 = capture(first.get(), 1, &first_count);
+  const auto a2 = capture(last.get(), 2, &last_count);
+  const auto b = capture(sibling.get(), 3, &sibling_count);
+  const auto check = [&](ExecutionState* node, uint64_t sequence, uint64_t rows) {
+    assert(owner.BindExecutionState(node).ok() && owner.CheckBatchGetStatus(stream).ok());
+    if (scatter) {
+      std::vector<ScatterBatchGetCoreProfile> profiles;
+      assert(owner.CopyScatterProfiles(&profiles).ok());
+      uint64_t requests = 0;
+      for (const auto& p : profiles) {
+        assert(p.sequence == sequence);
+        requests += p.requests;
+      }
+      assert(requests == rows);
+    }
+  };
+  replay(b);
+  check(sibling.get(), 1, 1);
+  assert(owner.BindExecutionState(first.get()).ok());
+  assert(owner.CheckBatchGetStatus(stream).code() == StatusCode::kInvalidState);
+  replay(a1); replay(a2); replay(a1); replay(a2);
+  check(first.get(), 2, 1);
+  check(last.get(), 2, 0);
+  assert(owner.BindExecutionState(nullptr).ok());
+  auto eager = exec;
+  eager.execution.synchronize = false;
+  auto other_stream = eager;
+  other_stream.execution.stream = reinterpret_cast<void*>(2);
+  assert(owner.ExecuteBatchGet(other_stream).code() == StatusCode::kInvalidState);
+  assert(owner.ExecuteBatchGet(eager).ok() && sequences.back() == 1);
+  assert(owner.DrainGet().ok());
+  last_count = 1;
+  replay(a1); replay(a2);
+  assert(owner.BindExecutionState(sibling.get()).ok() && owner.FinishGetGraph(stream, false).ok());
+  check(first.get(), 3, 1);
+  check(last.get(), 3, 1);
+  replay(a1); replay(a2);
+  check(last.get(), 4, 1);
+
+  kernel_result = KVAF_SEQ_REMOTE_ERROR;
+  replay(a1);
+  assert(owner.BindExecutionState(first.get()).ok());
+  assert(!owner.CheckBatchGetStatus(stream).ok() && !owner.FinishGetGraph(stream, false).ok());
+  fail_sync = true;
+  assert(!owner.FinishGetGraph(stream, true).ok() && !owner.GetGraphNeedsRecovery());
+  fail_sync = false;
+  assert(owner.FinishGetGraph(stream, true).ok() && owner.GetGraphNeedsRecovery());
+  assert(owner.BindExecutionState(last.get()).ok());
+  assert(owner.FinishGetGraph(stream, true).ok() && owner.GetGraphNeedsRecovery());
+  kernel_result = 0;
+  assert(owner.BindExecutionState(nullptr).ok());
+}
+}  // namespace
+
 int main() {
   using namespace kvaf;
   unsetenv("KVAF_SCATTER_PIPELINE");
@@ -523,31 +636,7 @@ int main() {
     auto owner = CreateSequentialBatchGet(algorithm, config);
     auto resources = owner->TakeResources();
     assert(resources && resources->Initialize(region).ok());
-    const GetGraphOptions options{request.output, exec.execution.stream,
-                                  static_cast<uint32_t>(request.indices.bytes / sizeof(int32_t))};
-    auto first = owner->CreateExecutionState();
-    auto last = owner->CreateExecutionState();
-    first->graph_node = last->graph_node = true;
-    assert(owner->BindExecutionState(first.get()).ok() && owner->PrepareGetGraph(options).ok());
-    assert(owner->BindExecutionState(last.get()).ok() && owner->PrepareGetGraph(options).ok());
-    assert(!resources->Close().ok());
-    auto graph_exec = exec;
-    graph_exec.execution.synchronize = false;
-    graph_exec.execution.graph_lease = 1;
-    capturing = allow_queued_launches = true;
-    assert(owner->BindExecutionState(first.get()).ok() && owner->ExecuteBatchGet(graph_exec).ok());
-    graph_exec.execution.graph_lease = 2;
-    assert(owner->BindExecutionState(last.get()).ok() && owner->ExecuteBatchGet(graph_exec).ok());
-    assert(launch_options.back() & kScatterDeviceSequence);
-    capturing = allow_queued_launches = false;
-    assert(owner->CheckBatchGetStatus(options.stream).ok());
-    assert(owner->BindExecutionState(first.get()).ok() && owner->CheckBatchGetStatus(options.stream).ok());
-    assert(owner->FinishGetGraph(options.stream, false).ok());
-    assert(owner->BindExecutionState(last.get()).ok() && owner->FinishGetGraph(options.stream, false).ok());
-    assert(owner->BindExecutionState(nullptr).ok());
-    auto eager = exec;
-    eager.execution.synchronize = true;
-    assert(owner->ExecuteBatchGet(eager).ok() && sequences.back() == 3);
+    CheckGraphLifetimes(*owner, exec, true);
     assert(resources->Close().ok());
   }
   {
@@ -780,30 +869,7 @@ int main() {
   {
     auto owner = CreateSequentialBatchGet(algorithm, config);
     assert(owner->Initialize(region).ok());
-    auto eager = exec;
-    eager.execution.synchronize = true;
-    assert(owner->ExecuteBatchGet(eager).ok() && sequences.back() == 1);
-    auto node = owner->CreateExecutionState();
-    node->graph_node = true;
-    assert(owner->BindExecutionState(node.get()).ok());
-    const GetGraphOptions options{request.output, exec.execution.stream,
-                                  static_cast<uint32_t>(request.indices.bytes / sizeof(int32_t))};
-    assert(owner->PrepareGetGraph(options).ok());
-    assert(!owner->ExecuteBatchGet(eager).ok() && !owner->Shutdown().ok());
-    auto capture = exec;
-    capture.execution.synchronize = false;
-    capture.execution.graph_lease = 1;
-    capturing = true;
-    assert(owner->ExecuteBatchGet(capture).ok() && sequences.back() == 0);
-    capturing = false;
-    auto replay = std::move(work.back());
-    work.pop_back();
-    assert(!owner->CheckBatchGetStatus(options.stream).ok());
-    work.push_back(std::move(replay));
-    assert(owner->CheckBatchGetStatus(options.stream).ok());
-    assert(owner->FinishGetGraph(options.stream, false).ok());
-    assert(owner->BindExecutionState(nullptr).ok());
-    assert(owner->ExecuteBatchGet(eager).ok() && sequences.back() == 3);
+    CheckGraphLifetimes(*owner, exec, false);
     assert(owner->Shutdown().ok() && !allocations && !refs);
   }
   allow_queued_launches = true;

@@ -21,15 +21,6 @@ Status PrepareGatherBatchGetArguments(const BatchGetExecRequest& exec, const Gat
   return Status::OK();
 }
 
-Status QueryCapture(aclrtStream stream, bool* capturing) {
-  aclmdlRICaptureStatus capture = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
-  aclmdlRI id = nullptr;
-  if (aclmdlRICaptureGetInfo(stream, &capture, &id) != ACL_SUCCESS)
-    return sequential_detail::Error("query stream capture state");
-  *capturing = capture != ACL_MODEL_RI_CAPTURE_STATUS_NONE;
-  return Status::OK();
-}
-
 Status ValidateLane(const GatherLaunchView& view, const KvafSequentialStatus& lane, uint32_t worker,
                     uint64_t expected, uint64_t phase, uint64_t result) {
   if (lane.magic == KVAF_SEQ_STATUS_MAGIC && lane.sequence == expected &&
@@ -44,24 +35,23 @@ Status ValidateLane(const GatherLaunchView& view, const KvafSequentialStatus& la
 
 Status ReadGraphStatus(const GatherLaunchView& view, const GatherInvocation& node, bool require_replay) {
   const auto& graph = node.graph;
-  const auto copied = aclrtMemcpyAsync(view.status_host, view.StatusBytes(), view.status_device,
+  const auto copied = aclrtMemcpyAsync(view.status_host, view.StatusBytes(), graph.device,
                                       view.StatusBytes(), ACL_MEMCPY_DEVICE_TO_HOST, graph.stream);
   if (copied != ACL_SUCCESS) { view.progress.health.failed = true; return view.AclFailure("copy_graph_status", copied); }
   const auto synchronized = aclrtSynchronizeStream(graph.stream);
   if (synchronized != ACL_SUCCESS) { view.progress.health.failed = true; return view.AclFailure("graph_synchronize", synchronized); }
+  if (!GraphNodeHasRun(view.status_host, view.cores))
+    return require_replay ? Status::InvalidState("Gather graph node has not been replayed") : Status::OK();
   const auto* lanes = static_cast<const KvafSequentialStatus*>(view.status_host);
   const auto observed = lanes[0].sequence;
+  if (!observed || observed > UINT32_MAX) {
+    view.progress.health.failed = true;
+    return sequential_detail::Error("invalid Gather graph sequence");
+  }
   for (uint32_t i = 0; i < view.cores; ++i) {
     auto status = ValidateLane(view, lanes[i], i, observed, KVAF_SEQ_COMPLETE, KVAF_SEQ_OK);
     if (!status.ok()) return status;
   }
-  if (observed < view.progress.sequence || observed > UINT32_MAX) {
-    view.progress.health.failed = true;
-    return sequential_detail::Error("invalid Gather graph sequence");
-  }
-  if (require_replay && observed == graph.initial_sequence)
-    return Status::InvalidState("Gather graph has not been replayed");
-  view.progress.sequence = observed;
   return Status::OK();
 }
 
@@ -255,54 +245,44 @@ Status GatherHostOperator::Drain(const GatherLaunchView& view, const GatherInvoc
 
 Status GatherHostOperator::PrepareGraph(const GetGraphOptions& options,
     const GatherLaunchView& view, GatherInvocation& node, GatherInvocation& eager) {
-  if (!view.initialized || view.progress.health.failed || !node.graph_node || view.progress.live_graph || eager.pending ||
-      view.profiling || view.args.probe || view.progress.sequence == UINT32_MAX)
-    return Status::InvalidState("Gather requires one graph lease on an idle provider without profiling or probes");
+  if (!view.initialized || view.progress.health.failed || !node.graph_node || eager.pending ||
+      view.profiling || view.args.probe)
+    return Status::InvalidState("Gather graph requires an idle provider without profiling or probes");
   const auto valid = view.common.Validate(&node, ExecutionDirection::Get);
   if (!valid.ok()) return valid;
   if (!options.stream || !options.output.valid() || options.output.device != DeviceKind::kNpu ||
       !options.request_capacity)
     return Status::InvalidArgument("invalid Gather graph stream, output or capacity");
   const auto stream = static_cast<aclrtStream>(options.stream);
-  bool capturing = false;
-  auto status = QueryCapture(stream, &capturing);
+  auto status = RequireOutsideGetCapture(stream);
   if (!status.ok()) return status;
-  if (capturing) return Status::InvalidState("prepare the Gather graph lease before capture");
-  auto* lanes = static_cast<KvafSequentialStatus*>(view.status_host);
-  for (uint32_t i = 0; i < view.cores; ++i)
-    lanes[i] = {KVAF_SEQ_STATUS_MAGIC, view.progress.sequence, KVAF_SEQ_OK, KVAF_SEQ_COMPLETE, 0, 0, 0, 0};
-  const auto copied = aclrtMemcpy(view.status_device, view.StatusBytes(), view.status_host,
-                                 view.StatusBytes(), ACL_MEMCPY_HOST_TO_DEVICE);
-  if (copied != ACL_SUCCESS) return view.AclFailure("initialize_graph_status", copied);
+  if (node.graph.device || (view.progress.graphs.stream && view.progress.graphs.stream != stream))
+    return Status::InvalidState("prepare Gather graph leases on one stream");
   uint64_t entity = 0;
   if (view.outputs.Acquire(options.output, &node.output_buffer, &entity)) return Error("register graph output");
-  node.graph = {stream, view.progress.sequence, entity, false};
-  view.progress.live_graph = &node;
-  eager.profile_valid = false;
-  return Status::OK();
+  status = view.progress.graphs.Prepare(stream, view.StatusBytes(), node.graph);
+  if (!status.ok()) view.outputs.Release(node.output_buffer);
+  else node.graph_output_entity = entity;
+  return status;
 }
 Status GatherHostOperator::CheckGraph(void* stream, const GatherLaunchView& view, const GatherInvocation& node) {
-  if (view.progress.live_graph != &node || !node.graph_node || !node.graph.captured || node.graph.stream != stream || view.progress.health.failed)
+  if (!node.graph_node || !node.graph.captured || node.graph.stream != stream || view.progress.health.failed)
     return Status::InvalidState("check Gather replay using its captured graph lease and stream");
   const auto valid = view.common.Validate(&node, ExecutionDirection::Get);
   if (!valid.ok()) return valid;
-  bool capturing = false;
-  auto status = QueryCapture(node.graph.stream, &capturing);
+  auto status = RequireOutsideGetCapture(node.graph.stream);
   if (!status.ok()) return status;
-  if (capturing) return Status::InvalidState("finish Gather graph capture before checking replay");
   return ReadGraphStatus(view, node, true);
 }
 Status GatherHostOperator::FinishGraph(void* stream, bool discard,
     const GatherLaunchView& view, GatherInvocation& node) {
-  if (view.progress.live_graph != &node || !node.graph_node || !node.graph.stream || node.graph.stream != stream)
+  if (!node.graph_node || !node.graph.device || node.graph.stream != stream)
     return Status::InvalidState("finish Gather using its prepared graph lease and stream");
   if (view.progress.health.failed && !discard) return Status::InvalidState("destroy and discard the failed Gather graph");
   const auto valid = view.common.Validate(&node, ExecutionDirection::Get);
   if (!valid.ok()) return valid;
-  bool capturing = false;
-  auto status = QueryCapture(node.graph.stream, &capturing);
+  auto status = RequireOutsideGetCapture(node.graph.stream);
   if (!status.ok()) return status;
-  if (capturing) return Status::InvalidState("finish Gather graph capture before releasing its lease");
   if (node.graph.captured && !view.progress.health.failed) {
     status = ReadGraphStatus(view, node, false);
     if (!status.ok() && !discard) return status;
@@ -310,14 +290,13 @@ Status GatherHostOperator::FinishGraph(void* stream, bool discard,
   if (view.progress.health.failed) {
     const auto synchronized = aclrtSynchronizeStream(node.graph.stream);
     if (synchronized != ACL_SUCCESS) return view.AclFailure("discard_graph_synchronize", synchronized);
-    node.recovery_fenced = true;
-    // Failed DMA may still reference the registration after this node is unbound.
-    view.outputs.Preserve(node.output_buffer);
-  } else {
-    view.outputs.Release(node.output_buffer);
   }
-  node.graph = {};
-  view.progress.live_graph = nullptr;
+  status = view.progress.graphs.Release(node.graph, view.progress.health.failed);
+  if (!status.ok()) return status;
+  // The transport keeps the cached MR until its queues have been quiesced.
+  // Dispatcher retains the graph's output storage through failure recovery.
+  view.outputs.Release(node.output_buffer);
+  node.graph_output_entity = 0;
   return Status::OK();
 }
 
@@ -343,21 +322,22 @@ Status GatherHostOperator::Execute(const BatchGetExecRequest& exec, const Gather
   if (!exec.request || !exec.execution.stream) return Status::InvalidArgument("BatchGet needs request and stream");
   const bool attach_graph = exec.execution.graph_lease != 0;
   const auto stream = static_cast<aclrtStream>(exec.execution.stream);
-  if (view.progress.live_graph && !attach_graph)
-    return Status::InvalidState("release the Gather graph lease before eager BatchGet");
+  if (view.progress.graphs.stream && view.progress.graphs.stream != stream)
+    return Status::InvalidState("Gather eager and graphs must share one stream while leases are live");
   if (attach_graph || !exec.execution.trusted_npu_request) {
     bool capturing = false;
-    auto status = QueryCapture(stream, &capturing);
+    auto status = QueryGetCapture(stream, &capturing);
     if (!status.ok()) return status;
     if (attach_graph) {
       auto& node = active;
-      if (!capturing || !node.graph_node || view.progress.live_graph != &node ||
+      if (!capturing || !node.graph_node || !node.graph.device || invocation.pending ||
           node.graph.stream != stream || node.graph.captured || exec.execution.synchronize)
         return Status::InvalidState("capture Gather with its unused graph lease and stream");
       auto args = view.args;
       status = PrepareGatherBatchGetArguments(exec, view, args);
       if (!status.ok()) return status;
-      args.request.channel_entity = node.graph.output_entity;
+      args.request.channel_entity = node.graph_output_entity;
+      args.request.core_status = Ptr(node.graph.device);
       args.sequence = 0;
       node.graph.captured = true;
       if (KvafGatherBatchGetLaunch(&args, stream)) {
@@ -391,10 +371,11 @@ Status GatherHostOperator::Execute(const BatchGetExecRequest& exec, const Gather
     return Error("register output");
   invocation.head_start = args.head_start;
   args.sequence = ++view.progress.sequence;
+  if (view.progress.graphs.leases) args.reserved |= kGatherCheckSharedFailure;
   args.profile = view.profiling ? Ptr(view.profile_device) : 0;
   invocation.pending_profile = view.profiling;
   invocation.pending_status_check = exec.execution.synchronize || view.profiling ||
-      args.probe || view.check_async_status;
+      args.probe || view.check_async_status || view.progress.graphs.leases;
   const auto launch_begin = view.profiling ? BatchGetProfileNowNs() : 0;
   if (view.profiling) {
     invocation.latest_profile.sequence = view.progress.sequence;

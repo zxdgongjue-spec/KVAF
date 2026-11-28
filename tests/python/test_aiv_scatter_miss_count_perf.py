@@ -22,7 +22,7 @@ from aiv_batch_get_test_common import shutdown_runtime
 from utils.batch_get_workload import (generate_request_plan, refresh_request_buffers,
                                      sort_request_plan_prefix)
 from utils.dsa_keys import build_dsa_keys
-from utils.get_graph import end_get_graph_leases
+from utils.get_graph import end_get_graph_leases, validate_aiv_sequential_graphs
 from utils.get_options import add_workload_arguments, environment_int, validate_workload_shape
 from utils.npu_eids import parse_npu_eids
 from utils.statistics import percentile
@@ -104,6 +104,8 @@ def arguments(argv=None):
                         help="build the suffix while the head control WRITE is in flight (default: 0)")
     parser.add_argument("--acl-graph", action="store_true",
                         help="capture multiple BatchGet nodes and replay them with one final synchronization")
+    parser.add_argument("--multi-graph-check", action="store_true",
+                        help="check two resident Scatter graphs and eager before graph timing")
     parser.add_argument("--graph-calls", type=int, default=8,
                         help="BatchGet nodes per graph (default: 8); eager mode always measures one call")
     parser.add_argument("--completion-scope", choices=("device", "stream", "native-stream"), default="device",
@@ -160,6 +162,8 @@ def arguments(argv=None):
 
 
 def validate_scatter(args):
+    if args.multi_graph_check and not args.acl_graph:
+        return "multi-graph-check requires --acl-graph"
     if not 1 <= args.aiv_cores <= 8:
         return "CPU-push scatter supports 1..8 AIV cores; 16/32-core reference points are unsupported"
     if scatter_payload_jettys(args) > SCATTER_MAX_JETTYS:
@@ -267,12 +271,12 @@ def statistics_ns(values, payload=None):
     return result
 
 
-def complete_outside_measurement(runtime, profiling, check_replay=None):
+def complete_outside_measurement(runtime, profiling, check_replay=None, graph_lease=0):
     if check_replay:
         check_replay()
     if profiling:
         # Snapshot drains/checks all business statuses before copying records.
-        return list(runtime.scatter_profile())
+        return list(runtime.scatter_profile(graph_lease=graph_lease))
     if not check_replay:
         runtime.drain_get()
     return None
@@ -292,7 +296,8 @@ def warmup_calls(runtime, torch, args, refresh_inputs, submit, wait, check_repla
         complete_outside_measurement(runtime, args.kernel_profile)
 
 
-def measure_call(runtime, args, iteration, submit, wait, check_replay=None, clock=time.perf_counter_ns):
+def measure_call(runtime, args, iteration, submit, wait, check_replay=None, clock=time.perf_counter_ns,
+                 graph_lease=0):
     calls = graph_call_count(args)
     begin = clock()
     submit()
@@ -311,7 +316,7 @@ def measure_call(runtime, args, iteration, submit, wait, check_replay=None, cloc
         sample[f"{args.completion_scope}_sync_ns"] = (completed - submitted) / calls
     if args.kernel_profile:
         begin = clock()
-        records = complete_outside_measurement(runtime, True, check_replay)
+        records = complete_outside_measurement(runtime, True, check_replay, graph_lease)
         metrics = profile_metrics(records, args.aiv_cores, args.miss_count,
                                   args.token_bytes, args.kernel_profile_clock_mhz)
         if calls == 1:
@@ -320,7 +325,6 @@ def measure_call(runtime, args, iteration, submit, wait, check_replay=None, cloc
             # Each graph node overwrites the slab. Export the final node's
             # measured scope, separately from the per-call graph average.
             sample["sequence"] = metrics["sequence"]
-            sample["sequence_first"] = metrics["sequence"] - calls + 1
             sample["last_call_profile"] = metrics
             sample.update({key: metrics[key] for key in WINDOW_PROFILE_FIELDS})
             if metrics["profile_window_count"] > 1:
@@ -492,19 +496,19 @@ def run_case(args):
             view = runtime.access_table_view(table, device="npu", capacity=args.table_capacity)
             torch.npu.synchronize()
 
-        def verify(inputs, *, label, guard=False, active_count=args.miss_count):
+        def verify(inputs, *, label, guard=False, active_count=args.miss_count, result=output):
             if not active_count:
-                if guard and torch.count_nonzero(output).item():
+                if guard and torch.count_nonzero(result).item():
                     raise AssertionError(f"empty scatter wrote output rows at {label}")
                 return
             rows = inputs[2][:active_count].to(torch.int64)
             slots = (inputs[1][:active_count] // args.token_bytes).to(torch.int64)
-            actual = output.index_select(0, rows)
+            actual = result.index_select(0, rows)
             if not torch.equal(actual, pattern.index_select(0, slots)):
-                details = describe_payload_mismatch(output, rows, slots, pattern)
+                details = describe_payload_mismatch(result, rows, slots, pattern)
                 raise AssertionError(f"aligned scatter payload mismatch at {label} host_windows={details}")
             if guard and active_count < args.request_length and \
-                    torch.count_nonzero(output).item() != torch.count_nonzero(actual).item():
+                    torch.count_nonzero(result).item() != torch.count_nonzero(actual).item():
                 raise AssertionError(f"aligned scatter wrote outside active output rows at {label}")
 
         log_phase("preflight", "begin")
@@ -539,6 +543,15 @@ def run_case(args):
                 stream.synchronize if args.completion_scope == "stream" else torch.npu.synchronize)
         if graph_mode and args.kernel_profile:
             runtime.start_scatter_profile()  # Captured kernel options are fixed at preparation.
+        if graph_mode:
+            execution = kvaf.GetExecutionConfig("urma", "aiv", "scatter")
+        if args.multi_graph_check:
+            with setup_phase(report, "multi_graph_check"):
+                validate_aiv_sequential_graphs(
+                    runtime, torch, kvaf, execution, stream, view, fixed_inputs, output, args.miss_count,
+                    lambda result, count: verify(fixed_inputs, label="multi_graph", guard=True,
+                                                 active_count=count, result=result),
+                    guard=0, scatter_window_rows=SCATTER_WINDOW_ROWS if args.kernel_profile else None)
         with setup_phase(report, "prepare_submit"):
             if calls > 1:
                 # Validate every node's request/output mapping before capture.
@@ -554,7 +567,6 @@ def run_case(args):
                     complete_outside_measurement(runtime, args.kernel_profile)
                     verify(inputs, label=f"eager_preflight_node_{node}", guard=True)
             if graph_mode:
-                execution = kvaf.GetExecutionConfig("urma", "aiv", "scatter")
                 for _ in input_plans:
                     graph_leases.append(runtime.begin_get_graph(execution, output, args.request_length, stream))
 
@@ -623,7 +635,8 @@ def run_case(args):
             refresh_inputs()
             torch.npu.synchronize()  # Same pre-call isolation as the reference.
             report["samples"][phase].append(
-                measure_call(runtime, args, iteration, submit, wait, check_replay))
+                measure_call(runtime, args, iteration, submit, wait, check_replay,
+                             graph_lease=graph_leases[-1] if graph_leases else 0))
         log_phase("measure", "end")
         verify(input_plans[-1], label="last_sample", guard=args.output_access_pattern == "contiguous")
         samples = report["samples"][phase]
@@ -694,6 +707,8 @@ def case_command(args):
     command.extend(("--completion-scope", args.completion_scope))
     if args.acl_graph:
         command.append("--acl-graph")
+    if args.multi_graph_check:
+        command.append("--multi-graph-check")
     command.append("--sort-input-indices" if args.sort_input_indices else "--no-sort-input-indices")
     if args.npu_eids:
         command.extend(("--npu-eids", ",".join(args.npu_eids)))

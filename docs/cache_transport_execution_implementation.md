@@ -36,8 +36,8 @@ Put 配置和资源分别由 `default_put`、`put_resources` 决定。
 
 | 新增路径 | Eager、容量与注册 | 图与恢复 |
 |---|---|---|
-| AIV Gather | 单 EID、1–8 核，每 lane 在一次 launch 内独立分窗，输出按 transport 注册，无显式 output lease | 同一实例一个图节点租约，图内禁用 kernel profiling 和探针。失败图需销毁并 discard，关闭 transport 后可通过 Dispatcher 重建 |
-| AIV Scatter | 单 EID、1–8 核，每 65536 条分窗，SGL Push 和 Gather→Push 均复用 owner 的 HBM staging，无显式 output lease | 同一实例的一张图可使用多个节点租约，共用状态 slab 和设备序号。结束失败图须先停止回放、销毁并 discard，再由 Dispatcher 关闭和重建 |
+| AIV Gather | 单 EID、1–8 核，每 lane 在一次 launch 内独立分窗，输出按 transport 注册，无显式 output lease | 多图、多节点与 eager 在同一 stream 串行，节点独立状态。Gather 图禁用 kernel profiling 和探针 |
+| AIV Scatter | 单 EID、1–8 核，每 65536 条分窗，SGL Push 和 Gather→Push 均复用 owner 的 HBM staging，无显式 output lease | 多图、多节点与 eager 在同一 stream 串行，可在多次 replay 后按租约检查最近完成结果及 profile |
 
 两条路径在图存续期间拒绝该配置的普通 Get。跨 stream 并发回放、不同图共用上述实例、
 以及新路径的真机数据正确性和性能均需单独验收。独立 CPU Pull/HBM Pull 保持各自入口。
@@ -833,14 +833,15 @@ Python scope 在同一 Runtime 上不可嵌套，也不能跨线程进入/退出
 声明预算不能代替实际预热；已有图固定工作区后，再要求更大容量可能返回 Busy。
 构建图的容量顺序和模型 dummy 输入应由框架统一管理。
 
-同一 Runtime 的不同图可以有不同 stream，但当前不自动保护共享队列/工作区免于重叠。
+同一 Runtime 的不同图可以有不同 stream。AIV Gather/Scatter 同一实例的各图及 eager
+在图租约存续期间使用同一个 stream。其他路径由调用方保护共享队列/工作区免于重叠。
 可以先等待前一 stream 完成再切换；已有事件依赖也可用于建立等价的执行顺序。
 仅在 Host 上先后调用两张图的异步 replay 不代表设备上已串行。
 
 ### 诊断与失败处理
 
 正常回放只提交图和建立消费依赖。需要按节点检查时，在 capture 外、完成后使用
-`runtime.check_batch_get_status(stream, graph_lease=resources.leases[i])`（AICPU）。
+`runtime.check_batch_get_status(stream, graph_lease=resources.leases[i])`（AICPU 和 AIV Gather/Scatter）。
 profiling 则在 prepare 前对该配置 start，完成后调用
 `runtime.batch_get_kernel_profile(graph_lease=resources.leases[i])`；结束该配置全部图后 stop。
 `batch_get(profile=True)` 是 AICPU 同步调用的 Host 分段接口，不能放入 capture，也不等于
@@ -864,7 +865,7 @@ capture 检查调用配置、输出 storage/地址/大小、请求容量和节�
 索引、offset、miss_count、output_indices 的内容可变，存储地址必须保持有效。
 Python 对输出及 storage 的保活不允许调用方 resize/set_ 或回收其底层 allocation。
 
-一个图固定一个 stream，不同图可以使用不同 stream。外部原生 `graph.replay()` 保留，
+一个图固定一个 stream。不同图的 stream 规则见上文。外部原生 `graph.replay()` 保留，
 KVAF 不代理 replay、不自动记录 event 或维护跨 stream 依赖。应用负责在共享队列/工作区上
 串行执行图与普通 Get，例如先 `stream.synchronize()` 再切换到另一条 stream。图存活期间
 普通 Get/Drain 可以工作，使用自己的状态；预热只能使用已固定容量，不能扩容图依赖。
@@ -883,7 +884,7 @@ profiling 切换和 recover 的阻塞按算法实例判断；关闭 Runtime 前�
 
 AICPU Gather/Scatter 用设备侧 ticket 推进每次 replay 的通信序号。正常结束检查该节点
 最后一次 replay 状态；未 replay 的图可能报未完成，可明确 `discard_result=True` 取消。
-同步或注销失败保留租约。共享 AICPU 会话失败后，先停止回放并销毁引用该算法实例的所有图，
+同步或注销失败保留租约。AICPU 或 AIV Gather/Scatter 的共享会话失败后，先停止回放并销毁引用该算法实例的所有图，
 再逐个调用 `end_get_graph(lease, stream, discard_result=True)`。同实例尚有租约未进入
 丢弃流程时返回 Busy 并保留资源；最后一个租约关闭会话后，重试先前收到 Busy 的租约。
 结束全部图租约后调用 `recover(cfg)`，不能直接复用可能损坏的队列。discard 不跳过 DMA
@@ -901,6 +902,8 @@ URMA AIV 和 UBMEM 的结果处理差异见下表。
 | UBMEM Direct | 同步/异步 eager 和 capture 均不逐次清零 | 等待完成并清理请求，不回读或检查 Get 状态报告；ACL 提交/同步失败仍返回错误 | 同步并回读检查；discard 跳结果检查但不跳同步 |
 | AICPU Gather | 依赖设备 ticket/序号及报告；准备阶段初始化工作区 | 同步排入状态 D2H 并完成检查；异步 submit 不回拷，Drain 才执行 | 检查最新 replay 的完成和序号 |
 | AICPU Scatter | 依赖设备 ticket/序号及报告；准备阶段初始化工作区 | 同步执行 Drain；异步 submit 不回拷，Drain 才执行 | 检查最新 replay 的 worker 状态和序号 |
+| AIV Gather | 每节点准备时清零，回放按节点计数 | 图存续期间的 eager 在 Drain 检查自己的状态 | 同步检查本节点最近一次回放 |
+| AIV Scatter | 每节点准备时清零，回放按节点计数 | Drain 检查 eager 状态 | 同步检查本节点最近一次回放，Scatter profile 可用 `scatter_profile(graph_lease=lease)` 读取 |
 
 UBMEM Put 继续保留状态初始化和覆盖行数检查；Get 不提供逐次初始化哨兵检测，
 而依赖 kernel 覆盖报告。AIV/UBMEM 的显式 profile 快照在执行完成后读取并校验设备报告；

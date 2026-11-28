@@ -1,6 +1,8 @@
 """Captured Get resources and input validation shared by graph benchmarks."""
 
 from contextlib import contextmanager
+import sys
+from types import SimpleNamespace
 
 
 class GraphInputs:
@@ -93,7 +95,7 @@ def captured_get_resources(args, runtime, torch, kvaf, execution, stream, submit
 
 
 @contextmanager
-def captured_get_nodes(args, runtime, torch, kvaf, execution, stream, nodes):
+def captured_get_nodes(args, runtime, torch, kvaf, execution, stream, nodes, *, deferred_discard=None):
     """Keep explicit leases available for the per-node report regression."""
     options = dict(execution.get_kwargs)
     options.pop("output_lease", None)
@@ -129,7 +131,13 @@ def captured_get_nodes(args, runtime, torch, kvaf, execution, stream, nodes):
             stream.synchronize()
             if graph is not None:
                 graph.reset()
-            end_get_graph_leases(runtime, stream, leases, discard=not (replay and replay.validated))
+            discard = sys.exc_info()[0] is not None or not (replay and replay.validated)
+            if discard and deferred_discard is not None:
+                # A failed shared transport can only close after every graph
+                # referencing it has been destroyed and handed to discard.
+                deferred_discard.extend(leases)
+            else:
+                end_get_graph_leases(runtime, stream, leases, discard=discard)
 
 
 def end_get_graph_leases(runtime, stream, leases, *, discard):
@@ -146,6 +154,89 @@ def end_get_graph_leases(runtime, stream, leases, *, discard):
             return
         remaining = [lease for lease, _ in failed]
     raise failed[0][1]
+
+
+def validate_aiv_sequential_graphs(runtime, torch, kvaf, config, stream, table,
+                                   inputs, output, full, verify, *, guard, scatter_window_rows=None):
+    """Run the same multi-graph lifecycle for AIV Gather and Scatter outside timing."""
+    indices, offsets, rows = inputs
+    args = SimpleNamespace(graph_api="acl", request_length=indices.numel())
+    execution = SimpleNamespace(get_config=config, get_kwargs={"execution": config})
+    counts = [torch.full((1,), full, dtype=torch.int32, device=output.device) for _ in range(4)]
+    outputs = [torch.empty_like(output) for _ in range(3)] + [output]
+
+    def submit(index, options):
+        runtime.batch_get(table, indices, offsets, counts[index], rows, outputs[index],
+                          stream=stream, **options)
+
+    def node(index):
+        return outputs[index], lambda options: submit(index, options)
+
+    def prepare(active):
+        for index, count in active.items():
+            counts[index].fill_(count)
+            outputs[index].fill_(guard)
+        torch.npu.synchronize()
+
+    def check(index, lease, active, replays):
+        runtime.check_batch_get_status(stream, graph_lease=lease)
+        verify(outputs[index], active)
+        if scatter_window_rows is not None:
+            snapshot = runtime.scatter_profile(graph_lease=lease)
+            final_rows = (active - 1) % scatter_window_rows + 1 if active else 0
+            if (any(p["sequence"] != replays for p in snapshot)
+                    or sum(p["requests"] for p in snapshot) != final_rows):
+                raise AssertionError("Scatter graph profile does not match this node's replay and final window")
+
+    deferred = []
+    prepare(dict.fromkeys(range(4), full))
+    try:
+        with captured_get_nodes(args, runtime, torch, kvaf, execution, stream, [node(0), node(1)],
+                                deferred_discard=deferred) as (a, al):
+            with captured_get_nodes(args, runtime, torch, kvaf, execution, stream, [node(2)],
+                                    deferred_discard=deferred) as (b, bl):
+                b.replay()
+                check(2, bl[0], full, 1)
+                for lease in al:
+                    try:
+                        runtime.check_batch_get_status(stream, graph_lease=lease)
+                    except ValueError as error:
+                        if "has not been replayed" not in str(error):
+                            raise
+                    else:
+                        raise AssertionError("graph A accepted graph B's completion")
+                prepare({0: full, 1: 0})
+                a.replay()
+                check(0, al[0], full, 1)
+                check(1, al[1], 0, 1)
+                partial = full // 2
+                prepare({3: partial})
+                submit(3, execution.get_kwargs)
+                runtime.drain_get()
+                verify(outputs[3], partial)
+                prepare({0: partial, 1: full})
+                a.replay()
+                a.replay()
+                check(0, al[0], partial, 3)
+                check(1, al[1], full, 3)
+                check(2, bl[0], full, 1)
+                b.validated = True
+            check(1, al[1], full, 3)
+            prepare({0: full, 1: partial})
+            a.replay()
+            check(0, al[0], full, 4)
+            check(1, al[1], partial, 4)
+            a.validated = True
+    finally:
+        if deferred:
+            original = sys.exc_info()[1]
+            try:
+                end_get_graph_leases(runtime, stream, deferred, discard=True)
+            except Exception as error:
+                if original is None:
+                    raise
+                print(f"AIV multi-graph discard also failed: {error}", file=sys.stderr, flush=True)
+    print("AIV_GET_MULTI_GRAPH_CORRECTNESS_PASS", flush=True)
 
 
 def validate_graph_inputs(graph, inputs, check, count, replays):

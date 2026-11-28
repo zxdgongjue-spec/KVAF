@@ -134,8 +134,10 @@ Status ScatterResources::InitializePush(const peer::PeerRegion& peer, bool cpu_g
 
 Status ScatterResources::Close() {
   std::lock_guard<std::mutex> lock(mutex);
-  if (progress.graph.leases)
+  if (progress.graphs.leases)
     return Status::InvalidState("release Scatter graph leases before shutdown");
+  auto spare_status = progress.graphs.ReleaseSpareStatus();
+  if (!spare_status.ok()) return spare_status;
   // A normal close must let the CPU finish serving the pending request first.
   // On execution errors, keep closing the transports before releasing memory.
   const auto execution_status = progress.health.failed ? Status::OK() :
@@ -272,10 +274,11 @@ Status ScatterResources::SetProfiling(bool enabled) {
   if (!s.initialized) return Status::NotInitialized("scatter is not initialized");
   auto result = ScatterHostOperator::Drain(View(), *active, *eager);
   if (!result.ok()) return result;
-  if (s.progress.graph.stream && enabled != ScatterProfileEnabled(s.args.reserved))
+  if (s.progress.graphs.leases && enabled != ScatterProfileEnabled(s.args.reserved))
     return Status::InvalidState("detach the Scatter graph before changing profiling");
   s.args.reserved = ScatterWithProfiling(s.args.reserved, enabled);
   s.progress.profile_ready = false;
+  s.progress.last_checked_graph = nullptr;
   views.Prepare(ExecutionDirection::Get);
   return Status::OK();
 }

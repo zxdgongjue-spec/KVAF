@@ -766,10 +766,10 @@ Status NpuRuntime::SetScatterProfiling(bool enabled) {
       GetExecutionConfig{Transport::Urma, Executor::Aiv, GetAlgorithm::Scatter});
 }
 
-Status NpuRuntime::CopyScatterProfiles(std::vector<ScatterBatchGetCoreProfile>* out) const {
+Status NpuRuntime::CopyScatterProfiles(std::vector<ScatterBatchGetCoreProfile>* out, std::uint64_t graph_lease) const {
   if (!ddr_initialized()) return Status::NotInitialized("initialize DDR before Scatter profiling");
   return impl_->dispatcher->CopyGetProfileDetails({Transport::Urma, Executor::Aiv, GetAlgorithm::Scatter}, true,
-      [out](const AccessOperator& op) { return op.CopyScatterProfiles(out); });
+      [out](const AccessOperator& op) { return op.CopyScatterProfiles(out); }, graph_lease);
 }
 
 Status NpuRuntime::SetGatherBatchGetProfiling(bool enabled) {

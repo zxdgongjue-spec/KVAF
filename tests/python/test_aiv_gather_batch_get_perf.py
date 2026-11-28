@@ -37,6 +37,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from aiv_batch_get_common import kernel_paths, shutdown_runtime
+from utils.get_graph import validate_aiv_sequential_graphs
 
 
 GATHER_WINDOW_ROWS = 65_536
@@ -501,10 +502,14 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--acl-graph", action="store_true",
                         help="capture one Gather READ and time device completion after each replay")
+    parser.add_argument("--multi-graph-check", action="store_true",
+                        help="check two resident Gather graphs and eager before single-node graph timing")
     parser.add_argument("--request-count", type=int, default=REQUEST_COUNT)
     parser.add_argument("--warmup", type=int, default=WARMUP)
     parser.add_argument("--iterations", type=int, default=ITERATIONS)
     args = parser.parse_args(argv)
+    if args.multi_graph_check and not args.acl_graph:
+        parser.error("--multi-graph-check requires --acl-graph")
     profile_samples = 0 if args.acl_graph else PROFILE_SAMPLES
     if os.environ.get("KVAF_RUN_NPU_TESTS") != "1":
         print("SKIP: set KVAF_RUN_NPU_TESTS=1 on the A5/CANN target")
@@ -659,6 +664,22 @@ def main(argv=None) -> int:
         if args.acl_graph:
             stream = torch.npu.current_stream()
             execution = kvaf.GetExecutionConfig("urma", "aiv", "gather")
+            if args.multi_graph_check:
+                # Partial requests can shift lane boundaries. Contiguous
+                # output keeps every coalesced SGE valid across those cuts.
+                graph_rows_cpu = (torch.arange(1, args.request_count + 1, dtype=torch.int32)
+                                  if coalesce else rows_cpu)
+                graph_rows = graph_rows_cpu.to(device) if coalesce else rows
+
+                def verify_graph_output(result, active):
+                    wanted = torch.full_like(expected, 0xAD)
+                    wanted[graph_rows_cpu[:active].long()] = expected[rows_cpu[:active].long()]
+                    if not torch.equal(result.cpu(), wanted):
+                        raise AssertionError("Gather multi-graph payload/guard mismatch")
+
+                validate_aiv_sequential_graphs(
+                    runtime, torch, kvaf, execution, stream, view, (indices, offsets, graph_rows),
+                    output, args.request_count, verify_graph_output, guard=0xAD)
             graph_lease = runtime.begin_get_graph(execution, output, args.request_count, stream)
             graph = kvaf.AclGraph()
             graph.capture_begin(stream)

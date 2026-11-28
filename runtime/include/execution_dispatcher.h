@@ -46,7 +46,8 @@ class ExecutionDispatcher final : public AccessOperator {
                          std::uint64_t graph_lease = 0);
   Status CheckGetStatus(std::optional<GetExecutionConfig>, void* stream, std::uint64_t graph_lease = 0);
   Status CopyGetProfileDetails(GetExecutionConfig, bool drain_pending,
-                               const std::function<Status(const AccessOperator&)>&);
+                               const std::function<Status(const AccessOperator&)>&,
+                               std::uint64_t graph_lease = 0);
   const ExecutionPolicy& policy() const { return policy_; }
  private:
   PutExecutionContext* FindPutInstanceLocked(PutExecutionConfig) const;

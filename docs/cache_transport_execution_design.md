@@ -349,9 +349,12 @@ runtime.batch_get(
 
 ### 11.1 Get 的 graph 契约
 
-四种已接入 Get 均可通过 Python `runtime.graph_resources()` 管理图依赖：URMA AIV Direct、UBMEM AIV Direct、URMA AICPU Gather、URMA AICPU Scatter。一个资源对象对应一张外部模型图；内部仍为每次 Get 分配独立节点租约，无需用户提供节点清单。底层显式 `begin_get_graph/end_get_graph` 保留。新增 AIV Gather 的单节点图和 AIV Scatter 的同图多节点通过同一租约接口准备。
-两者在图租约有效期内独占相应 provider 的驻留工作区。Gather 图禁止 kernel profiling 与探针。
-这些约束及失败恢复验收范围见实现与验证文档。
+URMA AIV Direct/Gather/Scatter、UBMEM AIV Direct 与 URMA AICPU Gather/Scatter
+可通过 Python `runtime.graph_resources()` 管理图依赖。一个资源对象对应一张外部模型图，
+每次 Get 有自己的节点租约。底层显式 `begin_get_graph/end_get_graph` 保留。
+AIV Gather/Scatter 的 eager 与各图节点使用独立状态，驻留 session、队列和大块工作区
+由同一 stream 串行复用。K 端通信序号按工作区的传输进度递增，独立于各节点的 replay 计数。
+Gather 图禁止 kernel profiling 与探针。
 
 ```text
 resources.prepare(stream)
@@ -367,9 +370,9 @@ resources.capture(stream) + 外部 torch/ACL capture
 ```
 
 - 只收集 `prepare` scope 中的一次目标 forward；其他预热无需放入该 scope。真实执行，不是只记录调用；相同输出出现两次也产生两个独立节点。未在预热中出现的分支不能在捕获中补注册。miss_count 的值不属于准备契约，可在原存储中更新。
-- 单张图的准备、捕获、回放、结束使用固定 stream；不同图允许不同 stream。调用方负责共享队列/工作区不会重叠执行，必要时自行同步或建立依赖；KVAF 不包装 replay、不自动插入跨 stream event、不检测任意外部图的在途状态。
+- 单张图的准备、捕获、回放、结束使用固定 stream。AIV Gather/Scatter 的同一实例在图存续期间要求各图及 eager 使用同一 stream。其余路径沿用调用方在不同 stream 间串行调度的约定。KVAF 保留原生 replay，由调用方保证外部图的执行顺序。
 - 捕获前完成模块、注册、workspace 与 slot 准备；捕获/回放不触发首次建链、动态设备注册/分配或 Host Drain。捕获调用须异步且不携带逐调用 Host profile。AICPU 用设备 ticket 推进通信序号。
-- 原有四种 Get 在图存活期间仍允许串行普通 Get 和 Drain，并继续遵循各 provider 的输出绑定约束。普通调用使用自己的状态，图节点完成报告独立保留。图引用固定该实例的已准备容量及资源地址；会破坏这些依赖的扩容、恢复、profiling 切换应拒绝，其他实例不因存在无关图而被全局阻止。Runtime 关闭仍须先结束全部图。
+- 图存活期间允许串行普通 Get 和 Drain，并继续遵循各 provider 的输出绑定约束。普通调用使用自己的状态，图节点完成报告独立保留。图引用固定该实例的已准备容量及资源地址；会破坏这些依赖的扩容、恢复、profiling 切换应拒绝，其他实例不因存在无关图而被全局阻止。Runtime 关闭仍须先结束全部图。
 - URMA AIV Direct 的图与普通 Get 可以在同一通信上下文复用匹配范围的输出注册，并分别持有引用。AIV Gather 的图节点持有其输出注册，失败时由 owner 保留至 DMA 安全停止。UBMEM 和 Scatter 继续使用各自的内存访问方式。
 - caller 保持图使用的表、输入输出和 stream 有效，不得 resize/替换存储。Python 保留 Tensor 和 storage，RuntimeCore 保留节点的 AccessTable 引用；引用保活不等于允许原地改变 allocation。捕获异常也必须先退出捕获并销毁外部图，再显式 close/discard；不能依靠析构推断外部 replay 已停止。
 - 图内可按各次配置使用不同 Get 算法；Put 不进入图。同方向并发回放仍不受支持，代码支持范围与真机验收结果分开记录。
@@ -378,9 +381,9 @@ resources.capture(stream) + 外部 torch/ACL capture
 
 AIV Direct graph 不增加逐次 status 清零或结果回拷；UBMEM graph 不在 kernel 前追加 status memset，结束时仍同步并检查结果；AICPU 显式状态检查在 replay 完成后执行。不能用统一的“每次重放先清零并回读状态”描述四种算法。
 
-kernel profiling 在取得 graph lease 前按配置启用，每轮执行完成后读取，结束图与租约后再关闭。状态查询和 profile 路由到指定配置的驻留实例；省略配置使用 Runtime 默认 Get。图报告始终用 `graph_lease=lease` 选择节点（包括只有一个节点时），可由 `resources.leases` 取得；省略租约查询普通实例结果，避免与 eager 共存时产生歧义。单卡性能入口默认报告算子总耗时和带宽，`--kernel-profile` 增加分段明细。具体接口及结束后保留最后 profile 的规则见实现文档。
+kernel profiling 在取得 graph lease 前按配置启用，每轮执行完成后读取，结束图与租约后再关闭。用 `graph_lease=lease` 选择图节点，可由 `resources.leases` 取得。AIV Scatter 使用 `scatter_profile(graph_lease=lease)`，先检查该节点的最新状态。具体接口及结束后保留最后 profile 的规则见实现文档。
 
-正常结束和 discard 均须保证回放已停止；同步或注销失败保留资源与租约供重试。AICPU 捕获但未重放的图正常结束会报告未完成，可显式 discard。共享 AICPU 会话失败后，先销毁引用同一算法实例的全部图，再对各租约调用 `end_get_graph(..., discard_result=True)`；尚有同实例租约未进入丢弃流程时返回 Busy。最后一个租约关闭会话后，重试此前收到 Busy 的租约；结束全部图租约后再 `recover(config)`。具体顺序见实现文档，不能复用可能损坏的队列，也不能把 discard 解释为忽略未决 DMA。
+正常结束和 discard 均须保证回放已停止；同步或注销失败保留资源与租约供重试。共享会话失败后，先销毁引用同一算法实例的全部图，再对各租约调用 `end_get_graph(..., discard_result=True)`。尚有同实例租约未进入丢弃流程时返回 Busy。最后一个租约关闭会话后，重试此前收到 Busy 的租约；结束全部图租约后再 `recover(config)`。
 
 ### 11.3 关闭与 Pull 模块
 
