@@ -20,6 +20,7 @@
 #include "batch_put_abi.h"
 #include "direct_hccp/direct_hccp_session.h"
 #include "kvaf_aiv_batch_put.h"
+#include "kvaf_aiv_put_input_cache.h"
 #endif
 
 namespace kvaf {
@@ -205,8 +206,9 @@ void AivGetSession::ReleaseOutput(KvafBatchGetLocalBuffer* buffer) {
 Status AivPutSession::Reserve(std::size_t rows) {
   return EnsureBatchPutMetadataCapacity(rows, &workspace);
 }
-int AivPutSession::AcquireInput(void* buffer, std::size_t bytes, KvafBatchPutLocalBuffer** out) {
-  return KvafBatchPutLocalBufferAcquire(transport, buffer, bytes, out);
+int AivPutSession::AcquireInput(void* buffer, std::size_t bytes, KvafBatchPutLocalBuffer** out,
+                              const std::shared_ptr<const void>& owner) {
+  return KvafBatchPutLocalBufferAcquireOwned(transport, buffer, bytes, owner, out);
 }
 int AivPutSession::RetireInput(KvafBatchPutLocalBuffer* buffer) {
   return KvafBatchPutLocalBufferRetire(buffer);
@@ -335,6 +337,11 @@ Status AivExecutionResources::PrepareInput(const PutInputOptions& options, AivIn
   if (!options.input.valid() || options.input.device != DeviceKind::kNpu ||
       !options.stream || !options.request_capacity)
     return InvalidArgument("input binding requires NPU input, stream and capacity");
+  // EndPutInput must actually unregister its input, rather than leave another
+  // automatic registration of the same storage behind. No invocation is active
+  // here, so retire all idle automatic entries before establishing the lease.
+  if (KvafBatchPutClearCachedInputs(state_->put.transport) != KVAF_BATCH_PUT_SUCCESS)
+    return Status::CompletionUnknown("failed to clear automatic Put inputs before binding");
   auto status = Warmup({options.request_capacity, options.stream});
   if (!status.ok()) return status;
   KvafBatchPutLocalBuffer* buffer = nullptr;
@@ -398,7 +405,8 @@ Status AivExecutionResources::PreparePutResources(const BatchPutExecRequest& exe
     if (!buffer) {
       PutHostTimingScope registration(exec.execution.host_timing, &PutProviderTiming::registration_ns);
       result = state_->put.AcquireInput(const_cast<void*>(exec.request->input.data),
-                                       exec.request->input.bytes, &buffer);
+                                       exec.request->input.bytes, &buffer,
+                                       exec.execution.input_owner);
     }
     if (buffer) {
       call.pending_put = static_cast<aclrtStream>(exec.execution.stream);

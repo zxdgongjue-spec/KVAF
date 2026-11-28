@@ -19,7 +19,8 @@ and URMA AICPU 1 worker.
 KVAF_CPU_SERVICE_ADDR defaults to 127.0.0.1:28999; DEVICE_ID defaults to 0.
 KVAF_REMOTE_CPU_PERF_TIMEOUT defaults to 600 seconds.
 URMA AIV/AICPU reuse an input binding by default; set
-KVAF_PERF_REUSE_PUT_INPUT=0 to measure transient registration per call.
+KVAF_PERF_REUSE_PUT_INPUT=0 to use ordinary calls (automatic cache on URMA AIV).
+Also set KVAF_PUT_INPUT_CACHE_MAX_ENTRIES=0 to measure transient registration.
 EOF
 }
 

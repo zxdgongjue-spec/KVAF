@@ -64,6 +64,19 @@ int32_t KvafExecuteBatchPutSyncTimed(KvafBatchPutLocalBuffer *local_buffer,
                                     uint32_t core_status_count,
                                     uint64_t *submit_ns, uint64_t *completion_ns);
 
+// Recovery-aware execution. The output is reset to zero before validation and
+// set to one immediately before the actual kernel launch API is called. A
+// failed launch API may still have accepted work; retain its inputs until the
+// completion is resolved. Zero does not imply an idle stream: metadata/reset
+// tasks may already be queued and must be drained before releasing resources.
+int32_t KvafExecuteBatchPutSyncTracked(KvafBatchPutLocalBuffer *local_buffer,
+                                      const KvafExecuteBatchPutKernelArgs *arguments,
+                                      aclrtStream stream,
+                                      KvafBatchPutCoreStatus *core_status,
+                                      uint32_t core_status_count,
+                                      uint32_t *launch_attempted,
+                                      uint64_t *submit_ns, uint64_t *completion_ns);
+
 #ifdef __cplusplus
 }
 #endif

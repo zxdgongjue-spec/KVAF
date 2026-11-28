@@ -1,4 +1,4 @@
-add_library(kvaf_execute_batch_put_host SHARED batch_put_host.cpp execute_batch_put_loader.cpp)
+add_library(kvaf_execute_batch_put_host SHARED batch_put_host.cpp batch_put_submit.cpp execute_batch_put_loader.cpp)
 target_include_directories(kvaf_execute_batch_put_host
   PUBLIC "${KVAF_AIV_ALGORITHM_INCLUDE_DIR}"
   PRIVATE "${ASCEND_CANN_PACKAGE_PATH}/include")

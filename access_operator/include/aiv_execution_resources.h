@@ -54,7 +54,8 @@ struct AivInvocation final : ExecutionState {
   KvafBatchPutLocalBuffer* pending_put_buffer{};
   std::size_t put_rows{};
   ConstBufferView put_input;
-  bool put_issued{};
+  // True only once the actual kernel launch API has been attempted.
+  std::uint32_t put_issued{};
   // Exclusive registration retained until the caller ends its input lease.
   KvafBatchPutLocalBuffer* input_buffer{};
   PutInputOptions input_options;
@@ -82,7 +83,8 @@ struct AivPutSession {
  private:
   friend class AivExecutionResources;
   Status Reserve(std::size_t);
-  int AcquireInput(void*, std::size_t, KvafBatchPutLocalBuffer**);
+  int AcquireInput(void*, std::size_t, KvafBatchPutLocalBuffer**,
+                   const std::shared_ptr<const void>& owner = {});
 #endif
 };
 // Immutable launch options, not the resource-creation configuration.

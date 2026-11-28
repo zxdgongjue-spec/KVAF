@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "types.h"
@@ -97,9 +98,9 @@ struct BatchPutRequest {
   std::vector<KeyId> keys;
 
   // A caller-owned, contiguous buffer containing all source blocks.  It may
-  // reside on CPU or NPU memory; Runtime never packs, copies, owns, or
-  // releases it. input_offsets[i] and lengths[i] describe the source bytes
-  // for keys[i].
+  // reside on CPU or NPU memory; Runtime never packs or reallocates it. An
+  // optional execution.input_owner can retain its lifetime for registration
+  // reuse. input_offsets[i] and lengths[i] describe source bytes for keys[i].
   ConstBufferView input;
   std::vector<std::uint64_t> input_offsets;
   std::vector<std::uint64_t> lengths;
@@ -114,6 +115,12 @@ struct BatchPutExecutionOptions {
   std::uint64_t input_lease{0};
   PutProviderTiming* host_timing{nullptr};
   PutDispatchTiming* dispatch_timing{nullptr};
+  // Optional lifetime owner for automatic exact-range URMA AIV registration
+  // reuse. A retained owner must keep the input allocation at a stable address.
+  // Raw-pointer callers leave this empty and retain transient registration.
+  // Python uses a native lifetime token; its storage owner is released under
+  // the GIL only after all native references to that token have expired.
+  std::shared_ptr<const void> input_owner;
 };
 
 // Eager input registration lease. The caller keeps the allocation and stream

@@ -216,7 +216,7 @@ UBMEM address = mapped_base + offset
 
 Commit/Abort 与 Acknowledge 成功后只清本次完成记录并归还租约，状态和准备结果继续驻留；完成未知或确认失败仍保留原次状态。请求 keys/offsets/lengths 和目标 `PutAccessDesc` 仅在 Launch 中借用，恢复不依赖保存整份请求向量；provider 自行暂存异步阶段所需 metadata。
 
-URMA AIV/AICPU 显式输入绑定使用同一驻留实例，解除绑定后实例继续保留。整个 Put 方向仍只有一个活动输入绑定，切换其他 Put 配置前须结束原绑定；UBMEM 不支持此输入注册接口。普通 Put 的上下文驻留不自动长期保留应用输入注册，也不表示 NPU/AICPU context、HBM MR 或远端导入已跨算法共享。进一步减少 provider 内的准备查找仍需分别实现和验证。
+URMA AIV/AICPU 显式输入绑定使用同一驻留实例，解除绑定后实例继续保留。整个 Put 方向仍只有一个活动输入绑定，切换其他 Put 配置前须结束原绑定；UBMEM 不支持此输入注册接口。Python URMA AIV 普通 Put 在提供存储生命周期 owner 时自动复用同地址、同长度的注册；无 owner 的裸指针调用仍使用临时注册。缓存不跨资源域共享，也不合并子范围，详细生命周期和容量见[自动输入复用](cache_transport_execution_implementation.md#普通-put-的自动输入复用)。进一步减少 provider 内的准备查找仍需分别实现和验证。
 
 ## 7 CPU 服务与控制协议
 
@@ -758,7 +758,7 @@ Runtime 初始化时登记当前构建支持且符合 transport 模式的配置�
 - end_get_output 只解除对应绑定，实例和其他准备好的资源继续驻留。
 - 解除空闲实例 A 的绑定时，不能清掉实例 B 的在途表引用或 Python Tensor 引用。RuntimeCore 和 Python binding 已按此规则保留方向级 pending 引用，具体边界见第 8.3 节。
 
-固定使用某个算法不代表每次使用同一 allocation。临时输入/输出的注册遵循第 5、6 节当前规则，第 14.2 节的公共缓存模型仍是后续目标；上下文驻留不延长裸指针的有效期。AIV Direct/Gather 可利用显式输出绑定；URMA AIV/AICPU Put 已提供显式输入绑定，但 Put 方向当前只允许一个活动输入绑定，不能据 Get 多实例绑定推定 Put 同样可共存。所有绑定都需保持 backing storage 的所有权或明确存活契约，未知的新输入输出资源仍按需要准备。
+固定使用某个算法不代表每次使用同一 allocation。第 14.2 节的公共缓存模型仍是后续目标；当前仅 Python URMA AIV Put 的 owner-backed 精确范围注册可自动缓存，其他临时输入/输出遵循第 5、6 节规则。上下文驻留不延长裸指针的有效期。AIV Direct/Gather 可利用显式输出绑定；URMA AIV/AICPU Put 已提供显式输入绑定，但 Put 方向当前只允许一个活动显式输入绑定，不能据 Get 多实例绑定推定 Put 同样可共存。所有绑定与自动缓存都需保持 backing storage 的所有权或明确存活契约，未知的新输入输出资源仍按需要准备。
 
 ### 15.7 请求完成、Put 事务与 graph
 

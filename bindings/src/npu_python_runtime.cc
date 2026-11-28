@@ -25,9 +25,11 @@
 #include "access_operator.h"
 #include "acl/acl.h"
 #include "acl_python_utils.h"
+#include "acl_context_scope.h"
 #include "npu_runtime.h"
 #include "npu_runtime_constructor.h"
 #include "npu_tensor_python.h"
+#include "put_input_owners.h"
 #include "hbm_read_python.h"
 #include "remote_offload_python.h"
 
@@ -115,6 +117,19 @@ void* PointerFromValue(std::uint64_t pointer) {
   return reinterpret_cast<void*>(static_cast<std::uintptr_t>(pointer));
 }
 
+std::size_t PutInputCacheCapacity() {
+  const char* setting = std::getenv("KVAF_PUT_INPUT_CACHE_MAX_ENTRIES");
+  if (!setting || !*setting) return 256;
+  std::size_t capacity = 0;
+  for (const char* digit = setting; *digit; ++digit) {
+    if (*digit < '0' || *digit > '9' ||
+        capacity > (std::numeric_limits<std::size_t>::max() - (*digit - '0')) / 10)
+      throw py::value_error("KVAF_PUT_INPUT_CACHE_MAX_ENTRIES must be a nonnegative integer");
+    capacity = capacity * 10 + (*digit - '0');
+  }
+  return capacity;
+}
+
 // BatchGet needs rank and row count without allocating a full shape vector.
 struct NpuTensorLayout {
   void* data{nullptr};
@@ -135,10 +150,11 @@ class TensorMetadataMethods {
     return tensor.attr(method)();
 #endif
   }
-  py::object SelectStream(const py::object& stream) {
+  py::object SelectStream(const py::object& stream,
+                          std::optional<std::uint32_t> device = std::nullopt) {
     if (!stream.is_none()) return stream;
     if (!current_stream_) current_stream_ = py::module_::import("torch").attr("npu").attr("current_stream");
-    return current_stream_();
+    return device ? current_stream_(*device) : current_stream_();
   }
   NpuTensorLayout View(const py::object& tensor, const char* name) const {
     if (!Call(tensor, contiguous_).cast<bool>())
@@ -371,7 +387,16 @@ class NpuPythonRuntime final {
     options.device_id = device_id;
     options.npu_eids = std::move(npu_eids);
     options.peer_ub_device = std::move(peer_ub_device);
+#if defined(KVAF_ENABLE_AIV_BATCH_PUT)
+    // BuiltPutConfigs selects URMA AIV first when available. An explicit
+    // default still takes precedence; other backends do not need cache tokens.
+    const auto put_config = options.default_put.value_or(PutExecutionConfig{});
+    default_put_cache_enabled_ = options.transport_mode != TransportMode::Ubmem &&
+        put_config.transport == Transport::Urma && put_config.executor == Executor::Aiv;
+#endif
     native_ = std::make_unique<::kvaf::NpuRuntime>(std::move(options));
+    ThrowIfAclError(aclrtGetCurrentContext(&put_context_), "aclrtGetCurrentContext");
+    if (!put_context_) throw std::runtime_error("NpuRuntime has no ACL Context after device initialization");
     if (const char* path = std::getenv("KVAF_GET_DISPATCH_TRACE"); path && *path)
       get_call_trace_ = std::make_unique<GetCallTrace>(std::string(path) + ".host.csv");
   }
@@ -388,6 +413,21 @@ class NpuPythonRuntime final {
     return acl_python::StreamFromPython(metadata_.SelectStream(stream));
   }
 
+  py::object SelectPutStream(const py::object& stream) {
+    auto selected = metadata_.SelectStream(stream, native_->device_id());
+    if (selected.attr("device").attr("index").cast<std::uint32_t>() != native_->device_id())
+      throw py::value_error("Put stream must belong to the Runtime NPU");
+    return selected;
+  }
+
+  static void RestorePutContext(acl_python::AclContextScope& context, Status* status) {
+    const auto restored = context.Restore();
+    if (restored.ok()) return;
+    *status = status->ok()
+        ? Status::Internal("Put operation completed, but " + restored.message())
+        : Status::Error(status->code(), status->message() + "; " + restored.message());
+  }
+
   void InitializeBase() { ThrowIfError(native_->Initialize()); }
   void InitializeDdr(std::uint64_t ddr_bytes, std::uint64_t slot_size) {
     ThrowIfError(native_->InitializeDdr(ddr_bytes, slot_size));
@@ -400,6 +440,7 @@ class NpuPythonRuntime final {
       pending_get_refs_.clear(); output_refs_.clear(); pending_put_ref_ = py::object{};
       put_input_refs_.clear(); pending_put_input_refs_.clear();
     }
+    put_input_owners_.Sweep();
     ThrowIfError(status);
   }
 
@@ -694,33 +735,52 @@ class NpuPythonRuntime final {
           "BatchPut keys, input_offsets, and lengths must be non-empty and equal in size");
     }
     const NpuTensorLayout source_view = metadata_.View(source, "BatchPut source");
-    const aclrtStream acl_stream = ResolveStream(stream);
+    if (source.attr("device").attr("index").cast<std::uint32_t>() != native_->device_id())
+      throw py::value_error("BatchPut source must reside on the Runtime NPU");
+    const auto selected_stream = SelectPutStream(stream);
+    const aclrtStream acl_stream = acl_python::StreamFromPython(selected_stream);
     batch_put_request.input =
         ConstBufferView{source_view.data, source_view.bytes, DeviceKind::kNpu};
-    // Allocate Python ownership before submission. Moving this reference after
-    // an uncertain DMA result must not need another allocation.
-    py::object refs = py::make_tuple(source, stream);
+    bool cache_input = default_put_cache_enabled_;
+    if (execution) cache_input = execution->transport == Transport::Urma &&
+                                 execution->executor == Executor::Aiv;
+    py::object storage_owner;
+    auto input_owner = !input_lease && cache_input
+        ? put_input_owners_.Acquire(source, source_view.data, source_view.bytes,
+                                    native_->device_id(), &storage_owner)
+        : std::shared_ptr<const void>{};
+    if (!storage_owner) storage_owner = python_binding::TensorStorageOwner(source);
+    // Capture original storage before releasing the GIL. Moving this owner
+    // after an uncertain DMA result must not require another allocation.
+    py::object refs = py::make_tuple(std::move(storage_owner), selected_stream);
     Status status;
     std::exception_ptr failure;
     bool pending_before = false, pending_after = false;
     std::unique_lock<std::mutex> direction(put_mutex_, std::defer_lock);
+    // Never wait for another Put while holding the GIL. Owner-map mutations
+    // are GIL-protected; the local token survives while waiting for this lock.
     {
       py::gil_scoped_release release;
       direction.lock();
       pending_before = native_->core().HasPendingPut();
-      if (aclrtSetDevice(native_->device_id()) != ACL_SUCCESS) status = Status::Internal("aclrtSetDevice failed");
-      else {
+      acl_python::AclContextScope context;
+      status = context.Enter(put_context_);
+      if (status.ok()) {
         try {
-          status = native_->core().BatchPut(
-              batch_put_request, BatchPutExecutionOptions{acl_stream, execution, input_lease});
+          BatchPutExecutionOptions options{acl_stream, execution, input_lease};
+          options.input_owner = input_owner;
+          status = native_->core().BatchPut(batch_put_request, std::move(options));
         } catch (...) {
           failure = std::current_exception();
         }
       }
       pending_after = native_->core().HasPendingPut();
+      RestorePutContext(context, &status);
     }
     if (!pending_before && pending_after)
       pending_put_ref_ = std::move(refs);
+    input_owner.reset();
+    put_input_owners_.Sweep();
     if (failure) std::rethrow_exception(failure);
     ThrowIfError(status);
   }
@@ -1042,23 +1102,32 @@ class NpuPythonRuntime final {
   std::uint64_t BeginPutInput(PutExecutionConfig config, const py::object& input,
                               std::uint32_t capacity, const py::object& stream) {
     const auto view = metadata_.View(input, "Put input");
-    const auto native_stream = ResolveStream(stream);
+    if (input.attr("device").attr("index").cast<std::uint32_t>() != native_->device_id())
+      throw py::value_error("Put input must reside on the Runtime NPU");
+    const auto selected_stream = SelectPutStream(stream);
+    const auto native_stream = acl_python::StreamFromPython(selected_stream);
     std::unique_lock<std::mutex> lock(put_mutex_, std::defer_lock);
     { py::gil_scoped_release release; lock.lock(); }
     // Preallocate the Python owner before native registration, including the
     // map node needed to publish a successfully created lease without allocating.
     put_input_refs_.reserve(put_input_refs_.size() + 1);
-    auto reserved = put_input_refs_.emplace(0, py::make_tuple(input, stream));
+    auto reserved = put_input_refs_.emplace(0, py::make_tuple(python_binding::TensorStorageOwner(input), selected_stream));
     auto node = put_input_refs_.extract(reserved.first);
     pending_put_input_refs_.push_back(node.mapped());
     std::uint64_t id = 0;
     Status status;
     {
       py::gil_scoped_release release;
-      if (aclrtSetDevice(native_->device_id()) != ACL_SUCCESS)
-        status = Status::Internal("aclrtSetDevice failed");
-      else status = native_->core().BeginPutInput(
+      acl_python::AclContextScope context;
+      status = context.Enter(put_context_);
+      if (status.ok()) status = native_->core().BeginPutInput(
           config, {{view.data, view.bytes, DeviceKind::kNpu}, native_stream, capacity}, &id);
+      const auto restored = context.Restore();
+      if (!restored.ok() && !status.ok())
+        status = Status::Error(status.code(), status.message() + "; " + restored.message());
+      else if (!restored.ok())
+        status = Status::Internal("Put input registered, but " + restored.message() +
+                                  "; shutdown is required before reusing this Runtime");
     }
     if (status.ok()) {
       node.key() = id;
@@ -1067,21 +1136,26 @@ class NpuPythonRuntime final {
     }
     // A failed setup may leave native registrations awaiting cleanup. Keep its
     // source alive until Shutdown; do not replace an unresolved Put's owners.
+    put_input_owners_.Sweep();
     ThrowIfError(status);
     return id;
   }
   void EndPutInput(std::uint64_t id) {
     Status status;
+    Status restore_status;
     std::unique_lock<std::mutex> lock(put_mutex_, std::defer_lock);
     {
       py::gil_scoped_release release;
       lock.lock();
-      if (aclrtSetDevice(native_->device_id()) != ACL_SUCCESS)
-        status = Status::Internal("aclrtSetDevice failed");
-      else status = native_->core().EndPutInput(id);
+      acl_python::AclContextScope context;
+      status = context.Enter(put_context_);
+      if (status.ok()) status = native_->core().EndPutInput(id);
+      restore_status = context.Restore();
     }
     if (status.ok()) put_input_refs_.erase(id);
+    put_input_owners_.Sweep();
     ThrowIfError(status);
+    ThrowIfError(restore_status);
   }
   std::uint64_t BeginGetOutput(GetExecutionConfig config, const py::object& output,
                               std::uint32_t capacity, const py::object& stream) {
@@ -1203,12 +1277,18 @@ class NpuPythonRuntime final {
     {
       py::gil_scoped_release release;
       lock.lock();
-      status = native_->Recover(c);
-      pending = native_->core().HasPendingPut();
+      acl_python::AclContextScope context;
+      status = context.Enter(put_context_);
+      if (status.ok()) status = native_->ddr_initialized()
+          ? native_->core().RecoverPut(c)
+          : Status::NotInitialized("initialize DDR before recovery");
+      if (native_->ddr_initialized()) pending = native_->core().HasPendingPut();
+      RestorePutContext(context, &status);
     }
     // A safely aborted Put returns its original error, but no DMA owns the
     // Tensor or stream anymore. Unknown completion must retain both objects.
     if (!pending) pending_put_ref_ = py::object{};
+    put_input_owners_.Sweep();
     ThrowIfError(status);
   }
   void RecoverGet(GetExecutionConfig c) {
@@ -1228,10 +1308,14 @@ class NpuPythonRuntime final {
     ThrowIfError(status);
   }
   void WarmupPut(PutExecutionConfig c, std::uint32_t capacity, const py::object& stream) {
-    const auto native_stream = ResolveStream(stream);
+    const auto selected_stream = SelectPutStream(stream);
+    const auto native_stream = acl_python::StreamFromPython(selected_stream);
     py::gil_scoped_release release;
-    if (aclrtSetDevice(native_->device_id()) != ACL_SUCCESS) throw std::runtime_error("aclrtSetDevice failed");
-    ThrowIfError(native_->Warmup(c, {capacity, native_stream}));
+    acl_python::AclContextScope context;
+    auto status = context.Enter(put_context_);
+    if (status.ok()) status = native_->Warmup(c, {capacity, native_stream});
+    RestorePutContext(context, &status);
+    ThrowIfError(status);
   }
   void WarmupGet(GetExecutionConfig c, std::uint32_t capacity, const py::object& stream) {
     const auto native_stream = ResolveStream(stream);
@@ -1255,6 +1339,7 @@ class NpuPythonRuntime final {
       raw_outputs_ = py::dict(); raw_failed_inputs_ = py::dict();
     }
     if (get_call_trace_) get_call_trace_->Flush();
+    put_input_owners_.Sweep();
     ThrowIfError(status);
   }
   ~NpuPythonRuntime() {
@@ -1273,6 +1358,7 @@ class NpuPythonRuntime final {
       for (auto& entry : put_input_refs_) (void)entry.second.release();
       for (auto& ref : pending_put_input_refs_) (void)ref.release();
       (void)raw_outputs_.release(); (void)raw_failed_inputs_.release();
+      put_input_owners_.Abandon();
       (void)native_.release();
     }
   }
@@ -1301,6 +1387,8 @@ class NpuPythonRuntime final {
   PythonGetGraphResources* active_graph_scope_{nullptr};
   TensorMetadataMethods metadata_;
   std::unique_ptr<::kvaf::NpuRuntime> native_;
+  aclrtContext put_context_{};
+  bool default_put_cache_enabled_{false};
   std::unique_ptr<GetCallTrace> get_call_trace_;
   std::mutex get_mutex_, put_mutex_;
   std::shared_mutex raw_lifecycle_mutex_;
@@ -1311,6 +1399,7 @@ class NpuPythonRuntime final {
   std::unordered_map<std::uint64_t, py::object> output_refs_;
   std::unordered_map<std::uint64_t, py::object> put_input_refs_;
   std::vector<py::object> pending_put_input_refs_;
+  python_binding::PutInputOwners put_input_owners_{PutInputCacheCapacity()};
 };
 
 // One owner per external model graph. It records a real eager forward, then
@@ -1705,7 +1794,9 @@ void BindNpuPythonRuntime(py::module_& module) {
            "Synchronously write variable-size packed NPU blocks. keys, input_offsets, and "
            "lengths are CPU integer sequences or contiguous CPU int64 tensors "
            "with one entry per key; "
-           "stream=None uses torch.npu.current_stream().")
+           "stream=None uses torch.npu.current_stream(device_id). URMA AIV automatically caches "
+           "exact input registrations and retains Storage; do not resize its allocation while cached. "
+           "Set KVAF_PUT_INPUT_CACHE_MAX_ENTRIES=0 before construction to disable this cache.")
       .def("recover", &NpuPythonRuntime::RecoverPut, py::arg("execution"))
       .def("recover", &NpuPythonRuntime::RecoverGet, py::arg("execution"))
       .def("drain_get", &NpuPythonRuntime::DrainGet)

@@ -21,6 +21,7 @@
 #include "batch_put_abi.h"
 #include "direct_hccp/direct_hccp_session.h"
 #include "kvaf_aiv_batch_put.h"
+#include "kvaf_aiv_put_input_cache.h"
 #endif
 
 namespace kvaf {
@@ -531,7 +532,7 @@ Status UrmaAivPutOperator::Resolve(PutCompletion* out, UrmaAivPutView view, AivI
       }
     }
     if (call.pending_put_buffer != call.input_buffer &&
-        KvafBatchPutLocalBufferRetire(call.pending_put_buffer) != KVAF_BATCH_PUT_SUCCESS)
+        KvafBatchPutLocalBufferComplete(call.pending_put_buffer) != KVAF_BATCH_PUT_SUCCESS)
       return Status::CompletionUnknown("Put registration retirement still pending");
     call.pending_put_buffer = nullptr;
     call.pending_put = nullptr;
@@ -637,15 +638,6 @@ Status UrmaAivPutOperator::Execute(const BatchPutExecRequest& exec, UrmaAivPutVi
     invocation.pending_put = stream;
     invocation.pending_put_buffer = local_buffer;
     metadata.Finish();
-    const auto status_bytes = execution.host_core_status_count * sizeof(KvafBatchPutCoreStatus);
-    aclError reset_result;
-    {
-      PutHostTimingScope submit(timing, &PutProviderTiming::submit_ns);
-      reset_result = aclrtMemset(execution.core_status, status_bytes, 0, status_bytes);
-    }
-    if (reset_result != ACL_SUCCESS) {
-      return Internal("failed to reset Put completion status");
-    }
     PutHostTimingScope upload(timing, &PutProviderTiming::metadata_ns);
     KvafExecuteBatchPutKernelArgs arguments{};
     arguments.input = PointerValue(exec.request->input.data);
@@ -673,13 +665,11 @@ Status UrmaAivPutOperator::Execute(const BatchPutExecRequest& exec, UrmaAivPutVi
 
     invocation.pending_put = stream;
     invocation.pending_put_buffer = local_buffer;
-    invocation.put_issued = true;
-    const int32_t result = timing ? KvafExecuteBatchPutSyncTimed(
+    const int32_t result = KvafExecuteBatchPutSyncTracked(
         local_buffer, &arguments, stream, execution.host_core_status,
         static_cast<std::uint32_t>(execution.host_core_status_count),
-        &timing->submit_ns, &timing->completion_ns) : KvafExecuteBatchPutSync(
-        local_buffer, &arguments, stream, execution.host_core_status,
-        static_cast<std::uint32_t>(execution.host_core_status_count));
+        &invocation.put_issued, timing ? &timing->submit_ns : nullptr,
+        timing ? &timing->completion_ns : nullptr);
     if (result != KVAF_BATCH_PUT_SUCCESS) {
       PutHostTimingScope completion(timing, &PutProviderTiming::completion_ns);
       // The metadata upload may have been accepted even when launch or status
@@ -690,9 +680,10 @@ Status UrmaAivPutOperator::Execute(const BatchPutExecRequest& exec, UrmaAivPutVi
     if (result != KVAF_BATCH_PUT_SUCCESS)
       return Status::CompletionUnknown("AIV BatchPut execution failed; session retained for shutdown");
     PutHostTimingScope cleanup(timing, &PutProviderTiming::cleanup_ns);
-    // The explicit lease owns the only registration reference across calls.
+    // Explicit leases retain their reference. Ordinary owner-backed inputs
+    // return to the automatic cache; unowned inputs are retired immediately.
     if (local_buffer != invocation.input_buffer) {
-      if (KvafBatchPutLocalBufferRetire(local_buffer) != KVAF_BATCH_PUT_SUCCESS)
+      if (KvafBatchPutLocalBufferComplete(local_buffer) != KVAF_BATCH_PUT_SUCCESS)
         return Status::CompletionUnknown("failed to retire Put registration; resources retained");
     }
     invocation.pending_put = nullptr;

@@ -37,6 +37,66 @@ class Tensor:
 
 
 class NpuBindingMetadata(unittest.TestCase):
+    def test_put_cache_keeps_storage_until_native_registration_releases_owner(self):
+        class Storage:
+            pass
+
+        class Input:
+            def __init__(self, storage):
+                self.storage = storage
+                self.reads = 0
+
+            def untyped_storage(self):
+                self.reads += 1
+                return self.storage
+
+        cache = binding.PutInputOwners()
+        source = Input(Storage())
+        storage_ref = weakref.ref(source.storage)
+        first = cache.acquire(source, 4096, 128)
+        second = cache.acquire(source, 4096, 128)
+        self.assertEqual(binding.input_owner_id(first), binding.input_owner_id(second))
+        self.assertEqual(source.reads, 1)
+        self.assertEqual(cache.size, 1)
+        source.storage = Storage()  # Rebinding Tensor does not discard its original Storage owner.
+        gc.collect()
+        self.assertIsNotNone(storage_ref())
+        del first
+        cache.sweep()
+        self.assertIsNotNone(storage_ref())
+        del second
+        gc.collect()
+        self.assertIsNotNone(storage_ref())  # Native destruction never decrefs Python objects.
+        cache.sweep()  # Release under the GIL after native retirement.
+        gc.collect()
+        self.assertIsNone(storage_ref())
+        self.assertEqual(cache.size, 0)
+
+    def test_put_cache_exact_key_and_capacity_never_evict_live_native_owner(self):
+        class Storage:
+            pass
+
+        source = SimpleNamespace(untyped_storage=Storage)
+        cache = binding.PutInputOwners(2)
+        first = cache.acquire(source, 4096, 128)
+        second = cache.acquire(source, 4096, 64)
+        self.assertNotEqual(binding.input_owner_id(first), binding.input_owner_id(second))
+        self.assertIsNone(cache.acquire(source, 4160, 64))
+        self.assertIsNone(cache.acquire(source, 4096, 128, device=1))
+        self.assertEqual(cache.size, 2)
+        del second
+        third = cache.acquire(source, 4160, 64)
+        self.assertIsNotNone(third)
+        self.assertEqual(cache.size, 2)
+        # The live entry is still reusable after another entry expires.
+        again = cache.acquire(source, 4096, 128)
+        self.assertEqual(binding.input_owner_id(first), binding.input_owner_id(again))
+
+    def test_put_cache_without_storage_or_disabled_uses_transient_path(self):
+        self.assertIsNone(binding.PutInputOwners().acquire(Tensor(), 4096, 128))
+        self.assertIsNone(binding.PutInputOwners(0).acquire(
+            SimpleNamespace(untyped_storage=lambda: self.fail("disabled cache read storage")), 4096, 128))
+
     def test_aicpu_workspace_resource_configuration(self):
         default = binding.ExecutionResources()
         self.assertEqual(default.gather_ddr_bytes, 0)  # Resolve the legacy layout after token/workers are known.

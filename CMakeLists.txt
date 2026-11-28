@@ -41,6 +41,15 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 include(CTest)
 
+if(BUILD_TESTING)
+  find_package(Threads REQUIRED)
+  add_executable(kvaf_acl_context_scope_test tests/acl_context_scope_test.cc)
+  target_include_directories(kvaf_acl_context_scope_test PRIVATE
+    bindings/include common/include tests/context_fake_acl)
+  target_link_libraries(kvaf_acl_context_scope_test PRIVATE Threads::Threads)
+  add_test(NAME acl_context_scope COMMAND kvaf_acl_context_scope_test)
+endif()
+
 add_subdirectory(common)
 add_subdirectory(meta_manager)
 add_subdirectory(access_operator)

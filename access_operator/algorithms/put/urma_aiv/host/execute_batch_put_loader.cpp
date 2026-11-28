@@ -1,5 +1,6 @@
 #include "kvaf_aiv_batch_put.h"
 #include "batch_put_internal.h"
+#include "batch_put_submit.h"
 
 #include <cstdio>
 #include <cstring>
@@ -48,6 +49,13 @@ extern "C" int32_t KvafExecuteBatchPutLoadKernel(const char *kernel_object_path)
 
 extern "C" int32_t KvafExecuteBatchPutLaunchInternal(const KvafExecuteBatchPutLaunchArgs *arguments,
                                                        aclrtStream stream) {
+  return KvafExecuteBatchPutLaunchInternalTracked(arguments, stream, nullptr);
+}
+
+extern "C" int32_t KvafExecuteBatchPutLaunchInternalTracked(
+    const KvafExecuteBatchPutLaunchArgs* arguments, aclrtStream stream,
+    uint32_t* launch_attempted) {
+  if (launch_attempted) *launch_attempted = 0U;
   if (!g_loaded || g_function == nullptr || arguments == nullptr || stream == nullptr ||
       arguments->request.aiv_core_count == 0U ||
       arguments->request.aiv_core_count > KVAF_AIV_BATCH_PUT_MAX_AIV_CORES ||
@@ -70,6 +78,9 @@ extern "C" int32_t KvafExecuteBatchPutLaunchInternal(const KvafExecuteBatchPutLa
   aclrtLaunchKernelCfg config{};
   config.numAttrs = 4U;
   config.attrs = attrs;
+  // Mark before entering ACL: an error return is not proof that no task was
+  // accepted. Validation/load failures above must leave the flag clear.
+  if (launch_attempted) *launch_attempted = 1U;
   const aclError ret = aclrtLaunchKernelWithHostArgs(g_function, arguments->request.aiv_core_count,
                                                      stream, &config,
                                                      const_cast<KvafExecuteBatchPutLaunchArgs *>(arguments),

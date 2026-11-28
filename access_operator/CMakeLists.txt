@@ -1,6 +1,29 @@
 add_library(kvaf_access_operator INTERFACE)
 
 if(BUILD_TESTING)
+  add_executable(kvaf_aiv_put_submit_test ../tests/aiv_put_submit_test.cc
+    algorithms/put/urma_aiv/host/batch_put_submit.cpp
+    algorithms/put/urma_aiv/host/execute_batch_put_loader.cpp)
+  target_include_directories(kvaf_aiv_put_submit_test PRIVATE
+    ../tests/aiv_put_fake_acl algorithms/put/urma_aiv/include)
+  target_link_libraries(kvaf_aiv_put_submit_test PRIVATE pthread)
+  add_test(NAME aiv_put_submit COMMAND kvaf_aiv_put_submit_test)
+  add_executable(kvaf_aiv_put_input_cache_test ../tests/diagnostics/aiv_put_input_cache.cc
+    providers/urma_aiv/access_operator.cc)
+  target_include_directories(kvaf_aiv_put_input_cache_test PRIVATE
+    ../tests/offload_fake_acl ../runtime/include ../meta_manager/include include
+    algorithms/get/direct/urma_aiv/include algorithms/put/urma_aiv/include)
+  target_compile_definitions(kvaf_aiv_put_input_cache_test PRIVATE KVAF_ENABLE_AIV_BATCH_PUT=1)
+  target_link_libraries(kvaf_aiv_put_input_cache_test PRIVATE kvaf_common pthread)
+  # The test includes the real cache implementation but does not exercise or
+  # link hardware transport bootstrap/submission. Drop those unused sections.
+  target_compile_options(kvaf_aiv_put_input_cache_test PRIVATE -ffunction-sections -fdata-sections)
+  if(APPLE)
+    target_link_options(kvaf_aiv_put_input_cache_test PRIVATE -Wl,-dead_strip)
+  else()
+    target_link_options(kvaf_aiv_put_input_cache_test PRIVATE -Wl,--gc-sections)
+  endif()
+  add_test(NAME aiv_put_input_cache COMMAND kvaf_aiv_put_input_cache_test)
   add_executable(kvaf_aicpu_get_window_test ../tests/aicpu_get_window_test.cc)
   target_link_libraries(kvaf_aicpu_get_window_test PRIVATE kvaf_common)
   add_test(NAME aicpu_get_window COMMAND kvaf_aicpu_get_window_test)

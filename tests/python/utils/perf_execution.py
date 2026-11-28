@@ -42,9 +42,10 @@ class BenchmarkExecution:
         self.binding_setup_us = self.binding_teardown_us = 0.0
         self.input_setup_us = self.input_teardown_us = 0.0
         reusable_input = transport == "urma" and executor in ("aiv", "aicpu")
-        self.input_binding = ("not-needed" if not reusable_input
-                              else "transient" if os.environ.get("KVAF_PERF_REUSE_PUT_INPUT", "1") == "0"
-                              else "reused")
+        explicit_input = os.environ.get("KVAF_PERF_REUSE_PUT_INPUT", "1") != "0"
+        automatic_input = executor == "aiv" and int(os.environ.get("KVAF_PUT_INPUT_CACHE_MAX_ENTRIES", "256")) > 0
+        self.input_binding = ("not-needed" if not reusable_input else "reused" if explicit_input
+                              else "automatic" if automatic_input else "transient")
         supported = transport == "urma" and (executor, algorithm) in (("aiv", "direct"), ("aicpu", "gather"))
         self.output_binding = ("not-needed" if not supported
                                else "transient" if os.environ.get("KVAF_PERF_REUSE_GET_OUTPUT", "1") == "0"

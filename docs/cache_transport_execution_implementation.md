@@ -433,6 +433,30 @@ runtime.end_get_output(lg)
 各自持有注册引用，结束其中一个不会注销另一个仍引用的 MR。显式输出绑定的 eager
 调用仍需携带其 output_lease；图节点使用自己的 graph_lease。
 
+### 普通 Put 的自动输入复用
+
+Python URMA AIV `batch_put` 默认自动缓存注册，不要求 begin/end 或 input_lease。
+同一 Put 资源域内，输入起始地址、字节长度及存储所有者完全一致时复用 MR、token
+和设备实体；stream 不属于缓存键。不同长度或不同起始地址仍分别注册，不做子范围合并。
+多层输入可以轮流复用同一个 Put 资源域的 Jetty，Get 使用独立资源。
+
+绑定层保活原始 Storage，原生缓存只保存生命周期 token，注销成功后在 GIL 下释放
+Python 引用。缓存期间可以更新内容、创建 view，但禁止通过任何别名 resize 或重新分配
+已缓存的 Storage。存储可能保留到该 Put 资源域关闭；删除应用 Tensor 不保证立即归还
+HBM。默认每个 Runtime 最多保活 256 种输入范围，可在构造前设置
+`KVAF_PUT_INPUT_CACHE_MAX_ENTRIES`；0 禁用自动缓存，达到上限的新输入走临时注册。
+完成未知和部分清理失败的条目继续保活，不会为满足上限强制释放。
+没有生命周期 owner 的原生裸指针调用仍使用临时注册。
+
+Put 的 source/stream 必须属于 Runtime 的 NPU。`stream=None` 取该设备的当前 Torch
+stream；同 ACL Context 时跳过设备切换，跨 Context 的原生调用结束后恢复原 Context。
+首次调用的线程没有 Context 时绑定 Runtime Context。使用标准 Torch stream；本入口
+不支持自行创建于其他 ACL Context 的 external stream。调用方仍负责跨 stream 的数据依赖。
+
+正常成功路径只有一次同 stream 的异步状态清零和一次完成同步。Host 仅在真正尝试
+launch API 时记录已提交阶段；发生完成未知时保留原事务，通过 recover 确认结果，
+不会重新发送 WRITE，也不会读取上一轮成功报告来确认一次尚未 launch 的请求。
+
 ### 显式输入绑定
 
 ```python
@@ -447,8 +471,9 @@ URMA AIV/AICPU Put 都支持。绑定固定输入地址、大小、device、stre
 整个 Put 域只有一个活动输入绑定，切换其他 Put 配置前需结束原绑定。输入绑定存续期间
 必须传匹配 lease；未决事务须先 recover/确认。绑定复用该配置已有的驻留实例，End 成功
 只结束输入绑定，保留实例及准备状态；End 失败保留绑定，不能释放源存储。
-UBMEM 不需要输入 MR，使用普通 Put。URMA Put 的普通调用临时注册与显式绑定的
-长期注册需区分，不再保留旧 AICPU Put 的隐式 MR 缓存路径。
+URMA AIV 建立显式输入绑定前会清理该资源域的闲置自动缓存，End 成功仍代表绑定的 MR
+已注销，不会转回自动缓存。UBMEM 不需要输入 MR，使用普通 Put。AICPU 普通调用仍为
+临时注册；长期复用使用显式绑定。
 
 <a id="python-migration"></a>
 

@@ -145,7 +145,9 @@ BASH
 ```
 
 URMA AIV/AICPU 默认复用输入绑定；UBMEM 不需要输入 MR 注册。
-设置 `KVAF_PERF_REUSE_PUT_INPUT=0` 测每次注册/注销的普通调用。
+设置 `KVAF_PERF_REUSE_PUT_INPUT=0` 测普通调用；URMA AIV 默认自动缓存输入注册，
+结果标为 `input_binding=automatic`。同时设置 `KVAF_PUT_INPUT_CACHE_MAX_ENTRIES=0`
+才是每次注册/注销的 `transient` 对照。AICPU 普通调用仍为临时注册。
 Put 的有效载荷为 `rows * token_bytes * tokens_per_block`，不能把 rows 直接当作 Get miss 数。
 结果含 `p50_ms`、`p90_ms`、`p99_ms` 和 `p50_GBps`，绑定与解绑耗时单独报告。
 Put 预检和测后检查属于 `kind=metadata`，检查 key、长度、有效位及槽位地址。

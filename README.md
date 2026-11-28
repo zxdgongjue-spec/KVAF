@@ -297,6 +297,9 @@ bash tests/run_remote_cpu_batch_get_perf.sh build-npu \
 
 Put 使用 `tests/run_remote_cpu_batch_put_perf.sh`，支持 URMA AIV、UBMEM AIV、URMA AICPU。
 三种 Put 的命令、输入复用及验证范围见[性能验证步骤](docs/cache_transport_execution_validation.md)。
+Python URMA AIV 普通 Put 默认按输入地址、长度自动复用注册，无需 begin/end；缓存会保活
+底层存储，使用期间不得重新分配该存储。设置 `KVAF_PUT_INPUT_CACHE_MAX_ENTRIES=0`
+可关闭缓存。生命周期、容量及 stream 要求见[自动输入复用](docs/cache_transport_execution_implementation.md#普通-put-的自动输入复用)。
 
 需要分析整个 Runtime 的 API 成本时运行：
 

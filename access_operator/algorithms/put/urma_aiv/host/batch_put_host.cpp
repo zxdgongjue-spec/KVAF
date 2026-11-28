@@ -1,4 +1,5 @@
 #include "kvaf_aiv_batch_put.h"
+#include "kvaf_aiv_put_input_cache.h"
 
 #include <array>
 #include <chrono>
@@ -15,12 +16,10 @@
 
 #include "acl/acl.h"
 #include "batch_put_internal.h"
+#include "batch_put_submit.h"
 #include "direct_hccp/direct_hccp_abi.h"
 #include "direct_hccp/direct_hccp_remote_transport.h"
 #include "direct_hccp/direct_hccp_session.h"
-
-extern "C" int32_t KvafExecuteBatchPutLaunchInternal(
-    const KvafExecuteBatchPutLaunchArgs *arguments, aclrtStream stream);
 
 namespace hccp = kvaf::direct_hccp;
 
@@ -55,6 +54,7 @@ struct KvafBatchPutLocalBuffer {
   uint64_t device_channel_entity = 0U;
   uint32_t reference_count = 0U;
   bool ready{false};
+  std::shared_ptr<const void> input_owner;
 };
 
 struct KvafBatchPutTransport {
@@ -465,9 +465,10 @@ extern "C" void KvafBatchPutTransportDestroy(KvafBatchPutTransport *transport) {
   (void)KvafBatchPutTransportClose(transport);
 }
 
-extern "C" int32_t KvafBatchPutLocalBufferAcquire(KvafBatchPutTransport *transport,
-                                                    void *input_device, uint64_t input_device_bytes,
-                                                    KvafBatchPutLocalBuffer **local_buffer) {
+int32_t KvafBatchPutLocalBufferAcquireOwned(KvafBatchPutTransport *transport,
+    void *input_device, uint64_t input_device_bytes,
+    const std::shared_ptr<const void>& input_owner,
+    KvafBatchPutLocalBuffer **local_buffer) {
   if (transport == nullptr || transport->closing || input_device == nullptr || input_device_bytes == 0U || local_buffer == nullptr) {
     return KVAF_BATCH_PUT_INVALID_ARGUMENT;
   }
@@ -476,7 +477,10 @@ extern "C" int32_t KvafBatchPutLocalBufferAcquire(KvafBatchPutTransport *transpo
   const uint64_t input_address = reinterpret_cast<uint64_t>(input_device);
   for (const auto &existing : transport->local_buffers) {
     if (existing->ready && existing->input_hbm_address == input_address &&
-        existing->input_hbm_bytes == input_device_bytes) {
+        existing->input_hbm_bytes == input_device_bytes &&
+        !existing->input_owner.owner_before(input_owner) &&
+        !input_owner.owner_before(existing->input_owner)) {
+      if (existing->reference_count == UINT32_MAX) return KVAF_BATCH_PUT_INVALID_ARGUMENT;
       ++existing->reference_count;
       *local_buffer = existing.get();
       hccp::VerboseLog(
@@ -501,6 +505,7 @@ extern "C" int32_t KvafBatchPutLocalBufferAcquire(KvafBatchPutTransport *transpo
     return result;
   };
   candidate->transport = transport;
+  candidate->input_owner = input_owner;
   candidate->input_hbm_address = input_address;
   candidate->input_hbm_bytes = input_device_bytes;
   uint32_t token_id = 0U;
@@ -538,26 +543,58 @@ extern "C" int32_t KvafBatchPutLocalBufferAcquire(KvafBatchPutTransport *transpo
   return KVAF_BATCH_PUT_SUCCESS;
 }
 
-extern "C" int32_t KvafBatchPutLocalBufferRetire(KvafBatchPutLocalBuffer* local) {
-  if (!local || !local->transport || local->reference_count != 1U) return KVAF_BATCH_PUT_INVALID_ARGUMENT;
+extern "C" int32_t KvafBatchPutLocalBufferAcquire(KvafBatchPutTransport* transport,
+    void* input, uint64_t bytes, KvafBatchPutLocalBuffer** out) {
+  return KvafBatchPutLocalBufferAcquireOwned(transport, input, bytes, {}, out);
+}
+
+// transport->mutex must be held. Keep ownership and quarantine the handle even
+// when only part of unregister/token-free/entity-free completes successfully.
+static int32_t RetireLocalBufferLocked(KvafBatchPutLocalBuffer* local) {
   auto* transport = local->transport;
-  std::lock_guard<std::mutex> lock(transport->mutex);
-  if (local->memory.handle) {
-    if (transport->api.lmem_unregister(transport->device_context, local->memory.handle) != 0) return KVAF_BATCH_PUT_DIRECT_HCCP_ERROR;
-    local->memory.handle = nullptr;
-  }
-  if (local->token_handle) {
-    if (transport->api.token_free(transport->device_context, local->token_handle) != 0) return KVAF_BATCH_PUT_DIRECT_HCCP_ERROR;
-    local->token_handle = nullptr;
-  }
-  if (local->device_entities) {
-    if (aclrtFree(local->device_entities) != ACL_SUCCESS) return KVAF_BATCH_PUT_RUNTIME_ERROR;
-    local->device_entities = nullptr;
-  }
+  local->ready = false;
+  const auto released = ReleaseLocalBufferResources(transport, local);
+  if (released != KVAF_BATCH_PUT_SUCCESS) return released;
   for (auto it = transport->local_buffers.begin(); it != transport->local_buffers.end(); ++it) {
     if (it->get() == local) { transport->local_buffers.erase(it); return KVAF_BATCH_PUT_SUCCESS; }
   }
   return KVAF_BATCH_PUT_INVALID_ARGUMENT;
+}
+
+extern "C" int32_t KvafBatchPutLocalBufferRetire(KvafBatchPutLocalBuffer* local) {
+  if (!local || !local->transport) return KVAF_BATCH_PUT_INVALID_ARGUMENT;
+  std::lock_guard<std::mutex> lock(local->transport->mutex);
+  if (local->reference_count != 1U) return KVAF_BATCH_PUT_INVALID_ARGUMENT;
+  return RetireLocalBufferLocked(local);
+}
+
+int32_t KvafBatchPutLocalBufferComplete(KvafBatchPutLocalBuffer* local) {
+  if (!local || !local->transport) return KVAF_BATCH_PUT_INVALID_ARGUMENT;
+  std::lock_guard<std::mutex> lock(local->transport->mutex);
+  if (local->reference_count == 0U) return KVAF_BATCH_PUT_INVALID_ARGUMENT;
+  if (local->input_owner && local->ready && !local->transport->closing) {
+    --local->reference_count;
+    return KVAF_BATCH_PUT_SUCCESS;
+  }
+  if (local->reference_count != 1U) return KVAF_BATCH_PUT_INVALID_ARGUMENT;
+  return RetireLocalBufferLocked(local);
+}
+
+int32_t KvafBatchPutClearCachedInputs(KvafBatchPutTransport* transport) {
+  if (!transport || transport->closing) return KVAF_BATCH_PUT_INVALID_ARGUMENT;
+  std::lock_guard<std::mutex> lock(transport->mutex);
+  // Do not partially clear a domain with an unresolved automatic invocation.
+  for (const auto& local : transport->local_buffers)
+    if (local->input_owner && local->reference_count != 0U)
+      return KVAF_BATCH_PUT_INVALID_ARGUMENT;
+  for (std::size_t index = 0; index < transport->local_buffers.size();) {
+    auto* local = transport->local_buffers[index].get();
+    if (!local->input_owner) { ++index; continue; }
+    const auto result = RetireLocalBufferLocked(local);
+    if (result != KVAF_BATCH_PUT_SUCCESS) return result;
+    // Successful retirement erased this element. Retry the same index.
+  }
+  return KVAF_BATCH_PUT_SUCCESS;
 }
 
 extern "C" void KvafBatchPutLocalBufferRelease(KvafBatchPutLocalBuffer *local_buffer) {
@@ -608,6 +645,18 @@ extern "C" int32_t KvafExecuteBatchPutSyncTimed(KvafBatchPutLocalBuffer *local_b
                                             KvafBatchPutCoreStatus *core_status,
                                             uint32_t core_status_count,
                                             uint64_t *submit_ns, uint64_t *completion_ns) {
+  return KvafExecuteBatchPutSyncTracked(local_buffer, arguments, stream, core_status,
+                                       core_status_count, nullptr, submit_ns, completion_ns);
+}
+
+extern "C" int32_t KvafExecuteBatchPutSyncTracked(KvafBatchPutLocalBuffer *local_buffer,
+                                            const KvafExecuteBatchPutKernelArgs *arguments,
+                                            aclrtStream stream,
+                                            KvafBatchPutCoreStatus *core_status,
+                                            uint32_t core_status_count,
+                                            uint32_t *launch_attempted,
+                                            uint64_t *submit_ns, uint64_t *completion_ns) {
+  if (launch_attempted) *launch_attempted = 0U;
   PutSyncTimingScope submit(submit_ns);
   if (local_buffer == nullptr || !local_buffer->ready || local_buffer->reference_count == 0U ||
       local_buffer->transport == nullptr || local_buffer->transport->closing || arguments == nullptr || stream == nullptr || core_status == nullptr ||
@@ -623,55 +672,12 @@ extern "C" int32_t KvafExecuteBatchPutSyncTimed(KvafBatchPutLocalBuffer *local_b
 
   KvafBatchPutTransport *transport = local_buffer->transport;
   std::lock_guard<std::mutex> launch_lock(transport->launch_mutex);
-  const uint64_t status_bytes = static_cast<uint64_t>(core_status_count) * sizeof(*core_status);
-  // Status initialization and the kernel are ordered on one stream, so the
-  // host need not block before the launch. core_status is a persistent pinned
-  // host buffer and remains valid until the final stream synchronization.
-  const aclError seed_result = aclrtMemsetAsync(
-      reinterpret_cast<void *>(arguments->core_status), status_bytes, 0,
-      status_bytes, stream);
-  if (seed_result != ACL_SUCCESS) {
-    std::fprintf(stderr, "[KVAF_AIV] DIRECT_BATCH_PUT_RUNTIME_ERROR phase=seed_status acl=%d\n",
-                 static_cast<int>(seed_result));
-    return KVAF_BATCH_PUT_RUNTIME_ERROR;
-  }
   KvafExecuteBatchPutLaunchArgs launch_args{};
   launch_args.request = *arguments;
   launch_args.channel_entity = local_buffer->device_channel_entity;
   launch_args.queue_state = reinterpret_cast<uint64_t>(transport->device_queue_state);
   launch_args.jettys_per_core = transport->jettys_per_core;
-  int32_t result = KvafExecuteBatchPutLaunchInternal(&launch_args, stream);
-  if (result != KVAF_BATCH_PUT_SUCCESS) {
-    std::fprintf(stderr, "[KVAF_AIV] DIRECT_BATCH_PUT_RUNTIME_ERROR phase=launch result=%d\n", result);
-    return KVAF_BATCH_PUT_RUNTIME_ERROR;
-  }
-  // Queue the completion status before synchronizing so the host pays one
-  // stream wait for both the AIV kernel and the status D2H copy.
-  const aclError status_copy_result = aclrtMemcpyAsync(
-      core_status, status_bytes, reinterpret_cast<void *>(arguments->core_status),
-      status_bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream);
-  if (status_copy_result != ACL_SUCCESS) {
-    std::fprintf(stderr, "[KVAF_AIV] DIRECT_BATCH_PUT_RUNTIME_ERROR phase=copy_status acl=%d\n",
-                 static_cast<int>(status_copy_result));
-    return KVAF_BATCH_PUT_RUNTIME_ERROR;
-  }
   submit.Finish();
-  PutSyncTimingScope completion(completion_ns);
-  const aclError synchronize_result = aclrtSynchronizeStream(stream);
-  if (synchronize_result != ACL_SUCCESS) {
-    std::fprintf(stderr, "[KVAF_AIV] DIRECT_BATCH_PUT_RUNTIME_ERROR phase=synchronize acl=%d\n",
-                 static_cast<int>(synchronize_result));
-    return KVAF_BATCH_PUT_RUNTIME_ERROR;
-  }
-  for (uint32_t core = 0U; core < core_status_count; ++core) {
-    const uint64_t begin = static_cast<uint64_t>(arguments->row_count) * core / core_status_count;
-    const uint64_t end = static_cast<uint64_t>(arguments->row_count) * (core + 1U) / core_status_count;
-    if (core_status[core].magic != KVAF_AIV_BATCH_PUT_STATUS_MAGIC ||
-        core_status[core].result != KVAF_BATCH_PUT_CORE_SUCCESS ||
-        core_status[core].processed_request_count != end - begin ||
-        core_status[core].failed_request_index != UINT64_MAX) {
-      return KVAF_BATCH_PUT_KERNEL_ERROR;
-    }
-  }
-  return KVAF_BATCH_PUT_SUCCESS;
+  return KvafExecuteBatchPutSubmitSync(launch_args, stream, core_status, core_status_count,
+                                       launch_attempted, submit_ns, completion_ns);
 }
