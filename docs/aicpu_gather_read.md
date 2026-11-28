@@ -50,14 +50,14 @@ staging 容量仍按整个 worker 的请求总量检查。
 在已启动 URMA CPU 服务、加载 CANN 环境的目标机上，从仓库根目录执行：
 
 ```bash
-./build.sh aicpu-urma
-./build.sh aicpu-urma --check-kernel
+./build.sh npu
+./build.sh npu --check-kernel
 KVAF_CPU_SERVICE_ADDR=127.0.0.1:28999 \
-  bash tests/run_remote_cpu_aicpu_gather_ranges.sh "$PWD/build-aicpu-urma" \
+  bash tests/run_remote_cpu_aicpu_gather_ranges.sh "$PWD/build-npu" \
   --device 7 --workers 2
 ```
 
-全量构建也可使用 `build-npu`。脚本验证共享 slot、1 MiB 和 32 MiB 读取、每 worker
+脚本验证共享 slot、1 MiB 和 32 MiB 读取、每 worker
 恰好用满及超限 1 B、邻居 Key 边界、错误后恢复和定长 Get 回归。通过时打印
 `AICPU_GATHER_RANGES_HARDWARE_PASS`。脚本使用两个 64 MiB 的 KV slot，
 另按上述公式预留额外 DDR。CPU 服务的 `--gather-threads` 须不小于 `--workers`。
@@ -74,7 +74,7 @@ KVAF_CPU_SERVICE_ADDR=127.0.0.1:28999 \
 
 ```bash
 KVAF_CPU_SERVICE_ADDR=127.0.0.1:34555 DEVICE_ID=7 \
-  tests/run_remote_cpu_aicpu_gather_ranges_perf.sh "$PWD/build-aicpu-urma" \
+  tests/run_remote_cpu_aicpu_gather_ranges_perf.sh "$PWD/build-npu" \
   --workers 2 4 6 --tensor-bytes 1048576 33554432 --repeat 6 \
   --slot-size 134217728 --read-chunk-bytes 0 65536 1048576 \
   --warmup 5 --iterations 30 --output-csv /tmp/aicpu_ranges_perf.csv
@@ -169,22 +169,23 @@ AICPU 使用独立的输入 ABI；重新安装设备包后再启动客户端。
 ./build.sh cpu
 ```
 
-NPU 端先加载实际安装的 CANN `set_env.sh`，再统一构建：
+NPU 端先加载训练使用的 CANN `set_env.sh`。更新 KVAF 代码后，直接在现有的
+`build-npu` 增量重编，GatherRead 的 Put 流水接口随 Python 绑定一同编译。
 
 ```bash
 ./build.sh npu
 ./build.sh npu --check-kernel
 export PYTHONPATH="$PWD/build-npu/python${PYTHONPATH:+:$PYTHONPATH}"
+python3 -c 'import kvaf; print(kvaf._native.__file__); assert hasattr(kvaf.NpuRuntime, "supports_async_batch_put")'
 ```
 
 默认包含 AIV URMA、UBmem、AICPU Put/Gather/Scatter，生成一份 Python 包，
 构建成功后自动安装 AICPU 设备包，无需 `--install-kernel`。
 安装需要对所选 CANN 的包目录和加载配置有写权限。
 
-仅需 AICPU Gather/Put 时，可改用 `./build.sh aicpu-urma`，同样自动安装；
-此时将本文的 `build-npu` 换为 `build-aicpu-urma`，安装检查使用
-`./build.sh aicpu-urma --check-kernel`。该裁剪构建不包含 Scatter，也不要求其 securec 依赖。
-`./build.sh npu --without-aicpu` 仅构建 AIV/UBmem，不能用于本页的 AICPU 测试。
+用训练实际使用的 Python 执行检查，确认打印的绑定路径来自当前仓库的
+`build-npu/python`，再在同一环境启动训练。开启 `dynamic_io_debug1` 后，
+`kvaf.batch_put_profile` 有记录表明训练调用了 Put 流水接口。
 
 CPU 服务使用新二进制重启：
 
