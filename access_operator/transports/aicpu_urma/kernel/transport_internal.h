@@ -70,7 +70,13 @@ struct Queue {
   Sge single_local{}, single_remote{};
   urma_jfs_wr_t single_wr{};
   bool control_pending = false;
-  struct ControlFlight { RequestBuffer requests; std::uint64_t context{}, started{}; };
+  struct HeadBuffer {
+    std::array<Sge, 5> local_sges{}, remote_sges{};
+    std::array<urma_jfs_wr_t, 5> wrs{};
+    std::array<UmdkTransfer, 5> spans{};
+    bool prepared{};
+  };
+  struct ControlFlight { RequestBuffer requests; HeadBuffer head; std::uint64_t context{}, started{}; };
   std::array<ControlFlight, 4> control_flights;
   std::uint32_t control_head{}, control_count{};
   bool poisoned = false;

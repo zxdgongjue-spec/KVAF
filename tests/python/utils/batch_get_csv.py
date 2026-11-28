@@ -10,7 +10,7 @@ SUMMARY_FIELDS = (
     "backend", "transport", "execution",
     "request_length", "table_capacity", "miss_count", "token_bytes", "tokens_per_block",
     "payload_bytes_per_call", "aiv_cores", "aicpu_workers", "jettys_per_core", "max_inflight_total",
-    "sge_per_wr", "sgl_pipeline", "sgl_pipeline_mode", "sgl_push_chunked", "sgl_push_head_rows", "sgl_push_cooperative", "sgl_push_publisher_only", "sgl_push_head_cooperative",
+    "sge_per_wr", "sgl_pipeline", "sgl_pipeline_mode", "sgl_push_chunked", "sgl_push_head_rows", "sgl_push_cooperative", "sgl_push_publisher_only", "sgl_push_head_cooperative", "sgl_push_trusted_input", "sgl_push_head_fast",
     *(f"{scope}_{metric}" for scope in ("e2e", "kernel") for metric in METRICS),
 )
 PROFILE_FIELDS = ("backend", "execution", "miss_count", "kind", "name", "metric", "value")
@@ -59,6 +59,8 @@ class BatchGetCsv:
             sgl_push_cooperative=int(getattr(args, "sgl_push_cooperative", False)),
             sgl_push_publisher_only=int(getattr(args, "sgl_push_publisher_only", False)),
             sgl_push_head_cooperative=int(getattr(args, "sgl_push_head_cooperative", False)),
+            sgl_push_trusted_input=int(getattr(args, "sgl_push_trusted_input", False)),
+            sgl_push_head_fast=int(getattr(args, "sgl_push_head_fast", False)),
         )
 
     def add_summary(self, execution, measurements):

@@ -15,6 +15,8 @@ constexpr std::uint64_t kPushHeadLaunch = std::uint64_t{1} << 60;
 constexpr std::uint64_t kPushCooperativeLaunch = std::uint64_t{1} << 59;
 constexpr std::uint64_t kPushPublisherLaunch = std::uint64_t{1} << 58;
 constexpr std::uint64_t kPushHeadCooperativeLaunch = std::uint64_t{1} << 57;
+constexpr std::uint64_t kPushTrustedInputLaunch = std::uint64_t{1} << 56;
+constexpr std::uint64_t kPushHeadFastLaunch = std::uint64_t{1} << 55;
 // Local builder progress only. Never forward this bit to the CPU mailbox.
 constexpr std::uint32_t kPushHeadBuilt = 1U << 30;
 KVAF_SGL_LAYOUT_INLINE bool ValidPushHeadRows(std::uint32_t head) { return head && head <= kChunkRows; }
@@ -35,10 +37,18 @@ KVAF_SGL_LAYOUT_INLINE std::uint32_t PushSetupHeadRows(std::uint32_t mode) {
        ValidCooperativeHeadRows(head))) ? head : 0;
 }
 KVAF_SGL_LAYOUT_INLINE std::uint64_t PushLaunch(std::uint32_t head, bool cooperative = false,
-    bool publisher_only = false, bool head_cooperative = false) {
+    bool publisher_only = false, bool head_cooperative = false,
+    bool trusted_input = false, bool head_fast = false) {
   return kChunkPipelineLaunch | (head == kChunkRows ? 0 : kPushHeadLaunch | head) |
       (cooperative ? kPushCooperativeLaunch : 0) | (publisher_only ? kPushPublisherLaunch : 0) |
-      (head_cooperative ? kPushHeadCooperativeLaunch : 0);
+      (head_cooperative ? kPushHeadCooperativeLaunch : 0) |
+      (trusted_input ? kPushTrustedInputLaunch : 0) | (head_fast ? kPushHeadFastLaunch : 0);
+}
+KVAF_SGL_LAYOUT_INLINE bool PushLaunchTrustedInput(std::uint64_t hint) {
+  return (hint & kPushTrustedInputLaunch) != 0;
+}
+KVAF_SGL_LAYOUT_INLINE bool PushLaunchHeadFast(std::uint64_t hint) {
+  return (hint & kPushHeadFastLaunch) != 0;
 }
 KVAF_SGL_LAYOUT_INLINE bool PushLaunchCooperative(std::uint64_t hint) {
   return (hint & kPushCooperativeLaunch) != 0;

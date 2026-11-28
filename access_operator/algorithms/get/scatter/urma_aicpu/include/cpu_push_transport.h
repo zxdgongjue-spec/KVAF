@@ -25,6 +25,8 @@ struct Config {
   bool sgl_push_cooperative{false};
   bool sgl_push_publisher_only{false};
   bool sgl_push_head_cooperative{false};
+  bool sgl_push_trusted_input{false};
+  bool sgl_push_head_fast{false};
 };
 class CpuPushTransport {
  public:

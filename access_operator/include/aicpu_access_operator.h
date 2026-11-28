@@ -18,6 +18,8 @@ struct UmdkAccessOperatorConfig {
   bool sgl_push_cooperative{false};
   bool sgl_push_publisher_only{false};
   bool sgl_push_head_cooperative{false};
+  bool sgl_push_trusted_input{false};
+  bool sgl_push_head_fast{false};
 };
 // Runtime adapter with independent UMDK Put/Get sessions;
 // cpu_push_scatter/cpu_sgl_write own an independent Host-side direct HCCP target.

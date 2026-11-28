@@ -33,8 +33,11 @@ static_assert(offsetof(BatchGetWorkerProfile, head_build_ns) == 24 &&
               offsetof(BatchGetWorkerProfile, head_doorbell_ns) == 32 &&
               offsetof(BatchGetWorkerProfile, head_profile_tag) == 40);
 constexpr std::uint64_t kCpuSglPushHeadProfileV1 = 0x53474c4845414431ULL;  // SGLHEAD1
+constexpr std::uint64_t kCpuSglPushTrustedHeadProfile = 0x53474c4845414432ULL;
+constexpr std::uint64_t kCpuSglPushFastHeadProfile = 0x53474c4845414433ULL;
 inline bool HasCpuSglPushHeadProfile(const BatchGetWorkerProfile& p) {
-  return p.head_profile_tag == kCpuSglPushHeadProfileV1;
+  return p.head_profile_tag == kCpuSglPushHeadProfileV1 ||
+      p.head_profile_tag == kCpuSglPushTrustedHeadProfile || p.head_profile_tag == kCpuSglPushFastHeadProfile;
 }
 
 }  // namespace kvaf

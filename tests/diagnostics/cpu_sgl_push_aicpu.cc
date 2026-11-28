@@ -2,8 +2,12 @@
 #include "cpu_sgl_write.cc"
 #undef KVAF_CPU_SGL_REUSE_FIXTURE
 #include <iostream>
+#include <functional>
 #include "cpu_sgl_push_layout.h"
-namespace mailbox_model { extern std::uint64_t first_wait_ns; }
+namespace mailbox_model {
+extern std::uint64_t first_wait_ns, head_posts;
+extern std::function<void()> before_head_post;
+}
 
 namespace {
 void RunPush(Fixture& f, Result expected = Result::kOk) {
@@ -11,6 +15,17 @@ void RunPush(Fixture& f, Result expected = Result::kOk) {
   const bool chunks = (f.args.sequence & kChunkPipelineLaunch) != 0;
   const bool cooperative = chunks && PushLaunchCooperative(f.args.sequence);
   const bool publisher_only = chunks && PushLaunchPublisherOnly(f.args.sequence);
+  const bool head_fast = chunks && PushLaunchHeadFast(f.args.sequence);
+  const auto head_posts_before = mailbox_model::head_posts;
+  mailbox_model::before_head_post = {};
+  if (head_fast) {
+    auto* state = reinterpret_cast<ChunkPushState*>(f.memory() + f.layout.staging);
+    std::memset(state->sent, 0xa5, sizeof(state->sent) + sizeof(state->state));
+    mailbox_model::before_head_post = [state] {
+      const auto* bytes = reinterpret_cast<const uint8_t*>(state->sent);
+      for (size_t i = 0; i < sizeof(state->sent) + sizeof(state->state); ++i) assert(bytes[i] == 0xa5);
+    };
+  }
   const auto head_rows = chunks ? PushLaunchHeadRows(f.args.sequence) : kChunkRows;
   std::vector<Word> mailbox(f.layout.staging / 64);
   const auto remote = reinterpret_cast<uint64_t>(mailbox.data());
@@ -22,6 +37,10 @@ void RunPush(Fixture& f, Result expected = Result::kOk) {
     kernels.push_back(std::async(std::launch::async, [pushed]() mutable { return ExecuteCpuSglPush(&pushed); }));
   };
   launch();
+  // Future 0 is used below to check the publisher's drained-Done wait. Its
+  // thread must actually claim worker 0 before peers can claim their tickets.
+  while (__atomic_load_n(&f.coordination.claimed.value, __ATOMIC_ACQUIRE) < (sequence - 1) * f.args.workers + 1)
+    assert(std::chrono::steady_clock::now() < deadline);
   if (!cooperative && expected != Result::kOk && f.rows[0] == 0) {
     // Force the head to be accepted before another worker rejects the suffix.
     while ((__atomic_load_n(reinterpret_cast<uint64_t*>(remote + 64), __ATOMIC_ACQUIRE) & ~kProfileNotify) != sequence)
@@ -81,12 +100,23 @@ void RunPush(Fixture& f, Result expected = Result::kOk) {
     }
     if (expected == Result::kOk)
       for (auto& kernel : kernels) assert(kernel.wait_for(std::chrono::milliseconds(1)) == std::future_status::timeout);
-    else assert(kernels.front().wait_for(std::chrono::milliseconds(1)) == std::future_status::timeout);
+    else {
+      const auto pending = kernels.front().wait_for(std::chrono::milliseconds(1));
+      if (pending != std::future_status::timeout)
+        std::fprintf(stderr, "publisher exited before CPU Done: hint=%llu workers=%u count=%d expected=%u result=%llu finished=%llu status0=%llu\n",
+            static_cast<unsigned long long>(f.args.sequence), f.args.workers, f.count, unsigned(expected),
+            static_cast<unsigned long long>(f.coordination.result.value),
+            static_cast<unsigned long long>(f.coordination.finished.value),
+            static_cast<unsigned long long>(f.statuses[0].result));
+      assert(pending == std::future_status::timeout);
+    }
     auto* done = reinterpret_cast<Completion*>(f.memory() + f.layout.done);
     done->cpu_sgl_write = {1000, 10, 1, 4};
     __atomic_store_n(&done->token, Progress(sequence, uint32_t(expected)), __ATOMIC_RELEASE);
   }
   for (auto& kernel : kernels) { assert(kernel.wait_for(std::chrono::seconds(5)) == std::future_status::ready); assert((kernel.get() == 0) == (expected == Result::kOk)); }
+  assert(mailbox_model::head_posts - head_posts_before == (head_fast && accepted ? 1U : 0U));
+  mailbox_model::before_head_post = {};
   bool reported = false;
   for (uint32_t w = 0; w < f.args.workers; ++w) {
     const auto& status = f.statuses[w];
@@ -107,6 +137,7 @@ void RunPush(Fixture& f, Result expected = Result::kOk) {
         assert(p.spans == rows);
       }
       assert(HasCpuSglPushHeadProfile(p));
+      assert(p.head_profile_tag == (head_fast ? kCpuSglPushFastHeadProfile : kCpuSglPushHeadProfileV1));
       if (w || !f.count) assert(p.head_build_ns == 0 && p.head_doorbell_ns == 0);
       else assert(p.head_build_ns > 0 && p.head_doorbell_ns >= p.head_build_ns &&
                   p.head_doorbell_ns <= p.exit_ns - p.enter_ns &&
@@ -124,6 +155,21 @@ void ConfigureHead(Fixture& f, uint32_t head, bool cooperative = false, bool pub
   f.args.workspace = reinterpret_cast<uint64_t>(f.workspace); f.args.sequence = PushLaunch(head, cooperative, publisher_only);
 }
 int main() {
+  for (const bool cooperative : {false, true}) for (const bool publisher : {false, true}) {
+    if (publisher && !cooperative) continue;
+    for (uint32_t head : {8U, 256U, 512U, 1024U}) for (uint32_t workers : {2U, 5U, 8U}) {
+      Fixture f(workers); ConfigureHead(f, head, cooperative, publisher); f.args.sequence |= kPushHeadFastLaunch;
+      for (uint32_t count : {0U, 1U, 7U, head, head + 1, 4097U, 0U, 4097U}) { f.count = count; RunPush(f); }
+    }
+  }
+  { Fixture f(1, 65536); ConfigureHead(f, 256); f.args.sequence |= kPushHeadFastLaunch; f.count = 65536; RunPush(f); }
+  { Fixture f(5, 65536); ConfigureHead(f, 256, true, true); f.args.sequence |= kPushHeadFastLaunch; f.count = 65536; RunPush(f); }
+  { Fixture f(5); ConfigureHead(f, 512, true, true); f.args.sequence |= kPushHeadFastLaunch; f.rows[0] = -1; RunPush(f, Result::kInvalidRequest); }
+  { Fixture f(1); ConfigureHead(f, 256); f.args.sequence |= kPushHeadFastLaunch; f.rows[3000] = -1; RunPush(f, Result::kInvalidRequest); }
+  { Fixture f(5); ConfigureHead(f, 512, true, true); f.args.sequence |= kPushHeadFastLaunch; f.rows[3000] = -1; RunPush(f, Result::kInvalidRequest); }
+  { Fixture f(2); ConfigureHead(f, 256); f.args.sequence |= kPushTrustedInputLaunch;
+    CpuSglPushArgs invalid{f.direct_args, {1, 1, 0, 1, 1}};
+    assert(ExecuteCpuSglPush(&invalid) != 0 && !f.coordination.claimed.value); }
   for (uint32_t head : {8U, 128U, 256U, 512U, 1024U}) for (uint32_t workers : {2U, 4U, 5U, 8U}) {
     Fixture f(workers); ConfigureHead(f, head, true, true);
     for (uint32_t count : {1U, 7U, head, head + 1, head + 1024, head + 1025, 0U, 4097U}) { f.count = count; RunPush(f); }

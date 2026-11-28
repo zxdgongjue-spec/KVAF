@@ -50,6 +50,8 @@ struct Execution {
   std::uint32_t head_rows{kChunkRows};
   bool cooperative{};
   bool publisher_only{};
+  bool head_fast{};
+  bool chunks_initialized{};
   std::uint32_t idle_polls{};
   std::uint8_t* Memory() const { return reinterpret_cast<std::uint8_t*>(args.workspace); }
   ChunkPushState& ChunkState() const { return *reinterpret_cast<ChunkPushState*>(Memory() + layout.staging); }
@@ -64,9 +66,20 @@ struct Execution {
   void SetErrorSent() { ChunkState().state.reserved[2] = 1; }
   std::uint32_t Total() { return ChunkState().state.value; }
   void SetTotal(std::uint32_t value) { ChunkState().state.value = value; }
-  void InitChunks() {
+  void InitChunks(bool notified = false, bool head_posted = false) {
     for (auto& word : ChunkState().sent) word.value = 0;
+    ChunkState().sent[0].value = head_posted ? 1 : 0;
     ChunkState().state = {};
+    ChunkState().state.value = head_posted ? 1 : 0;
+    ChunkState().state.reserved[0] = head_posted ? 1 : 0;
+    ChunkState().state.reserved[1] = notified ? 1 : 0;
+    chunks_initialized = true;
+  }
+  std::uint64_t StartHead() {
+    const auto result = Post(0, 0, 1, true);
+    // A partial provider failure may already have made the request visible.
+    InitChunks(true, result == 0);
+    return result;
   }
   std::uint64_t Post(std::uint32_t chunk, std::uint32_t owner, std::uint32_t progress, bool first) {
     if (first && cooperative && profile) profile->head_build_ns = BatchGetProfileNowNs() - profile->head_build_ns;
@@ -74,7 +87,7 @@ struct Execution {
     Store(*reinterpret_cast<Word*>(Memory() + layout.staging + PushCommitOffset(chunk)), Progress(args.sequence, progress));
     if (first) Store(*reinterpret_cast<Word*>(Memory() + layout.notify), args.sequence | (profile ? kProfileNotify : 0));
     Barrier();
-    const auto result = PostChunkDescriptorMailbox(*mailbox, args, layout, request_count, chunk, owner, first, false, head_rows);
+    const auto result = PostChunkDescriptorMailbox(*mailbox, args, layout, request_count, chunk, owner, first, false, head_rows, head_fast);
     if (result) return std::uint64_t(Result::kTransportError);
     if (first) {
       if (profile) profile->head_doorbell_ns = BatchGetProfileNowNs() - profile->enter_ns;
@@ -239,11 +252,12 @@ struct Execution {
 static std::uint32_t ExecuteCpuPush(KernelArgs* args, const OutputTarget* output_target,
                                     bool pipeline = false, bool chunked = false,
                                     const MailboxLaunch* mailbox = nullptr, std::uint32_t head_rows = kChunkRows,
-                                    bool cooperative = false, bool publisher_only = false) {
+                                    bool cooperative = false, bool publisher_only = false, bool head_fast = false) {
   const auto entered = mailbox && args && args->profile ? BatchGetProfileNowNs() : 0;
   Layout layout;
   if (!ValidPushHeadRows(head_rows) || (cooperative && !ValidCooperativeHeadRows(head_rows)) ||
       !args || !args->workspace || !args->coordination || !args->status || !args->timeout_ms ||
+      (head_fast && (!chunked || !mailbox || !output_target)) ||
       (publisher_only && (!cooperative || !chunked || !mailbox || args->workers < 2)) ||
       !MakeLayout(args->request.token_bytes, args->workers, &layout, output_target != nullptr)) return 1;
   auto& c = *reinterpret_cast<Coordination*>(args->coordination);
@@ -260,11 +274,11 @@ static std::uint32_t ExecuteCpuPush(KernelArgs* args, const OutputTarget* output
   auto* profile = args->profile ? &measured : nullptr;
   if (profile) {
     profile->enter_ns = entered ? entered : BatchGetProfileNowNs();
-    if (mailbox) profile->head_profile_tag = kCpuSglPushHeadProfileV1;
+    if (mailbox) profile->head_profile_tag = head_fast ? kCpuSglPushFastHeadProfile : kCpuSglPushHeadProfileV1;
   }
   Execution io{*args, output_target, layout, c, CounterNow(),
-      CounterFrequency() * args->timeout_ms / 1000, profile, pipeline, chunked, mailbox, head_rows, cooperative, publisher_only};
-  if (mailbox && chunked && !worker) io.InitChunks();
+      CounterFrequency() * args->timeout_ms / 1000, profile, pipeline, chunked, mailbox, head_rows, cooperative, publisher_only, head_fast};
+  if (mailbox && chunked && !worker && !head_fast) io.InitChunks();
   std::uint32_t count = 0;
   Range range{};
   if (io.Status() == Result::kPending && !io.Build(worker, &count, &range))
@@ -298,7 +312,23 @@ static std::uint32_t ExecuteCpuPush(KernelArgs* args, const OutputTarget* output
       Store(*progress, Progress(args->sequence, ++completed));
       Barrier();
       if (!worker && mailbox) {
-        if (cooperative && !chunk) {
+        if (head_fast && !chunk) {
+          // Observe builder-owned words only; publisher state may still contain
+          // the previous replay. Forward the Head before initializing it.
+          if (cooperative) {
+            while (io.Check(false) == Result::kPending) {
+              const auto ready = CooperativeProgress(io, chunks, args->workers, args->sequence);
+              if (ready >> 32) { Fail(c, static_cast<Result>(ready >> 32)); break; }
+              if (std::uint32_t(ready)) break;
+              io.Relax(false);
+            }
+          }
+          if (io.Check(false) == Result::kPending) {
+            const auto result = io.StartHead();
+            if (result) Fail(c, static_cast<Result>(result));
+          }
+          if (io.Check(false) == Result::kTimeout) Fail(c, Result::kTimeout);
+        } else if (cooperative && !chunk) {
           // Other builders can prepare later chunks while only the publisher
           // waits for every Head partition to become visible.
           while (!io.Notified() && io.Check(false) == Result::kPending) {
@@ -318,6 +348,7 @@ static std::uint32_t ExecuteCpuPush(KernelArgs* args, const OutputTarget* output
         Store(c.published, args->sequence);
       }
     }
+    if (mailbox && !worker && !io.chunks_initialized) io.InitChunks();
     if (cooperative && !worker && profile && !io.Notified() && profile->head_build_ns)
       profile->head_build_ns = BatchGetProfileNowNs() - profile->head_build_ns;
     if (io.Status() != Result::kPending)
@@ -436,10 +467,12 @@ std::uint32_t ExecuteCpuSglWrite(CpuSglWriteArgs* args) {
 namespace kvaf::cpu_push {
 std::uint32_t ExecuteCpuSglPush(CpuSglPushArgs* args) {
   const bool chunks = args && (args->write.execution.sequence & kChunkPipelineLaunch);
-  if (args && PushLaunchHeadCooperative(args->write.execution.sequence)) return 1; // AIV-only experiment.
+  if (args && (PushLaunchHeadCooperative(args->write.execution.sequence) ||
+               PushLaunchTrustedInput(args->write.execution.sequence))) return 1; // AIV-only experiments.
   return args ? ExecuteCpuPush(&args->write.execution, &args->write.output_target, !chunks, chunks,
       &args->mailbox, chunks ? PushLaunchHeadRows(args->write.execution.sequence) : kChunkRows,
       chunks && PushLaunchCooperative(args->write.execution.sequence),
-      args && PushLaunchPublisherOnly(args->write.execution.sequence)) : 1;
+      args && PushLaunchPublisherOnly(args->write.execution.sequence),
+      args && PushLaunchHeadFast(args->write.execution.sequence)) : 1;
 }
 }  // namespace kvaf::cpu_push

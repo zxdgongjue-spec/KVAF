@@ -122,6 +122,56 @@ bool BuildTransfers(Queue& worker, bool write, const UmdkTransfer* transfers, st
   return true;
 }
 
+// Head spans are small and share a registration. Validate their enclosing
+// workspace/mailbox once per call, then reuse an immutable five-WR template
+// in this free flight slot. Registrations are resolved again under the session
+// lock on every call; cached pointers never extend a registration's lifetime.
+bool BuildHead(Queue& worker, Queue::HeadBuffer& head, const UmdkTransfer* spans,
+               UmdkControlStatus& status) {
+  auto local_first = UINT64_MAX, remote_first = UINT64_MAX;
+  std::uint64_t local_last = 0, remote_last = 0;
+  for (std::uint32_t i = 0; i < head.wrs.size(); ++i) {
+    const auto& s = spans[i];
+    if (!s.bytes || s.bytes > 65536 || s.local > UINT64_MAX - s.bytes || s.remote > UINT64_MAX - s.bytes)
+      return Fail(status, "invalid UMDK Head span");
+    local_first = std::min(local_first, s.local); local_last = std::max(local_last, s.local + s.bytes);
+    remote_first = std::min(remote_first, s.remote); remote_last = std::max(remote_last, s.remote + s.bytes);
+  }
+  const auto& binding = CurrentState().remote;
+  auto* remote_segment = binding.handle();
+  const auto canonical = binding.canonical();
+  auto* local_segment = LocalSegment(local_first, local_last - local_first);
+  if (!local_segment || !UmdkRange(canonical, remote_segment->seg.len, remote_first, remote_last - remote_first) ||
+      remote_segment->seg.ubva.va > UINT64_MAX - (remote_last - canonical))
+    return Fail(status, "UMDK Head outside registered workspace/mailbox");
+  bool reused = head.prepared && head.local_sges[0].tseg == local_segment &&
+      head.remote_sges[0].tseg == remote_segment && head.wrs[0].tjetty == worker.target &&
+      head.remote_sges[0].addr == remote_segment->seg.ubva.va + (spans[0].remote - canonical);
+  for (std::uint32_t i = 0; reused && i < head.wrs.size(); ++i)
+    reused = head.spans[i].local == spans[i].local && head.spans[i].remote == spans[i].remote && head.spans[i].bytes == spans[i].bytes;
+  if (!reused) {
+    for (std::uint32_t i = 0; i < head.wrs.size(); ++i) {
+      const auto& s = spans[i];
+      head.spans[i] = s;
+      head.local_sges[i] = {s.local, static_cast<std::uint32_t>(s.bytes), local_segment, nullptr};
+      head.remote_sges[i] = {remote_segment->seg.ubva.va + (s.remote - canonical),
+                             static_cast<std::uint32_t>(s.bytes), remote_segment, nullptr};
+      auto& wr = head.wrs[i];
+      wr = {};
+      const bool last = i + 1 == head.wrs.size();
+      wr.opcode = URMA_OPC_WRITE; wr.flag.bs.comp_order = 1;
+      wr.flag.bs.place_order = last ? URMA_STRONG_ORDER : URMA_RELAX_ORDER;
+      wr.flag.bs.complete_enable = last; wr.tjetty = worker.target;
+      wr.rw.src = {reinterpret_cast<urma_sge_t*>(&head.local_sges[i]), 1};
+      wr.rw.dst = {reinterpret_cast<urma_sge_t*>(&head.remote_sges[i]), 1};
+      wr.next = last ? nullptr : &head.wrs[i + 1];
+    }
+    head.prepared = true;
+  }
+  for (auto& wr : head.wrs) wr.user_ctx = ++worker.sequence;
+  return true;
+}
+
 // Mailbox queries and short writes need one WR, not the segmented transfer builder.
 // The caller holds the control lock and waits for the CQE before reusing these slots.
 bool TransferOne(Queue& worker, bool write, const UmdkTransfer& transfer,
@@ -228,6 +278,26 @@ std::uint32_t UmdkTransferPost(const UmdkContext* args, const UmdkTransfer* tran
   ++q->control_count;
   if (!PostBatch(*q, flight.requests.wrs.data(), &flight.requests.wrs.back(), status)) return 16;
   return 0;
+}
+std::uint32_t UmdkTransferPostHead(const UmdkContext* args, const UmdkTransfer* transfers,
+                                std::uint32_t count, std::uint32_t worker_index) {
+  if (!args || !transfers || count != 5) return 16;
+  auto session = FindSession(args->session); if (!session) return 16;
+  std::shared_lock<std::shared_mutex> lock(session->mutex);
+  SessionScope scope(*session);
+  if (args->owner_pid != static_cast<std::uint64_t>(getpid()) || worker_index >= CurrentState().worker_count) return 16;
+  std::lock_guard<std::mutex> control_lock(session->control_mutexes[worker_index]);
+  auto* q = FindQueue(kUmdkControlQueueIndex + worker_index);
+  if (!q || q->poisoned || q->control_count == q->control_flights.size() || !q->target || !CurrentState().remote.handle()) return 16;
+  auto& flight = q->control_flights[(q->control_head + q->control_count) % q->control_flights.size()];
+  UmdkControlStatus status{};
+  if (!BuildHead(*q, flight.head, transfers, status)) return 16;
+  flight.context = flight.head.wrs.back().user_ctx;
+  flight.started = NowNs();
+  // Keep these arrays until CQ retirement, including a partially accepted post.
+  q->control_pending = true;
+  ++q->control_count;
+  return PostBatch(*q, flight.head.wrs.data(), &flight.head.wrs.back(), status) ? 0 : 16;
 }
 std::uint32_t UmdkTransferWait(const UmdkContext* args, std::uint32_t worker_index) {
   if (!args) return 16;

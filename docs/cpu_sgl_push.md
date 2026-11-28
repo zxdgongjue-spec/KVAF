@@ -51,7 +51,7 @@ Head 行数按执行资源固定，图回放可改变有效请求长度；配置
 
 `cpu_sgl_push` 的 CPU service 信任设备生成的源地址清单，关闭逐项源地址范围扫描，
 同时适用于 AIV 和 AICPU。请求头、sequence、数量和 output 容量/segment 检查保留；
-设备端现有检查保持不变。调用方须保证源索引、偏移和地址表有效，且源注册在请求完成前存活。
+设备端默认检查保持不变，AIV 可显式选择下述可信输入快路径。调用方须保证源索引、偏移和地址表有效，且源注册在请求完成前存活。
 原 `cpu_sgl_write`、逐 chunk READ 流水和 scatter 的 CPU 源地址校验继续保留。
 
 同步、异步、两种 AccessTable 重载、`begin_get_output` 注册复用和 Get 图租约
@@ -221,6 +221,70 @@ AICPU 去掉 `--sgl-push-publisher-only` 即为原全段协同对照；AIV 去�
 失败请求可能已写入 head，output 不可消费；按现有执行资源失效和重建流程处理。
 Shutdown 先确认设备发送 kernel 已停止，再销毁描述符发送队列；CPU STOP 完成后才释放
 HBM 注册。无法确认 kernel 结束时保留两端目标内存，报告 `CompletionUnknown`。
+
+### AIV 可信输入与 AICPU 首段提交快路径
+
+两个开关都默认关闭，只用于 chunked device push；各自可与原有分核、协同模式组合。
+它们不改变 CPU mailbox 协议和数据调度，无需增加 CPU service 的提交合批。
+
+| 优化 | ExecutionResources / CLI | 行为 |
+| --- | --- | --- |
+| AIV 可信输入 | `sgl_push_trusted_input=True` / `--sgl-push-trusted-input` | 跳过逐行源索引范围、valid 位、block offset 和源 block 地址范围检查 |
+| AICPU 首段快速提交 | `sgl_push_head_fast=True` / `--sgl-push-head-fast` | Head 就绪后直接提交，再初始化发布者状态；使用每个控制 flight 独立缓存的 5 条 WR/SGE 模板 |
+
+AIV 可信输入调用方保证每行 source index/offset、地址表项、valid 状态和源注册范围有效。
+计算地址的口径与 AICPU 一致：`address_table[indices[i]] + uint32_t(offsets[i])`。
+`output_indices[i] == i`、非空指针、请求数量、token 大小及输出容量检查仍保留。
+小分片只扫描实际参与线程的失败标志；SIMT 调用、必要同步和描述符 UB→GM 拷贝仍存在。
+该开关仅支持 AIV，不会关闭 CPU 主动 READ 算法的校验，也不改变 Head 的分工。
+
+AICPU 首段依然按请求头、output 描述、Head 地址、Ready commit、notify 的顺序提交，
+只在最后一条完成后产生链尾 CQE。每个 free flight 有固定 WR/SGE 数组，首次使用或
+span/segment/目标映射改变时重新准备；稳定图回放只更新 context sequence。
+每次调用仍在 session/控制队列锁内重新解析 workspace 注册和远端绑定，并校验其覆盖范围，
+不复用已解除注册的 segment。四个控制 flight 各自保存模板，CQE 前不改写对应数组；
+部分 post 失败仍保留数组并 poison 队列。后段沿用原通用提交路径。
+
+Head 全核协同和 0 核专职发布均可叠加首段快速提交。空请求不发送 Head；Head 校验失败
+不会使用上一轮 publisher 状态；Head 提交后发生后段错误仍按现有协议排空并返回失败 done。
+首段 `head_doorbell` 仍统计到 native post 返回，时间边界不变。
+
+测试时先在同一张卡、同一个新构建中运行不带新开关的基线，再分别增加一个开关。
+例如在 NPU 仓库根目录执行：
+
+```bash
+# AIV：核 0 独立构建 256 行 Head，后段整段分核，启用可信输入
+KVAF_CPU_SERVICE_ADDR=141.62.38.71:21112 DEVICE_ID=6 \
+bash tests/run_remote_cpu_batch_get_perf.sh build-npu \
+  --backend aiv_cpu_sgl_push --aiv-cores 4 --sge-per-wr 4 \
+  --sgl-push-chunked --sgl-push-head-rows 256 --sgl-push-trusted-input \
+  --execution graph --graph-api acl \
+  --request-length 32768 --table-capacity 1277952 --miss-count 8192 \
+  --token-bytes 656 --tokens-per-block 128 \
+  --source-access-pattern random --output-access-pattern contiguous --no-sort-input-indices \
+  --warmup 10 --iterations 100 --kernel-profile \
+  --output-dir reports/aiv-trusted/head256-sge4
+
+# AICPU：5 worker，0 核专职发布，512 行 Head 使用专用提交模板
+KVAF_CPU_SERVICE_ADDR=141.62.38.71:21112 DEVICE_ID=6 \
+bash tests/run_remote_cpu_batch_get_perf.sh build-npu \
+  --backend cpu_sgl_push --aicpu-workers 5 --sge-per-wr 4 \
+  --sgl-push-chunked --sgl-push-cooperative --sgl-push-publisher-only \
+  --sgl-push-head-rows 512 --sgl-push-head-fast \
+  --execution graph --graph-api acl \
+  --request-length 32768 --table-capacity 1277952 --miss-count 8192 \
+  --token-bytes 656 --tokens-per-block 128 \
+  --source-access-pattern random --output-access-pattern contiguous --no-sort-input-indices \
+  --warmup 10 --iterations 100 --kernel-profile \
+  --output-dir reports/aicpu-head-fast/head512-sge4
+```
+
+基线分别去掉 `--sgl-push-trusted-input` / `--sgl-push-head-fast`，使用不同报告目录。
+AIV 若比较仅 Head 协同，在启用/关闭可信输入的两组都加 `--sgl-push-head-cooperative`，
+固定相同 Head 行数。配置输出和 summary.csv 记录两个新开关。
+需要更新 NPU Host/Python、AIV kernel 和 AICPU kernel/原生传输实现；CPU service 可继续使用
+已支持当前分段/协同模式的版本。旧 NPU kernel 不支持这些 launch 标志，不能只更新脚本。
+启用 kernel profile 时，Host 会核对对应快路径的 profile tag，避免旧 kernel 忽略开关后仍被当作快路径结果。
 
 ## 构建与比较
 

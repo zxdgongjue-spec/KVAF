@@ -138,7 +138,7 @@ aicpu_urma::ScatterLaunchView CpuPushTransport::View() const {
       {profile ? profile->device : s.profile_device, profile ? profile->host : s.profile_host,
        s.config.workers * sizeof(BatchGetWorkerProfile)}, &s.health, s.profiling, s.config.direct_output,
       s.bound_outputs.count(s.invocation) ? s.outputs.at(s.bound_outputs.at(s.invocation)).target : OutputTarget{},
-      s.config.sgl_pipeline, s.config.device_push, s.mailbox, s.config.sgl_push_chunked, s.config.sgl_push_head_rows, s.config.sgl_push_cooperative, s.config.sgl_push_publisher_only, s.config.sgl_push_head_cooperative};
+      s.config.sgl_pipeline, s.config.device_push, s.mailbox, s.config.sgl_push_chunked, s.config.sgl_push_head_rows, s.config.sgl_push_cooperative, s.config.sgl_push_publisher_only, s.config.sgl_push_head_cooperative, s.config.sgl_push_trusted_input, s.config.sgl_push_head_fast};
 }
 bool CpuPushTransport::direct_output() const { return impl_->config.direct_output; }
 Status CpuPushTransport::RegisterOutput(const MutableBufferView& output) {
@@ -352,7 +352,9 @@ Status CpuPushTransport::CopyKernelProfiles(std::vector<BatchGetKernelProfile>* 
   if (copied.ok() && s.config.device_push) for (std::size_t i = 0; i < profiles->size(); ++i) {
     const auto& raw = (*profiles)[i].aicpu_profile;
     const auto wall = raw.exit_ns - raw.enter_ns;
-    if (!HasCpuSglPushHeadProfile(raw) || raw.head_build_ns > wall || raw.head_doorbell_ns > wall ||
+    const auto expected_tag = s.config.sgl_push_trusted_input ? kCpuSglPushTrustedHeadProfile :
+        s.config.sgl_push_head_fast ? kCpuSglPushFastHeadProfile : kCpuSglPushHeadProfileV1;
+    if (raw.head_profile_tag != expected_tag || raw.head_build_ns > wall || raw.head_doorbell_ns > wall ||
         (raw.head_doorbell_ns && raw.head_build_ns > raw.head_doorbell_ns) ||
         (i && (raw.head_build_ns || raw.head_doorbell_ns)))
       return Status::InvalidState("invalid or missing CPU SGL Push Head profile; rebuild the matching NPU Host and kernel");
@@ -405,6 +407,10 @@ Status CpuPushTransport::Initialize(const RemoteRegionDesc& source) {
   if (s.config.sgl_push_head_cooperative && (!s.config.aiv || !s.config.sgl_push_chunked || s.config.sgl_push_cooperative ||
       s.config.sgl_push_publisher_only || !ValidCooperativeHeadRows(s.config.sgl_push_head_rows)))
     return Status::InvalidArgument("sgl_push_head_cooperative requires AIV chunked push, aligned Head rows and no full cooperation");
+  if ((s.config.sgl_push_trusted_input || s.config.sgl_push_head_fast) &&
+      (!s.config.device_push || !s.config.direct_output || !s.config.sgl_push_chunked ||
+       (s.config.sgl_push_trusted_input && !s.config.aiv) || (s.config.sgl_push_head_fast && s.config.aiv)))
+    return Status::InvalidArgument("sgl_push_trusted_input requires AIV chunked push; sgl_push_head_fast requires AICPU chunked push");
   if (!ValidPushHeadRows(s.config.sgl_push_head_rows) ||
       (s.config.sgl_push_head_rows != kChunkRows && !s.config.sgl_push_chunked))
     return Status::InvalidArgument("sgl_push_head_rows requires chunked device push and a value in [1, 1024]");
@@ -699,7 +705,7 @@ Status CpuPushTransport::LaunchPrepared(const BatchGetExecRequest& exec,
   args.profile = (profile || view.profiling) ? detail::PointerValue(view.profile.device) : 0;
   args.workers = view.options.workers;
   if ((view.sgl_pipeline && !view.device_push) || view.sgl_push_chunked) args.sequence = kChunkPipelineLaunch;
-  if (view.sgl_push_chunked) args.sequence = PushLaunch(view.sgl_push_head_rows, view.sgl_push_cooperative, view.sgl_push_publisher_only, view.sgl_push_head_cooperative);
+  if (view.sgl_push_chunked) args.sequence = PushLaunch(view.sgl_push_head_rows, view.sgl_push_cooperative, view.sgl_push_publisher_only, view.sgl_push_head_cooperative, view.sgl_push_trusted_input, view.sgl_push_head_fast);
   const CpuSglWriteArgs direct_args{args, view.output_target};
   const CpuSglPushArgs pushed_args{direct_args, view.mailbox};
   const auto stream = static_cast<aclrtStream>(exec.execution.stream);

@@ -90,6 +90,10 @@ int main() {
   assert(!ValidPushHeadRows(0) && !ValidPushHeadRows(1025));
   assert(PushOutputMode(1024) == kPushChunkedOutput);
   assert(PushWorkspaceBytes(1024) == sizeof(ChunkPushState));
+  assert(!PushLaunchTrustedInput(PushLaunch(256)) && !PushLaunchHeadFast(PushLaunch(512)));
+  assert(PushLaunchTrustedInput(PushLaunch(256, false, false, true, true)));
+  assert(PushLaunchHeadFast(PushLaunch(512, true, true, false, false, true)));
+  assert(PushLaunchBuildMode(PushLaunch(512, true, true, false, false, true)) == 2);
   for (unsigned head = 1; head <= 1024; ++head) {
     assert(ValidCooperativeHeadRows(head) == (head % 8 == 0));
     assert(PushSetupHeadRows(PushOutputMode(head, true)) == (head % 8 ? 0 : head));

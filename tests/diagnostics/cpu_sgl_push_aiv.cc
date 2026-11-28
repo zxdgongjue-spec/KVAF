@@ -57,6 +57,9 @@ struct PushFixture : Fixture {
   }
   void Check(std::vector<std::future<void>>& work, uint64_t sequence, Result result) {
     Fixture::Check(work, sequence, result);
+    if (args.execution.profile) for (const auto& profile : profiles)
+      assert(profile.head_profile_tag == (PushLaunchTrustedInput(args.execution.sequence)
+          ? kvaf::kCpuSglPushTrustedHeadProfile : kvaf::kCpuSglPushHeadProfileV1));
     if (result != Result::kOk || !chunks) return;
     for (uint32_t w = 0; w < args.execution.workers; ++w) {
       uint32_t expected = 0;
@@ -202,6 +205,39 @@ struct PushFixture : Fixture {
 };
 }
 int main() {
+  for (uint32_t mode : {0U, 1U, 2U}) for (uint32_t head : {8U, 256U, 512U, 1024U}) for (uint32_t workers : {1U, 4U, 8U}) {
+    PushFixture f(workers, true, head, kCapacity, mode == 1, mode == 2);
+    f.args.execution.sequence |= kPushTrustedInputLaunch;
+    // Actual source data stays valid. Deliberately unusable range metadata
+    // proves the selected path does not load/check source validity or bounds.
+    auto& r = f.args.execution.request;
+    r.table_capacity = 0; r.block_bytes = r.logical_bytes = 0; r.canonical_base = UINT64_MAX;
+    std::fill(f.valid.begin(), f.valid.end(), 0);
+    uint64_t sequence = 0;
+    for (uint32_t count : {0U, 1U, 7U, head, head + 1, 9001U, 0U, 9001U}) {
+      f.count = count; ++sequence; auto work = f.LaunchPush();
+      if (count) { f.WaitHead(sequence); f.FinishCpu(sequence); }
+      f.Check(work, sequence, Result::kOk); assert(f.pending_controls.empty());
+    }
+  }
+  { PushFixture f(4, true, 256, 65536); f.args.execution.sequence |= kPushTrustedInputLaunch; f.count = 65536;
+    auto work = f.LaunchPush(); f.WaitHead(1); f.FinishCpu(1); f.Check(work, 1, Result::kOk); }
+  { PushFixture f(4, true, 256); f.args.execution.sequence |= kPushTrustedInputLaunch; f.count = 9001; f.rows[0] = -1;
+    auto work = f.LaunchPush(); f.Check(work, 1, Result::kInvalidRequest); assert(!f.produced); }
+  { PushFixture f(1, true, 256); f.args.execution.sequence |= kPushTrustedInputLaunch; f.count = 9001; f.rows[3000] = -1;
+    auto work = f.LaunchPush(); f.WaitHead(1); f.FinishCpu(1, Result::kInvalidRequest); f.Check(work, 1, Result::kInvalidRequest); }
+  for (const bool head_cooperative : {false, true}) {
+    PushFixture f(4, true, 256, kCapacity, false, head_cooperative);
+    f.args.execution.sequence |= kPushTrustedInputLaunch; f.count = 9001; f.rows[63] = -1;
+    auto work = f.LaunchPush(); f.Check(work, 1, Result::kInvalidRequest); assert(!f.produced);
+  }
+  { PushFixture f(4, true, 256); f.args.execution.sequence |= kPushTrustedInputLaunch; f.count = -1;
+    auto work = f.LaunchPush(); f.Check(work, 1, Result::kInvalidRequest); assert(!f.produced); }
+  { PushFixture f(4, true, 256); f.args.execution.sequence |= kPushTrustedInputLaunch; f.count = 9001;
+    f.args.execution.output_bytes = f.args.output_target.bytes = 8;
+    auto work = f.LaunchPush(); f.Check(work, 1, Result::kInvalidRequest); assert(!f.produced); }
+  { PushFixture f(4, true, 256); f.args.execution.sequence |= kPushHeadFastLaunch; f.count = 9001;
+    auto work = f.LaunchPush(); f.Check(work, 1, Result::kInvalidRequest); assert(!f.produced); }
   for (uint32_t head : {8U, 128U, 256U, 512U, 1024U}) for (uint32_t workers : {1U, 4U, 5U, 8U}) {
     PushFixture f(workers, true, head, kCapacity, false, true); uint64_t sequence = 0;
     for (uint32_t count : {1U, 7U, head, head + 1, head + 1024, head + 1025, 0U, 9001U}) {

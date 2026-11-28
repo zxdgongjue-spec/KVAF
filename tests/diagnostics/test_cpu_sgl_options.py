@@ -16,6 +16,31 @@ from utils.perf_execution import BenchmarkExecution
 
 
 class CpuSglOptionsTest(unittest.TestCase):
+    def test_fast_paths_are_opt_in_and_forwarded(self):
+        kvaf = SimpleNamespace(ExecutionResources=lambda **kw: kw,
+                               PutExecutionConfig=lambda *args: args,
+                               GetExecutionConfig=lambda *args: args)
+        for backend, executor, resource in (("aiv_cpu_sgl_push", "aiv", "sgl_push_trusted_input"),
+                                            ("cpu_sgl_push", "aicpu", "sgl_push_head_fast")):
+            flag = "--" + resource.replace("_", "-")
+            self.assertFalse(getattr(parse_args(["--backend", backend]), resource))
+            args = parse_args(["--backend", backend, "--sgl-push-chunked", flag])
+            self.assertIsNone(validate_args(args))
+            self.assertTrue(getattr(parse_args(workload_command(args)), resource))
+            execution = BenchmarkExecution(kvaf, executor=executor, algorithm="cpu_sgl_push",
+                                           sgl_push_chunked=True, **{resource: True})
+            self.assertTrue(execution.runtime_kwargs["get_resources"][0][1][resource])
+            self.assertNotIn(resource, execution.runtime_kwargs["put_resources"][0][1])
+            with tempfile.TemporaryDirectory() as directory, redirect_stdout(StringIO()):
+                args.output_dir = Path(directory)
+                report = BatchGetCsv(args); report.add_summary("graph", {}); report.write()
+                with report.summary_path.open() as source:
+                    self.assertEqual(next(csv.DictReader(source))[resource], "1")
+            self.assertIsNotNone(validate_args(parse_args(["--backend", backend, flag])))
+            for other in ("aiv", "cpu_sgl_write", "aiv_cpu_sgl_write",
+                          "cpu_sgl_push" if executor == "aiv" else "aiv_cpu_sgl_push"):
+                self.assertIsNotNone(validate_args(parse_args(["--backend", other, "--sgl-push-chunked", flag])))
+
     def test_publisher_only_and_head_cooperative_resources(self):
         kvaf = SimpleNamespace(ExecutionResources=lambda **kw: kw,
                                PutExecutionConfig=lambda *args: args,

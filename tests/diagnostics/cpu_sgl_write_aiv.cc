@@ -136,10 +136,10 @@ struct Fixture {
         const auto build = profiles[w].head_build_ns, posted = profiles[w].head_doorbell_ns;
         assert(build <= profiles[w].exit_ns - profiles[w].enter_ns);
         assert(posted <= profiles[w].exit_ns - profiles[w].enter_ns);
-        if (w || !count) assert(build == 0 && posted == 0);
+        if (w || count <= 0) assert(build == 0 && posted == 0);
         else {
-          assert(build > 0);
-          if (result == Result::kOk) assert(posted >= build);
+          if (result == Result::kOk) assert(build > 0 && posted >= build);
+          else assert(!posted || build > 0); // Rejection can precede construction.
         }
       } else assert(profiles[w].input_cache_ns == 0 && profiles[w].descriptor_cache_ns == 0 && profiles[w].source_write_ns == 0);
       assert(profiles[w].read_ns == 0 && profiles[w].read_setup_ns == 0 && profiles[w].wr_build_ns == 0);
