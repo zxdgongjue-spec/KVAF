@@ -29,8 +29,8 @@ class UmdkSession {
   // A failed launch/completion blocks reuse until Shutdown succeeds.
   Status Drain();
   using Launch = int32_t (*)(const UmdkControlArgs*, aclrtStream);
-  Status SubmitWrite(std::uint64_t descriptors, std::uint32_t count, aclrtStream stream,
-                     Launch, bool* in_flight, bool profile);
+  Status SubmitWrite(void* descriptors, const void* pinned_descriptors, std::uint32_t count,
+                     aclrtStream stream, Launch, bool* in_flight, BatchPutProfile*);
   Status FinishWrite(BatchPutProfile* profile = nullptr);
   const UmdkSessionConfig& config() const { return config_; }
   std::uint64_t session() const { return args_.session; }

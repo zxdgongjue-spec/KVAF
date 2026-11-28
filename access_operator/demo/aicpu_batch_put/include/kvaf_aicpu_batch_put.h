@@ -17,6 +17,7 @@ class BatchPutTransport {
  private:
   UmdkSession& session_;
   void* transfers_{nullptr};
+  void* pinned_transfers_{nullptr};
   std::size_t capacity_{0};
   std::vector<UmdkTransfer> host_transfers_;
 };

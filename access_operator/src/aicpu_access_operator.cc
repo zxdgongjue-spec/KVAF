@@ -98,6 +98,10 @@ Status UmdkAccessOperator::ExecuteBatchGetRanges(const BatchGetRangesExecRequest
 #endif
   return impl_->get.ExecuteRanges(exec);
 }
+Status UmdkAccessOperator::WaitForAccessTable(AccessTableHandle handle) {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return impl_->get.WaitForRangeTable(handle);
+}
 Status UmdkAccessOperator::CheckBatchGetRangesStatus(void* stream) {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   if (!impl_->initialized) return Status::NotInitialized("AICPU operator is not initialized");

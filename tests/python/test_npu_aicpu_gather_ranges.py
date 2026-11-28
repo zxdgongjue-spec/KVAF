@@ -76,7 +76,9 @@ def main(argv=None):
         base = rt.remote_region["base"]
         assert list(view["addresses"]) == [base, base + sizes[0], base + SLOT]
         assert list(view["lengths"]) == sizes[:3]
-        table = rt.access_table_view(handle, device="npu")
+        table = rt.access_table_view(handle, device="npu", capacity=len(range_keys) + 2)
+        assert table.valid.cpu().tolist() == [1, 1, 1, 0, 0]
+        assert table.lengths.cpu().tolist() == [*sizes[:3], 0, 0]
         output = torch.empty((SLOT + MIB,), dtype=torch.uint8, device=device)
 
         def tensor(values, dtype):
@@ -153,6 +155,16 @@ def main(argv=None):
                      stream=stream, synchronize=True)
         assert fixed_output.cpu().numpy().tobytes() == fixed_payload
         print("AICPU_GATHER_RANGES_CASE_PASS fixed_get_after_ranges", flush=True)
+
+        # Release validates the pending read before unlocking the source keys.
+        assert rt.supports_deferred_batch_get_release
+        submit([(0, sizes[0], 1)], sync=False)
+        expect_value_error(lambda: rt.release_access_table(handle), "invalid GatherRead range request")
+        requests = [(0, 0, 17)]
+        targets, used = submit(requests, sync=False)
+        rt.release_access_table(handle)
+        handle = None
+        verify(requests, targets, used)
     finally:
         stream.synchronize()
         if fixed_handle is not None:

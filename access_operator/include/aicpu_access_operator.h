@@ -26,6 +26,7 @@ class UmdkAccessOperator final : public AccessOperator {
   Status FinishBatchPut(BatchPutProfile*) override;
   Status ExecuteBatchGet(const BatchGetExecRequest&) override;
   Status ExecuteBatchGetRanges(const BatchGetRangesExecRequest&) override;
+  Status WaitForAccessTable(AccessTableHandle) override;
   Status CheckBatchGetRangesStatus(void* stream) override;
   Status CheckBatchGetStatus(void* stream);
   Status SetBatchGetKernelProfiling(bool enabled);

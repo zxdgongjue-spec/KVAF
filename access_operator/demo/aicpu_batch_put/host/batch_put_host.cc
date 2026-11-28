@@ -1,3 +1,4 @@
+#include <cstring>
 #include <vector>
 
 #include "aicpu_batch_put/include/kvaf_aicpu_batch_put.h"
@@ -8,7 +9,9 @@ Status BatchPutTransport::Shutdown() {
   auto drained = session_.Drain();
   if (!drained.ok()) return drained;
   if (transfers_) (void)aclrtFree(transfers_);
+  if (pinned_transfers_) (void)aclrtFreeHost(pinned_transfers_);
   transfers_ = nullptr;
+  pinned_transfers_ = nullptr;
   capacity_ = 0;
   host_transfers_ = std::vector<UmdkTransfer>{};
   return Status::OK();
@@ -69,19 +72,21 @@ Status BatchPutTransport::Submit(const RemoteRegionDesc& region, const BatchPutE
     void* allocation = nullptr;
     if (aclrtMalloc(&allocation, bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS)
       return Status::Internal("failed to allocate UMDK WRITE descriptors");
+    void* pinned = nullptr;
+    if (aclrtMallocHost(&pinned, bytes) != ACL_SUCCESS) {
+      (void)aclrtFree(allocation);
+      return Status::Internal("failed to allocate pinned UMDK WRITE descriptors");
+    }
     if (transfers_ != nullptr) (void)aclrtFree(transfers_);
+    if (pinned_transfers_ != nullptr) (void)aclrtFreeHost(pinned_transfers_);
     transfers_ = allocation;
+    pinned_transfers_ = pinned;
     capacity_ = bytes;
   }
+  std::memcpy(pinned_transfers_, transfers.data(), bytes);
   if (profile) profile->descriptor_prepare_ns = BatchGetProfileNowNs() - start;
-  start = profile ? BatchGetProfileNowNs() : 0;
-  if (aclrtMemcpy(transfers_, capacity_, transfers.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE) !=
-      ACL_SUCCESS)
-    return Status::Internal("failed to upload UMDK WRITE descriptors");
-  if (profile) profile->descriptor_upload_ns = BatchGetProfileNowNs() - start;
-  BatchGetProfileScope timing(profile ? &profile->enqueue_ns : nullptr);
-  return session_.SubmitWrite(reinterpret_cast<std::uint64_t>(transfers_), transfers.size(),
-                              stream, LaunchBatchPut, in_flight, profile != nullptr);
+  return session_.SubmitWrite(transfers_, pinned_transfers_, transfers.size(), stream,
+                              LaunchBatchPut, in_flight, profile);
 }
 
 }  // namespace kvaf::aicpu_urma

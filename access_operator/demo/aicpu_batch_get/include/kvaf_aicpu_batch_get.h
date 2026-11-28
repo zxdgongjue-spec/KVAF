@@ -16,6 +16,7 @@ class BatchGetTransport {
   Status Execute(const BatchGetExecRequest&);
   Status ExecuteRanges(const BatchGetRangesExecRequest&);
   Status Drain(bool check_status = true);
+  Status WaitForRangeTable(AccessTableHandle);
   Status Check(aclrtStream);
   Status CheckRanges(aclrtStream);
   Status SetKernelProfiling(bool);

@@ -218,22 +218,34 @@ Status UmdkSession::Ensure(std::uint64_t region_base, void* output, std::size_t 
   return Status::OK();
 }
 
-Status UmdkSession::SubmitWrite(std::uint64_t descriptors, std::uint32_t count,
-                                aclrtStream stream, Launch launch, bool* in_flight, bool profile) {
+Status UmdkSession::SubmitWrite(void* descriptors, const void* pinned_descriptors,
+                               std::uint32_t count, aclrtStream stream, Launch launch,
+                               bool* in_flight, BatchPutProfile* profile) {
   if (failed_ || pending_)
     return Status::InvalidState("UMDK session failed; shut down before reuse");
-  if (!connected_ || !stream || !descriptors || !count || count > kUmdkMaxTransfers)
+  if (!connected_ || !stream || !descriptors || !pinned_descriptors ||
+      !count || count > kUmdkMaxTransfers)
     return Status::InvalidArgument("UMDK WRITE requires a connected session and descriptors");
   if (!write_done_ && aclrtCreateEvent(&write_done_) != ACL_SUCCESS)
     return Status::Internal("failed to create UMDK WRITE event");
   if (!write_status_ && aclrtMallocHost(&write_status_, sizeof(UmdkControlStatus)) != ACL_SUCCESS)
     return Status::Internal("failed to allocate UMDK WRITE host status");
-  args_.transfer_spans = descriptors;
+  args_.transfer_spans = reinterpret_cast<std::uint64_t>(descriptors);
   args_.transfer_count = count;
   args_.op = UmdkControlOp::kWrite;
   args_.timing_request = profile ? kUmdkPutTimingMagic : 0;
   pending_ = stream;
   *in_flight = true;
+  const auto descriptor_bytes = count * sizeof(UmdkTransfer);
+  {
+    BatchGetProfileScope timing(profile ? &profile->descriptor_upload_ns : nullptr);
+    if (aclrtMemcpyAsync(descriptors, descriptor_bytes, pinned_descriptors, descriptor_bytes,
+                         ACL_MEMCPY_HOST_TO_DEVICE, stream) != ACL_SUCCESS) {
+      failed_ = true;
+      return Status::Internal("UMDK WRITE descriptor enqueue failed; shutdown required");
+    }
+  }
+  BatchGetProfileScope timing(profile ? &profile->enqueue_ns : nullptr);
   auto* status = reinterpret_cast<void*>(args_.status);
   if (aclrtMemsetAsync(status, sizeof(UmdkControlStatus), 0, sizeof(UmdkControlStatus),
                        stream) != ACL_SUCCESS || launch(&args_, stream) != 0 ||

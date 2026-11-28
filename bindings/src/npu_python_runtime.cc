@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -312,7 +313,8 @@ class NpuPythonRuntime final {
                    std::string allocation_mode, std::string rdma_device,
                    int rdma_port, int gid_index,
                    bool roce_cache_hbm)
-      : roce_backend_(transport == "roce"),
+      : gather_read_backend_(transport == "urma" && aicpu_batch_get_mode == "gather_read"),
+        roce_backend_(transport == "roce"),
         roce_cache_hbm_(roce_backend_ && roce_cache_hbm),
         runtime_identity_(next_python_runtime_identity.fetch_add(1, std::memory_order_relaxed)) {
     NpuRuntimeOptions options{std::move(batch_get_kernel_object_path),
@@ -409,6 +411,10 @@ class NpuPythonRuntime final {
 
   bool SupportsAsyncBatchPut() const {
     return Initialized() && native_->core().supports_async_batch_put();
+  }
+
+  bool SupportsDeferredBatchGetRelease() const {
+    return Initialized() && gather_read_backend_;
   }
 
   std::uint64_t PreparePut(const py::object& keys, const py::object& offsets,
@@ -512,45 +518,27 @@ class NpuPythonRuntime final {
 
     py::module_ torch = py::module_::import("torch");
     const std::string npu_device = "npu:" + std::to_string(native_->device_id());
-    py::object addresses = torch.attr("empty")(
-        py::make_tuple(capacity), py::arg("dtype") = torch.attr("int64"),
+    static_assert(sizeof(Address) == sizeof(std::int64_t));
+    const std::size_t array_bytes = capacity * sizeof(Address);
+    constexpr std::size_t kCopyAlignment = 64;
+    const std::size_t stride = (array_bytes + kCopyAlignment - 1) / kCopyAlignment * kCopyAlignment;
+    const std::size_t valid_offset = 2 * stride;
+    // Keep each view aligned for backends that copy the metadata separately.
+    std::vector<std::uint8_t> packed(valid_offset + capacity);
+    std::memcpy(packed.data(), view.addresses, view.size * sizeof(Address));
+    std::memcpy(packed.data() + stride, view.lengths, view.size * sizeof(std::uint64_t));
+    std::memcpy(packed.data() + valid_offset, view.valid, view.size);
+    py::object storage = torch.attr("empty")(
+        py::make_tuple(packed.size()), py::arg("dtype") = torch.attr("uint8"),
         py::arg("device") = npu_device);
-    py::object valid = torch.attr("empty")(
-        py::make_tuple(capacity), py::arg("dtype") = torch.attr("uint8"),
-        py::arg("device") = npu_device);
-    py::object lengths = torch.attr("empty")(
-        py::make_tuple(capacity), py::arg("dtype") = torch.attr("int64"),
-        py::arg("device") = npu_device);
-    const NpuTensorView address_view = GetNpuTensorView(addresses, "addresses");
-    const NpuTensorView valid_view = GetNpuTensorView(valid, "valid");
-    const NpuTensorView length_view = GetNpuTensorView(lengths, "lengths");
-    if (address_view.element_bytes != sizeof(Address) ||
-        valid_view.element_bytes != sizeof(std::uint8_t) ||
-        address_view.bytes < capacity * sizeof(Address) ||
-        valid_view.bytes < capacity) {
-      throw std::runtime_error("torch created an invalid NPU AccessTable Tensor");
-    }
-    ThrowIfAclError(aclrtMemset(valid_view.data, valid_view.bytes, 0,
-                                 valid_view.bytes),
-                    "aclrtMemset NPU AccessTable valid");
-    ThrowIfAclError(aclrtMemset(length_view.data, length_view.bytes, 0,
-                                 length_view.bytes),
-                    "aclrtMemset NPU AccessTable lengths");
-    ThrowIfAclError(
-        aclrtMemcpy(address_view.data, address_view.bytes,
-                    const_cast<Address*>(view.addresses),
-                    view.size * sizeof(Address), ACL_MEMCPY_HOST_TO_DEVICE),
-        "aclrtMemcpy NPU AccessTable addresses");
-    ThrowIfAclError(
-        aclrtMemcpy(valid_view.data, valid_view.bytes,
-                    const_cast<std::uint8_t*>(view.valid), view.size,
-                    ACL_MEMCPY_HOST_TO_DEVICE),
-        "aclrtMemcpy NPU AccessTable valid");
-    ThrowIfAclError(
-        aclrtMemcpy(length_view.data, length_view.bytes,
-                    const_cast<std::uint64_t*>(view.lengths),
-                    view.size * sizeof(std::uint64_t), ACL_MEMCPY_HOST_TO_DEVICE),
-        "aclrtMemcpy NPU AccessTable lengths");
+    const auto storage_view = GetNpuTensorView(storage, "AccessTable storage");
+    ThrowIfAclError(aclrtMemcpy(storage_view.data, storage_view.bytes, packed.data(),
+                               packed.size(), ACL_MEMCPY_HOST_TO_DEVICE),
+                    "aclrtMemcpy NPU AccessTable");
+    const py::object int64 = torch.attr("int64");
+    py::object addresses = storage.attr("narrow")(0, 0, array_bytes).attr("view")(int64);
+    py::object lengths = storage.attr("narrow")(0, stride, array_bytes).attr("view")(int64);
+    py::object valid = storage.attr("narrow")(0, valid_offset, capacity);
     return py::cast(DeviceAccessTable{handle, std::move(addresses),
                                       std::move(valid), std::move(lengths)});
   }
@@ -847,6 +835,7 @@ class NpuPythonRuntime final {
  private:
   std::unique_ptr<::kvaf::NpuRuntime> native_;
   bool aicpu_backend_{false};
+  const bool gather_read_backend_;
   const bool roce_backend_;
   const bool roce_cache_hbm_;
   const std::uint64_t runtime_identity_;
@@ -917,6 +906,9 @@ void BindNpuPythonRuntime(py::module_& module) {
            "stream=None uses torch.npu.current_stream(). An optional hbm_region reuses "
            "an explicitly registered source allocation.")
       .def_property_readonly("supports_async_batch_put", &NpuPythonRuntime::SupportsAsyncBatchPut)
+      .def_property_readonly("supports_deferred_batch_get_release",
+                             &NpuPythonRuntime::SupportsDeferredBatchGetRelease,
+                             "Whether AICPU range Get completion is checked when its table is released.")
       .def("prepare_put", &NpuPythonRuntime::PreparePut, py::arg("keys"),
            py::arg("input_offsets"), py::arg("lengths"), py::kw_only(), py::arg("profile") = false,
            "Reserve DDR for an AICPU GatherRead write.")

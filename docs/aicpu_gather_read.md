@@ -89,7 +89,7 @@ python3 tests/python/aicpu_gather_ranges_perf.py --dry-run --workers 2 4 6 --rep
 ```
 
 结果包括同步 Put 完成时间、range Get 提交时间和从调用到 stream 完成的时间。
-Put 的 Key 回收、Get 的状态回传及逐字节核对均在计时之外。每个采样均检查 Get 状态，
+Get 的状态回传随请求入队，Put 的 Key 回收、Host 状态校验及逐字节核对均在计时之外。每个采样均检查 Get 状态，
 每个配置在计时前后核对输出。带宽以有效 payload 字节计算，提交时间只报告延迟。
 终端输出 `AICPU_GATHER_RANGES_PERF_RESULT`，可通过 `--output-csv` 保存汇总。
 每个 worker 仍按请求数量切分，`worker_payload_bytes` 可用于判断负载倾斜或空闲。
@@ -107,8 +107,14 @@ Runtime 完成关闭。用于 URMA 注册的 storage 地址和大小须保持稳
 
 在 `prepare_put(..., profile=True)` 时，`finish_put` 返回微秒级阶段耗时。
 `device_write_us` 量 AICPU 的 WRITE 处理，`stream_wait_us` 量 Host 等待 WRITE 完成
-事件的时间，两个区间可以重叠。MindSpeed 的 `dynamic_io_debug1` 会把这些数据写入
+事件的时间，两个区间可以重叠。`descriptor_upload_us` 量页锁定 Host 内存中的描述符
+在 WRITE stream 上入队的 Host 时间。实际传输与 WRITE 一起排在完成事件之前。
+MindSpeed 的 `dynamic_io_debug1` 会把这些数据写入
 `kvaf.batch_put_profile`，HBM staging copy 单独记为 `kvaf.put_staging_copy`。
+
+变长 GET 在执行 stream 上回传状态并记录完成事件。等待 GET 或释放其 AccessTable 时，
+Runtime 只等待相应事件并校验状态。MindSpeed 在读完并完成 landing copy 后回收表和 key，
+DDR 容量不足时才在分配路径等待未就绪的回收事件。
 
 [aicpu_activation_offload_perf.py](../tests/python/aicpu_activation_offload_perf.py)
 用一次 Runtime 初始化模拟多个训练 step。每层按序 Put 各序列的激活，等前向全部

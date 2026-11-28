@@ -33,6 +33,8 @@ struct BatchGetTransport::Impl {
   aclrtStream pending{nullptr};
   aclrtStream captured_stream{nullptr};
   aclrtStream last_stream{nullptr};
+  aclrtEvent range_done{nullptr};
+  AccessTableHandle range_table;
   bool submitted{false};
   bool last_was_range{false};
   Status range_status;
@@ -77,13 +79,16 @@ struct BatchGetTransport::Impl {
     bool capturing = false;
     auto allowed = kvaf::detail::BatchGetCapture(stream, true, false, &capturing);
     if (!allowed.ok()) return allowed;
-    if (check_status && failure.ok() && submitted && aclrtMemcpyAsync(status_host, execution.status_bytes, execution.status,
+    const bool range_event_recorded = last_was_range && submitted;
+    if (!range_event_recorded && check_status && failure.ok() && submitted &&
+        aclrtMemcpyAsync(status_host, execution.status_bytes, execution.status,
           execution.status_bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream) != ACL_SUCCESS)
       return Internal("GatherRead status enqueue failed; resources retained");
-    const auto result = aclrtSynchronizeStream(stream);
+    const auto result = range_event_recorded ? aclrtSynchronizeEvent(range_done)
+                                              : aclrtSynchronizeStream(stream);
     if (result != ACL_SUCCESS) {
       const char* detail = aclGetRecentErrMsg();
-      return Internal("GatherRead stream synchronization failed: acl=" + std::to_string(result) +
+      return Internal("GatherRead completion synchronization failed: acl=" + std::to_string(result) +
                       " stage=" + stage +
                       " workers=" + std::to_string(session.config().workers) +
                       " source_mode=" + (direct_addresses ? "direct" : "table") +
@@ -139,6 +144,11 @@ BatchGetTransport::BatchGetTransport(UmdkSession& session, std::uint32_t token_b
     : impl_(std::make_unique<Impl>(session, token_bytes, direct_addresses)) {}
 BatchGetTransport::~BatchGetTransport() = default;
 Status BatchGetTransport::Drain(bool check_status) { return impl_->Drain("drain", check_status); }
+Status BatchGetTransport::WaitForRangeTable(AccessTableHandle handle) {
+  if (impl_->pending && impl_->last_was_range && impl_->range_table.opaque == handle.opaque)
+    return impl_->Drain("release_range_table");
+  return Status::OK();
+}
 Status BatchGetTransport::Check(aclrtStream stream) {
   if (!impl_->initialized || !impl_->submitted || impl_->last_was_range)
     return Status::InvalidState("no AICPU BatchGet has been submitted");
@@ -214,6 +224,9 @@ Status BatchGetTransport::Initialize(const RemoteRegionDesc& region, bool slot_s
 Status BatchGetTransport::Shutdown() {
   auto drained = impl_->Drain("shutdown", false);
   if (!drained.ok()) return drained;
+  if (impl_->range_done && aclrtDestroyEvent(impl_->range_done) != ACL_SUCCESS)
+    return Internal("failed to destroy GatherRead range completion event");
+  impl_->range_done = nullptr;
   if (impl_->workspace) (void)aclrtFree(impl_->workspace);
   if (impl_->control) (void)aclrtFree(impl_->control);
   if (impl_->status_host) (void)aclrtFreeHost(impl_->status_host);
@@ -227,6 +240,7 @@ Status BatchGetTransport::Shutdown() {
   impl_->pending = impl_->captured_stream = impl_->last_stream = nullptr;
   impl_->submitted = false;
   impl_->last_was_range = false;
+  impl_->range_table = {};
   impl_->range_status = Status::OK();
   impl_->profiling = impl_->profile_submitted = false;
   impl_->failure = Status::OK();
@@ -357,16 +371,21 @@ Status BatchGetTransport::ExecuteRanges(const BatchGetRangesExecRequest& exec) {
   launch.lane_staging_bytes = impl_->lane_staging_bytes;
   ready = impl_->PrepareGather(r.output, false, launch.gather);
   if (!ready.ok()) return ready;
+  if (!impl_->range_done && aclrtCreateEvent(&impl_->range_done) != ACL_SUCCESS)
+    return Internal("failed to create GatherRead range completion event");
 
-  // Track the status reset and launch together. Neither buffer is reusable
-  // until the stream has drained, including when enqueue fails.
+  // Track partial enqueue too. Drain uses the stream if recording fails.
   impl_->pending = impl_->last_stream = stream;
+  impl_->range_table = r.access_table;
   impl_->last_was_range = true;
   impl_->submitted = impl_->profile_submitted = false;
   impl_->range_status = Status::OK();
   auto& state = impl_->execution;
   if (aclrtMemsetAsync(state.status, state.status_bytes, 0, state.status_bytes, stream) != ACL_SUCCESS ||
-      LaunchBatchGetRanges(&launch, stream) != 0)
+      LaunchBatchGetRanges(&launch, stream) != 0 ||
+      aclrtMemcpyAsync(impl_->status_host, state.status_bytes, state.status,
+                       state.status_bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream) != ACL_SUCCESS ||
+      aclrtRecordEvent(impl_->range_done, stream) != ACL_SUCCESS)
     return impl_->failure = Internal("UMDK range Get enqueue failed; shutdown required");
   impl_->submitted = true;
   return exec.execution.synchronize ? impl_->Drain("range_completion") : Status::OK();
