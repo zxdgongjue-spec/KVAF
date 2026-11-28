@@ -217,6 +217,11 @@ build_npu() {
     -DASCEND_CANN_PACKAGE_PATH="$cann_root" \
     ${cmake_options[@]+"${cmake_options[@]}"}
   cmake --build "$build_dir" --parallel "$jobs"
+  if [[ "$build_python" == ON ]]; then
+    # Check the import even when the extension was up to date and did not relink.
+    PYTHONPATH="$build_dir/python" "$python_bin" \
+      "$KVAF_ROOT/bindings/verify_python_binding.py" --require-npu
+  fi
   if [[ "$build_aicpu" == ON ]]; then
     bash "$KVAF_ROOT/access_operator/src/aicpu_urma/package/install_kernel.sh" \
       ${package_options[@]+"${package_options[@]}"} --install \

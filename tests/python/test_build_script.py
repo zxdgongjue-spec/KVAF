@@ -39,8 +39,21 @@ else:
     build = Path(args[args.index("--build") + 1])
     options = json.loads((build / "test-cache.json").read_text())
     if options["KVAF_BUILD_PYTHON"] == "ON":
-        (build / "python/kvaf").mkdir(parents=True, exist_ok=True)
-        (build / "python/kvaf/_kvaf.so").write_bytes(b"simulated Host binding")
+        package = build / "python/kvaf"
+        package.mkdir(parents=True, exist_ok=True)
+        extension = package / "_kvaf.so"
+        extension.write_bytes(b"simulated Host binding")
+        methods = ["batch_free", "batch_get", "check_batch_get_status",
+                   "start_batch_get_kernel_profile", "batch_get_kernel_profile",
+                   "stop_batch_get_kernel_profile"]
+        if not os.environ.get("KVAF_TEST_LEGACY_BINDING"):
+            methods += ["supports_async_batch_put", "prepare_put", "submit_put", "finish_put", "abort_put"]
+        (package / "__init__.py").write_text(
+            "from types import SimpleNamespace\n"
+            f"_native = SimpleNamespace(__file__={str(extension)!r})\n"
+            "DeviceAccessTable = AclGraph = object\n"
+            f"NpuRuntime = type('NpuRuntime', (), dict.fromkeys({methods!r}))\n"
+        )
     if options["KVAF_ENABLE_AICPU_URMA"] == "ON":
         artifacts = build / "access_operator/src/aicpu_urma"
         artifacts.mkdir(parents=True, exist_ok=True)
@@ -59,12 +72,17 @@ else:
 FAKE_PYTHON = r'''
 import os
 from pathlib import Path
+import runpy
 import sys
 
-if sys.argv[1:] != ["-m", "pybind11", "--cmakedir"]:
+if sys.argv[1:] == ["-m", "pybind11", "--cmakedir"]:
+    Path(os.environ["KVAF_TEST_PYTHON_USED"]).touch()
+    print(os.environ["KVAF_TEST_PYBIND_DIR"])
+elif len(sys.argv) == 3 and Path(sys.argv[1]).name == "verify_python_binding.py":
+    sys.argv = sys.argv[1:]
+    runpy.run_path(sys.argv[0], run_name="__main__")
+else:
     sys.exit("unexpected Python invocation")
-Path(os.environ["KVAF_TEST_PYTHON_USED"]).touch()
-print(os.environ["KVAF_TEST_PYBIND_DIR"])
 '''
 
 
@@ -203,6 +221,14 @@ class BuildScriptTests(unittest.TestCase):
         self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
         self.assertEqual((self.cann / TAR_PATH).read_bytes(), installed)
         self.assertNotIn("installed;", result.stdout)
+
+    def test_legacy_binding_fails_before_installing_aicpu_package(self):
+        result = self.run_build(KVAF_TEST_LEGACY_BINDING="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(str(self.build / "python/kvaf/_kvaf.so"), result.stderr)
+        self.assertIn("NpuRuntime.supports_async_batch_put", result.stderr)
+        self.assertIn("NpuRuntime.finish_put", result.stderr)
+        self.assertFalse((self.cann / TAR_PATH).exists())
 
     def test_full_build_rejects_package_without_scatter(self):
         result = self.run_build(KVAF_TEST_OMIT_SCATTER="1")

@@ -169,11 +169,12 @@ AICPU 使用独立的输入 ABI；重新安装设备包后再启动客户端。
 ./build.sh cpu
 ```
 
-NPU 端先加载训练使用的 CANN `set_env.sh`。更新 KVAF 代码后，直接在现有的
-`build-npu` 增量重编，GatherRead 的 Put 流水接口随 Python 绑定一同编译。
+NPU 端先加载训练使用的 CANN `set_env.sh` 并激活训练的 Python 环境。更新 KVAF 代码后，
+直接在现有的 `build-npu` 增量重编，使用与训练进程相同的 Python 解释器。构建会检查
+该解释器能导入带有 Put 流水接口的绑定。
 
 ```bash
-./build.sh npu
+PYTHON="$(command -v python3)" ./build.sh npu
 ./build.sh npu --check-kernel
 export PYTHONPATH="$PWD/build-npu/python${PYTHONPATH:+:$PYTHONPATH}"
 python3 -c 'import kvaf; print(kvaf._native.__file__); assert hasattr(kvaf.NpuRuntime, "supports_async_batch_put")'

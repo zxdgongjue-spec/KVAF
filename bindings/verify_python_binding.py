@@ -14,21 +14,23 @@ def main() -> int:
     import kvaf
 
     if options.require_npu:
-        if (
-            not hasattr(kvaf, "NpuRuntime")
-            or not hasattr(kvaf, "DeviceAccessTable")
-            or not hasattr(kvaf, "AclGraph")
-            or not hasattr(kvaf.NpuRuntime, "batch_free")
-            or not hasattr(kvaf.NpuRuntime, "batch_get")
-            or not hasattr(kvaf.NpuRuntime, "check_batch_get_status")
-            or not hasattr(kvaf.NpuRuntime, "start_batch_get_kernel_profile")
-            or not hasattr(kvaf.NpuRuntime, "batch_get_kernel_profile")
-            or not hasattr(kvaf.NpuRuntime, "stop_batch_get_kernel_profile")
-        ):
-            raise RuntimeError(
-                "KVAF NPU binding does not export NpuRuntime, DeviceAccessTable, "
-                "AclGraph, BatchFree, BatchGet status checking and kernel profiling"
+        missing = [name for name in ("DeviceAccessTable", "AclGraph")
+                   if not hasattr(kvaf, name)]
+        runtime = getattr(kvaf, "NpuRuntime", None)
+        if runtime is None:
+            missing.append("NpuRuntime")
+        else:
+            required = (
+                "batch_free", "batch_get", "check_batch_get_status",
+                "start_batch_get_kernel_profile", "batch_get_kernel_profile",
+                "stop_batch_get_kernel_profile", "supports_async_batch_put",
+                "prepare_put", "submit_put", "finish_put", "abort_put",
             )
+            missing.extend(f"NpuRuntime.{name}" for name in required
+                           if not hasattr(runtime, name))
+        if missing:
+            binding = getattr(getattr(kvaf, "_native", kvaf), "__file__", "unknown")
+            raise RuntimeError(f"KVAF NPU binding at {binding} is missing: {', '.join(missing)}")
     return 0
 
 
