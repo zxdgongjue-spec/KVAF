@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "cpu_push_get_abi.h"
+
 // This protocol carries control-plane records between two Runtime peers. The
 // first deployment is CPU DDR served to an Ascend NPU, but the records carry
 // no role-specific wire semantics: data continues over UB.
@@ -13,12 +15,14 @@ constexpr uint32_t kProtocolMagic = 0x4b564350U;  // "KVCP"
 // Version 6 exposes candidate metadata before allocation so adaptive startup
 // can group EIDs by K-side UB device and benchmark each device only once.
 constexpr uint16_t kProtocolVersion = 6U;
+constexpr uint16_t kAivCpuPushProtocolVersion = 8U;
+constexpr uint16_t kAivCpuPushJettyProtocolVersion = 9U;
 constexpr uint32_t kQpKeyBytes = 64U;
 constexpr uint32_t kSegKeyBytes = 64U;
 constexpr uint32_t kEidBytes = 16U;
 constexpr uint32_t kMaxGatherSpans = 65536U;
 constexpr uint32_t kChannelSharedTp = 1U;
-// StatusResponse::reserved bits returned by a successful kEnableGatherLanes.
+// StatusResponse::reserved capability bits from successful Gather lane setup.
 constexpr uint32_t kGatherLanesPullGroups = 1U;
 constexpr uint32_t kGatherLanesChunkedPullGroups = 2U;
 constexpr uint32_t kDeviceNameBytes = 64U;
@@ -38,9 +42,26 @@ enum class Command : uint16_t {
   kGetCacheCandidateCount = 15U,  // Service-affinity view used by ordinary cache providers.
   kPrepareGatherWindow = 16U,
   kPrepareGatherRoute = 17U,
+  kEnableAivGatherLanes = 18U,
+  kStopGatherLanes = 19U,
+  kOpenAivCpuGatherPushGet = 21U,
+  kOpenCpuPushMailbox = 22U,
   kAllocateUbmemRegion = 6U,
-  // Command IDs 7 and 8 belonged to removed test-only fill/check requests.
+  // IDs 7 and 8 were test-only fill/check. ID 20 used the fixed-four-Jetty mailbox setup.
 };
+
+inline constexpr bool IsAivCpuPushCommand(Command command) {
+  return command == Command::kOpenCpuPushGet || command == Command::kStartCpuPushGet ||
+         command == Command::kStopCpuPushGet || command == Command::kOpenAivCpuGatherPushGet;
+}
+
+inline constexpr bool IsSupportedProtocolVersion(Command command, uint16_t version) {
+  return (version == kProtocolVersion && command != Command::kOpenCpuPushGet &&
+          command != Command::kOpenAivCpuGatherPushGet) ||
+         (version == kAivCpuPushProtocolVersion && IsAivCpuPushCommand(command)) ||
+         (version == kAivCpuPushJettyProtocolVersion &&
+          (command == Command::kOpenCpuPushGet || command == Command::kOpenAivCpuGatherPushGet));
+}
 
 enum class Result : int32_t {
   kOk = 0,
@@ -215,19 +236,58 @@ struct CpuPushChannelKey {
   uint32_t bytes;
   uint8_t key[kQpKeyBytes];
 };
-struct OpenCpuPushGetRequest {
+struct OpenCpuPushMailboxRequest {
   MessageHeader header;
   uint64_t session_id, source_bytes, hbm_base, hbm_bytes, npu_tp;
-  uint32_t npu_psn, token_value, segment_bytes, token_bytes, workers, window_capacity;
+  uint32_t npu_psn, token_value, segment_bytes, token_bytes, workers, window_capacity, payload_jettys;
+  uint8_t eid[kEidBytes], segment[kSegKeyBytes];
+  CpuPushChannelKey channels[cpu_push::kMaxJettyCount];
+};
+// AIV keeps its fixed workspace and the V8/V9 wire layout.
+struct OpenAivCpuPushGetRequest {
+  MessageHeader header;
+  uint64_t session_id, source_bytes, hbm_base, hbm_bytes, npu_tp;
+  uint32_t npu_psn, token_value, segment_bytes, token_bytes, workers;
   uint8_t eid[kEidBytes], segment[kSegKeyBytes];
   CpuPushChannelKey channels[4];
 };
-struct OpenCpuPushGetResponse {
+struct OpenCpuPushMailboxResponse {
+  MessageHeader header;
+  int32_t result;
+  uint64_t cpu_tp;
+  uint32_t cpu_psn;
+  CpuPushChannelKey channels[cpu_push::kMaxJettyCount];
+  AllocateRegionResponse mailbox;
+};
+struct OpenAivCpuPushGetResponse {
   MessageHeader header;
   int32_t result;
   uint64_t cpu_tp;
   uint32_t cpu_psn;
   CpuPushChannelKey channels[4];
+  uint64_t mailbox_base, mailbox_bytes;
+  uint32_t mailbox_token_id, mailbox_segment_bytes, max_write_bytes;
+  uint8_t mailbox_segment[kSegKeyBytes];
+};
+// The extended open records retain their legacy wire prefixes. START and
+// STOP use the same AIV command version for every queue count.
+struct OpenAivCpuPushJettyRequest {
+  OpenAivCpuPushGetRequest base;
+  uint32_t payload_jettys;
+  CpuPushChannelKey extra_channels[cpu_push::kMaxJettyCount - cpu_push::kJettyCount];
+  const CpuPushChannelKey& Channel(uint32_t q) const {
+    return q < cpu_push::kJettyCount ? base.channels[q] : extra_channels[q - cpu_push::kJettyCount];
+  }
+  CpuPushChannelKey& Channel(uint32_t q) {
+    return q < cpu_push::kJettyCount ? base.channels[q] : extra_channels[q - cpu_push::kJettyCount];
+  }
+};
+struct OpenAivCpuPushJettyResponse {
+  OpenAivCpuPushGetResponse base;
+  CpuPushChannelKey extra_channels[cpu_push::kMaxJettyCount - cpu_push::kJettyCount];
+  CpuPushChannelKey& Channel(uint32_t q) {
+    return q < cpu_push::kJettyCount ? base.channels[q] : extra_channels[q - cpu_push::kJettyCount];
+  }
 };
 struct CpuPushGetSessionRequest {
   MessageHeader header;
@@ -251,31 +311,37 @@ static_assert(sizeof(CandidateInfoResponse) == 92U, "candidate info response ABI
 static_assert(sizeof(CreateChannelRequest) == 124U, "channel request ABI changed");
 static_assert(sizeof(CreateChannelResponse) == 100U, "channel response ABI changed");
 static_assert(sizeof(EnableGatherLanesRequest) == 32U, "gather lanes request ABI changed");
-static_assert(sizeof(OpenCpuPushGetRequest) == 428U, "CPU push setup ABI changed");
-static_assert(sizeof(OpenCpuPushGetResponse) == 300U, "CPU push setup response ABI changed");
+static_assert(sizeof(OpenCpuPushMailboxRequest) == 2336U, "CPU push mailbox setup ABI changed");
+static_assert(offsetof(OpenCpuPushMailboxResponse, mailbox) == 2204U);
+static_assert(sizeof(OpenCpuPushMailboxResponse) == 2336U, "CPU push mailbox response ABI changed");
+static_assert(sizeof(OpenAivCpuPushGetRequest) == 424U, "AIV CPU push setup ABI changed");
+static_assert(sizeof(OpenAivCpuPushGetResponse) == 392U, "AIV CPU push setup response ABI changed");
+static_assert(sizeof(OpenAivCpuPushJettyRequest) == 2332U && sizeof(OpenAivCpuPushJettyResponse) == 2296U,
+              "AIV CPU push Jetty setup ABI changed");
 static_assert(sizeof(CpuPushGetSessionRequest) == 20U, "CPU push session ABI changed");
 
 inline constexpr uint16_t ResponseCommand(Command command) {
   return static_cast<uint16_t>(command) | 0x8000U;
 }
 
-inline constexpr MessageHeader MakeHeader(Command command, uint32_t bytes) {
-  return MessageHeader{kProtocolMagic, kProtocolVersion,
+inline constexpr MessageHeader MakeHeader(Command command, uint32_t bytes,
+                                          uint16_t version = kProtocolVersion) {
+  return MessageHeader{kProtocolMagic, version,
                        static_cast<uint16_t>(command), bytes};
 }
 
 inline bool IsValidHeader(const MessageHeader& header, Command command,
-                          std::size_t expected_bytes) {
+                          std::size_t expected_bytes, uint16_t version = kProtocolVersion) {
   return header.magic == kProtocolMagic &&
-         header.version == kProtocolVersion &&
+         header.version == version &&
          header.command == static_cast<uint16_t>(command) &&
          header.bytes == expected_bytes;
 }
 
 inline bool IsValidResponseHeader(const MessageHeader& header, Command command,
-                                  std::size_t expected_bytes) {
+                                  std::size_t expected_bytes, uint16_t version = kProtocolVersion) {
   return header.magic == kProtocolMagic &&
-         header.version == kProtocolVersion &&
+         header.version == version &&
          header.command == ResponseCommand(command) &&
          header.bytes == expected_bytes;
 }

@@ -11,6 +11,7 @@
 #include "execution_resources.h"
 #include "batch_get_profile.h"
 #include "status.h"
+#include "scatter_batch_get_profile.h"
 #include "types.h"
 
 namespace kvaf::peer {
@@ -21,6 +22,7 @@ namespace kvaf {
 
 struct PutAccessDesc;
 struct BatchGetKernelProfile;
+struct GatherBatchGetProfile;
 using PeerLink = peer::PeerLink;
 
 struct BatchPutExecRequest {
@@ -120,6 +122,12 @@ class AccessOperator {
   virtual Status CopyBatchGetKernelProfiles(std::vector<BatchGetKernelProfile>*) const {
     return Status::NotImplemented("provider does not support Get profiling");
   }
+  virtual Status CopyScatterProfiles(std::vector<ScatterBatchGetCoreProfile>*) const {
+    return Status::NotImplemented("Scatter profiling requires AIV Scatter");
+  }
+  virtual Status CopyGatherBatchGetProfile(GatherBatchGetProfile*) const {
+    return Status::NotImplemented("Gather profiling requires AIV Gather");
+  }
   virtual Status CheckBatchGetStatus(void*) {
     return Status::NotImplemented("explicit Get status checking requires an AICPU backend");
   }
@@ -187,6 +195,10 @@ struct AccessOperatorConfig {
   // Ordered per-FE execution sessions for remote Direct Get. Empty uses peer_link.
   std::vector<std::shared_ptr<PeerLink>> peer_get_links;
   bool peer_local{true};
+  std::uint32_t batch_get_token_bytes{0};
+  // Gather uses 1..6 local SGEs. No software inflight budget for AIV Gather or Scatter.
+  std::uint32_t aiv_gather_sgl_size{6};
+  std::uint32_t aiv_scatter_jettys_per_core{0};
 };
 
 struct BatchGetKernelProfile {
@@ -220,6 +232,31 @@ struct BatchGetKernelProfile {
   std::uint64_t ubmem_drain_cycles{0};
   std::optional<GatherReadyObservation> gather_ready_progress{};
   std::optional<GatherPullObservation> gather_pull_progress{};
+};
+
+// Gather timeline; CPU wait and payload READ overlap when chunk mode is active.
+// Device cycles and Host nanoseconds belong to different clock domains.
+struct GatherBatchGetCoreProfile {
+  std::uint64_t sequence{}, kernel_start_cycle{}, input_done_cycle{};
+  std::uint64_t descriptor_done_cycle{}, notify_done_cycle{}, ack_done_cycle{};
+  std::uint64_t read_done_cycle{}, kernel_finish_cycle{}, requests{}, data_wrs{};
+  std::uint64_t ack_queries{}, data_wqebbs{}, data_doorbells{};
+  std::uint64_t data_cq_wait_cycles{}, read_build_cycles{};
+  std::uint64_t first_ready_cycle{}, first_read_submit_cycle{}, first_read_ready_bytes{};
+  std::uint64_t ready_queries{}, ready_wait_cycles{}, pipeline_chunk_bytes{};
+  std::uint64_t read_vf_calls{};
+  std::uint64_t prepare_ahead{}, cooperative_chunks{}, prepare_ahead_wrs{}, prepare_ahead_cycles{};
+  std::uint64_t window_count{1};
+};
+
+struct GatherBatchGetProfile {
+  std::uint64_t sequence{};
+  // prepare includes input adaptation/output registration in the owner;
+  // launch includes status initialization and launch enqueue. wait measures
+  // remaining device execution and queued status/profile D2H completion.
+  std::uint64_t prepare_ns{}, launch_ns{}, status_enqueue_ns{}, wait_ns{};
+  std::uint64_t finish_ns{}, total_ns{};
+  std::vector<GatherBatchGetCoreProfile> cores;
 };
 
 // Compatibility adapter for the URMA AIV algorithms and resource provider.

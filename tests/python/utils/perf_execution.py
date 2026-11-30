@@ -3,6 +3,8 @@
 import os
 import time
 
+from .get_options import DEFAULT_GATHER_DATA_JETTYS
+
 
 def add_execution_metadata(parser):
     # Keep a stable label in reports, without exposing a second execution path.
@@ -18,7 +20,8 @@ class BenchmarkExecution:
                  algorithm="direct", put_capacity=128, get_capacity=65536,
                  get_cores=0, get_jettys=0, put_cores=0, put_jettys=0, get_kernel="", put_kernel="",
                  max_inflight_total=2048, gather_ddr_bytes=0, scatter_hbm_bytes=0,
-                 gather_read_wave_wrs=None, gather_data_jettys=1):
+                 gather_read_wave_wrs=None, gather_data_jettys=DEFAULT_GATHER_DATA_JETTYS,
+                 gather_sgl_size=None, trusted_get_inputs=False):
         if not 1 <= put_capacity <= 65536:
             raise ValueError("Put request capacity must be in [1, 65536]")
         get_max = (1 << 31) - 1
@@ -35,6 +38,14 @@ class BenchmarkExecution:
                 raise ValueError("gather_read_wave_wrs must be in [1, 4096]")
             if (transport, executor, algorithm) != ("urma", "aicpu", "gather"):
                 raise ValueError("gather_read_wave_wrs requires AICPU Gather Get")
+        sequential_aiv = (transport, executor) == ("urma", "aiv") and algorithm in ("gather", "scatter")
+        if gather_sgl_size is not None:
+            if not sequential_aiv or algorithm != "gather":
+                raise ValueError("gather_sgl_size requires URMA AIV Gather Get")
+            if not 1 <= gather_sgl_size <= 6:
+                raise ValueError("gather_sgl_size must be in [1, 6]")
+        if trusted_get_inputs and not sequential_aiv:
+            raise ValueError("trusted_get_inputs requires URMA AIV Gather or Scatter Get")
         self.mode = "unified"
         self.put_capacity = put_capacity
         self.get_capacity = get_capacity
@@ -66,7 +77,14 @@ class BenchmarkExecution:
             get_budget["kernel_path"] = get_kernel
             if transport == "urma":
                 put_budget["jettys"] = put_jettys
-                get_budget.update(jettys=get_jettys, max_inflight_total=max_inflight_total)
+                if algorithm == "direct":
+                    get_budget.update(jettys=get_jettys, max_inflight_total=max_inflight_total)
+                elif algorithm == "scatter":
+                    get_budget["jettys"] = get_jettys
+        if gather_sgl_size is not None:
+            get_budget["gather_sgl_size"] = gather_sgl_size
+        if trusted_get_inputs:
+            get_budget["trusted_get_inputs"] = True
         self.runtime_kwargs = dict(
             transport_mode=transport, default_put=put, default_get=get,
             put_resources=[(put, kvaf.ExecutionResources(**put_budget))],

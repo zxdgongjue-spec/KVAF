@@ -1,9 +1,12 @@
 #pragma once
 
-#include <array>
 #include <chrono>
 #include <cstdint>
+#include <array>
 #include <optional>
+#include <vector>
+
+#include "get_provider_timing.h"
 
 namespace kvaf {
 
@@ -34,8 +37,8 @@ struct BatchGetProfile {
   std::uint64_t prepare_ns{}, launch_ns{}, status_enqueue_ns{};
   std::uint64_t wait_ns{}, finish_ns{}, total_ns{};
   std::uint32_t worker_count{};
-  std::array<BatchGetWorkerProfile, 8> workers{};
-  // Host-side diagnostics assembled from the matching Gather completion slots.
+  std::vector<BatchGetWorkerProfile> workers;
+  // Only Gather uses these diagnostics, with at most eight workers.
   std::array<std::optional<GatherReadyObservation>, 8> gather_ready_progress{};
   std::array<std::optional<GatherPullObservation>, 8> gather_pull_progress{};
 };
@@ -47,6 +50,8 @@ struct BatchGetHostTiming {
   std::uint64_t binding_lock_ns{}, set_device_ns{}, core_call_ns{}, owner_update_ns{}, total_ns{};
   std::uint64_t core_lifecycle_ns{}, core_table_ns{}, core_direction_ns{}, core_previous_drain_ns{};
   std::uint64_t core_validate_ns{}, core_dispatch_ns{}, core_finish_ns{}, core_total_ns{};
+  std::uint64_t stream_sync_ns{};
+  GetProviderTiming provider;
 };
 
 inline std::uint64_t BatchGetProfileNowNs() {
