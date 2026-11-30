@@ -10,15 +10,18 @@ namespace kvaf {
 enum class Transport { kUrma, kUbmem, kRoce };
 
 namespace detail {
-enum class RuntimeBackend { kUrmaAiv, kUrmaAicpuGather, kUrmaAicpuScatter, kUbmem, kRoceHost };
+enum class RuntimeBackend {
+  kUrmaAiv, kUrmaAicpuGather, kUrmaAicpuDirect, kUrmaAicpuScatter, kUbmem, kRoceHost
+};
 
 Status ResolveRuntimeBackend(Transport transport, const std::string& mode,
                              RuntimeBackend* backend);
 inline bool UsesAicpu(RuntimeBackend backend) {
   return backend == RuntimeBackend::kUrmaAicpuGather ||
+         backend == RuntimeBackend::kUrmaAicpuDirect ||
          backend == RuntimeBackend::kUrmaAicpuScatter;
 }
-// Only AIV groups explicit EIDs into simultaneous paths. Both AICPU modes
+// Only AIV groups explicit EIDs into simultaneous paths. AICPU modes
 // try one candidate at a time, including when the caller supplies a list.
 inline bool StripesEids(RuntimeBackend backend, bool explicit_eids) {
   return backend == RuntimeBackend::kUrmaAiv && explicit_eids;

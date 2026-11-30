@@ -59,7 +59,7 @@ else:
         artifacts.mkdir(parents=True, exist_ok=True)
         entries = {name: {} for name in (
             "KvafAicpuBatchPut", "KvafAicpuGatherReadV2", "KvafAicpuGatherReadRangesV1",
-            "KvafAicpuUmdkControl")}
+            "KvafAicpuDirectReadRangesV1", "KvafAicpuUmdkControl")}
         if options["KVAF_ENABLE_AICPU_CPU_PUSH"] == "ON" and not os.environ.get("KVAF_TEST_OMIT_SCATTER"):
             entries["KvafAicpuCpuPushScatterV2"] = {}
         (artifacts / "kernel.json").write_text(json.dumps(entries))
@@ -169,6 +169,7 @@ class BuildScriptTests(unittest.TestCase):
         self.assertEqual(len(self.commands.read_text().splitlines()), 2)
         self.assertEqual(result.stdout.count("NPU Python package:"), 1)
         self.assertIn("KvafAicpuGatherReadRangesV1", json.loads((self.cann / JSON_PATH).read_text()))
+        self.assertIn("KvafAicpuDirectReadRangesV1", json.loads((self.cann / JSON_PATH).read_text()))
         self.assert_success(self.run_build())
         self.assertEqual(self.options()["KVAF_ENABLE_ROCE_NPU"], "OFF")
 

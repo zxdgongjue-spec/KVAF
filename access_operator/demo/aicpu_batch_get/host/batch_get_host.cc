@@ -17,11 +17,13 @@ using kvaf::detail::PointerValue;
 
 }  // namespace
 struct BatchGetTransport::Impl {
-  Impl(UmdkSession& shared, std::uint32_t token, bool direct)
-      : session(shared), token_bytes(token), direct_addresses(direct) {}
+  Impl(UmdkSession& shared, std::uint32_t token, bool direct_addresses, bool direct_ranges)
+      : session(shared), token_bytes(token), direct_addresses(direct_addresses),
+        direct_ranges(direct_ranges) {}
   UmdkSession& session;
   std::uint32_t token_bytes;
   bool direct_addresses;
+  const bool direct_ranges;
   RemoteRegionDesc region;
   std::uint64_t lane_staging_bytes{0U};
   BatchGetExecutionState execution;
@@ -41,13 +43,23 @@ struct BatchGetTransport::Impl {
   bool profiling{false}, profile_submitted{false};
   Status failure;
   bool initialized{false}, cpu_enabled{false};
-  Status PrepareGather(MutableBufferView output, bool capturing, GatherReadArgs& args) {
+  Status PrepareRead(MutableBufferView output, bool capturing, GatherReadArgs& args) {
     const auto workers = session.config().workers;
-    auto ready = session.Ensure(region.base, workspace, GatherWorkspaceBytes(workers),
-                                "get_workspace", capturing);
+    if (!direct_ranges) {
+      auto ready = session.Ensure(region.base, workspace, GatherWorkspaceBytes(workers),
+                                  "get_workspace", capturing);
+      if (!ready.ok()) return ready;
+    }
+    auto ready = session.Ensure(region.base, output.data, output.bytes, "get_output", capturing);
     if (!ready.ok()) return ready;
-    ready = session.Ensure(region.base, output.data, output.bytes, "get_output", capturing);
-    if (!ready.ok()) return ready;
+    args.execution_control = PointerValue(control);
+    args.context = {session.session(), session.owner_pid()};
+    args.core_status = PointerValue(execution.status);
+    args.output = PointerValue(output.data);
+    args.output_extent = output.bytes;
+    args.worker_count = workers;
+    if (direct_ranges) return Status::OK();
+
     const auto staging = (region.base + region.length + 63U) & ~std::uint64_t{63U};
     const auto descriptors = staging + workers * lane_staging_bytes;
     const auto controls = descriptors + workers * GatherLaneDescriptorBytes(workers);
@@ -58,19 +70,13 @@ struct BatchGetTransport::Impl {
       if (!ready.ok()) return ready;
       cpu_enabled = true;
     }
-    args.execution_control = PointerValue(control);
-    args.context = {session.session(), session.owner_pid()};
-    args.core_status = PointerValue(execution.status);
     args.scratch = PointerValue(workspace);
     args.source_descriptor = args.scratch + kGatherDescriptorOffset;
-    args.output = PointerValue(output.data);
-    args.output_extent = output.bytes;
     args.remote_staging = staging;
     args.remote_descriptor = descriptors;
     args.remote_notify = controls;
     args.remote_ack = controls + 8U;
     args.remote_command = controls + 16U;
-    args.worker_count = workers;
     return Status::OK();
   }
   Status Drain(const char* stage = "drain", bool check_status = true) {
@@ -140,8 +146,8 @@ struct BatchGetTransport::Impl {
   }
 };
 BatchGetTransport::BatchGetTransport(UmdkSession& session, std::uint32_t token_bytes,
-                                     bool direct_addresses)
-    : impl_(std::make_unique<Impl>(session, token_bytes, direct_addresses)) {}
+                                     bool direct_addresses, bool direct_ranges)
+    : impl_(std::make_unique<Impl>(session, token_bytes, direct_addresses, direct_ranges)) {}
 BatchGetTransport::~BatchGetTransport() = default;
 Status BatchGetTransport::Drain(bool check_status) { return impl_->Drain("drain", check_status); }
 Status BatchGetTransport::WaitForRangeTable(AccessTableHandle handle) {
@@ -192,9 +198,9 @@ Status BatchGetTransport::Initialize(const RemoteRegionDesc& region, bool slot_s
   auto& state = impl_->execution;
   state.status_bytes = impl_->session.config().workers * sizeof(GatherReadStatus);
   if (aclrtMalloc(&state.status, state.status_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS ||
-      aclrtMalloc(&impl_->workspace, GatherWorkspaceBytes(impl_->session.config().workers),
-                  ACL_MEM_MALLOC_HUGE_FIRST) !=
-          ACL_SUCCESS ||
+      (!impl_->direct_ranges &&
+       aclrtMalloc(&impl_->workspace, GatherWorkspaceBytes(impl_->session.config().workers),
+                   ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) ||
       aclrtMallocHost(&impl_->status_host, state.status_bytes) != ACL_SUCCESS ||
       aclrtMalloc(&impl_->control, sizeof(GatherExecutionControl), ACL_MEM_MALLOC_NORMAL_ONLY) != ACL_SUCCESS ||
       aclrtMemset(impl_->control, sizeof(GatherExecutionControl), 0, sizeof(GatherExecutionControl)) != ACL_SUCCESS ||
@@ -210,13 +216,15 @@ Status BatchGetTransport::Initialize(const RemoteRegionDesc& region, bool slot_s
   }
   const auto workers = impl_->session.config().workers;
   const auto min_lane_bytes = slot_sized_staging ? region.slot_size : 0U;
-  const auto workspace_bytes = GatherRemoteWorkspaceBytes(impl_->token_bytes, workers, min_lane_bytes);
+  const auto workspace_bytes = impl_->direct_ranges ? 0U :
+      GatherRemoteWorkspaceBytes(impl_->token_bytes, workers, min_lane_bytes);
   if (!impl_->token_bytes || registered.base > UINT64_MAX - registered.length ||
       registered.length < region.length || workspace_bytes > registered.length - region.length) {
     (void)Shutdown();
     return InvalidArgument("UMDK BatchGet requires reserved remote gather workspace");
   }
-  impl_->lane_staging_bytes = GatherLaneStagingBytes(impl_->token_bytes, workers, min_lane_bytes);
+  impl_->lane_staging_bytes = impl_->direct_ranges ? 0U :
+      GatherLaneStagingBytes(impl_->token_bytes, workers, min_lane_bytes);
   impl_->region = region;
   impl_->initialized = true;
   return Status::OK();
@@ -248,6 +256,8 @@ Status BatchGetTransport::Shutdown() {
   return Status::OK();
 }
 Status BatchGetTransport::Execute(const BatchGetExecRequest& exec) {
+  if (impl_->direct_ranges)
+    return Status::NotImplemented("AICPU direct mode requires batch_get_ranges");
   auto* profile = exec.execution.profile;
   if (profile && !exec.execution.synchronize)
     return InvalidArgument("BatchGet profiling requires synchronize=true");
@@ -291,7 +301,7 @@ Status BatchGetTransport::Execute(const BatchGetExecRequest& exec) {
     if (!allocated.ok()) return allocated;
   }
   auto& args = launch.gather;
-  auto ready = impl_->PrepareGather(exec.request->output, capturing, args);
+  auto ready = impl_->PrepareRead(exec.request->output, capturing, args);
   if (!ready.ok()) return ready;
   args.profile = (profile || impl_->profiling) ? PointerValue(impl_->profile_device) : 0U;
   impl_->pending = stream;
@@ -369,7 +379,7 @@ Status BatchGetTransport::ExecuteRanges(const BatchGetRangesExecRequest& exec) {
   launch.kv_base = impl_->region.base;
   launch.kv_bytes = impl_->region.length;
   launch.lane_staging_bytes = impl_->lane_staging_bytes;
-  ready = impl_->PrepareGather(r.output, false, launch.gather);
+  ready = impl_->PrepareRead(r.output, false, launch.gather);
   if (!ready.ok()) return ready;
   if (!impl_->range_done && aclrtCreateEvent(&impl_->range_done) != ACL_SUCCESS)
     return Internal("failed to create GatherRead range completion event");
@@ -382,7 +392,7 @@ Status BatchGetTransport::ExecuteRanges(const BatchGetRangesExecRequest& exec) {
   impl_->range_status = Status::OK();
   auto& state = impl_->execution;
   if (aclrtMemsetAsync(state.status, state.status_bytes, 0, state.status_bytes, stream) != ACL_SUCCESS ||
-      LaunchBatchGetRanges(&launch, stream) != 0 ||
+      LaunchBatchGetRanges(&launch, stream, impl_->direct_ranges) != 0 ||
       aclrtMemcpyAsync(impl_->status_host, state.status_bytes, state.status,
                        state.status_bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream) != ACL_SUCCESS ||
       aclrtRecordEvent(impl_->range_done, stream) != ACL_SUCCESS)

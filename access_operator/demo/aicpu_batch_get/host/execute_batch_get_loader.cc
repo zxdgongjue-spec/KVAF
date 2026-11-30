@@ -6,10 +6,11 @@ int32_t LaunchBatchGet(const UmdkBatchGetArgs* args, aclrtStream stream) {
   return LaunchUmdkKernel("KvafAicpuGatherReadV2", args, sizeof(*args), stream,
                           args->gather.worker_count);
 }
-int32_t LaunchBatchGetRanges(const UmdkBatchGetRangesArgs* args, aclrtStream stream) {
+int32_t LaunchBatchGetRanges(const UmdkBatchGetRangesArgs* args, aclrtStream stream,
+                             bool direct_ranges) {
   if (!args) return -1;
-  return LaunchUmdkKernel("KvafAicpuGatherReadRangesV1", args, sizeof(*args), stream,
-                          args->gather.worker_count);
+  const auto* kernel = direct_ranges ? "KvafAicpuDirectReadRangesV1" : "KvafAicpuGatherReadRangesV1";
+  return LaunchUmdkKernel(kernel, args, sizeof(*args), stream, args->gather.worker_count);
 }
 }  // namespace kvaf::aicpu_urma
 namespace kvaf::cpu_push {

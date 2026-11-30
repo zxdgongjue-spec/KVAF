@@ -490,7 +490,7 @@ struct NpuRuntime::Impl {
           peer_link, options.batch_get_token_bytes,
           options.aicpu_batch_get_mode, config.peer_local_eid,
           options.allocation_mode == AllocationMode::kAppendOnly,
-          /*enable_async_batch_put=*/backend == detail::RuntimeBackend::kUrmaAicpuGather});
+          /*enable_async_batch_put=*/backend != detail::RuntimeBackend::kUrmaAicpuScatter});
 #else
       throw std::invalid_argument("AICPU UMDK support was not built");
 #endif
@@ -555,7 +555,7 @@ NpuRuntime::NpuRuntime(NpuRuntimeOptions options) : impl_(std::make_unique<Impl>
   }
 #if !defined(KVAF_ENABLE_AIV_BATCH_GET)
   if (!aicpu)
-    throw std::invalid_argument("AIV/UBmem support was not built; select gather_read or cpu_push_scatter");
+    throw std::invalid_argument("AIV/UBmem support was not built; select an AICPU BatchGet mode");
 #endif
 #if !defined(KVAF_ENABLE_AICPU_URMA)
   if (aicpu) throw std::invalid_argument("AICPU UMDK support was not built");
@@ -678,7 +678,7 @@ Status NpuRuntime::Initialize(std::uint64_t ddr_bytes, std::uint64_t slot_size) 
 #if defined(KVAF_ENABLE_AICPU_URMA)
   if (uses_aicpu()) {
     const auto ready = aicpu_urma::PrepareUmdkKernel(impl_->kernel_package.json_path,
-        impl_->backend == detail::RuntimeBackend::kUrmaAicpuScatter);
+        impl_->options.aicpu_batch_get_mode);
     if (!ready.ok()) return ready;
   }
 #endif

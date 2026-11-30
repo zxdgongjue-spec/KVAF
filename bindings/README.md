@@ -51,10 +51,11 @@ rdma_device="", rdma_port=1, gid_index=-1, roce_cache_hbm=False)`
 每个 AccessTable entry 大小为两者乘积。
 
 `transport="urma"`、`aicpu_batch_get_mode=""` 使用 AIV Get/Put；
-显式指定 `gather_read` 或 `cpu_push_scatter` 使用 AICPU Get 及配套 AICPU Put。
+显式指定 `gather_read`、`direct` 或 `cpu_push_scatter` 使用 AICPU Get 及配套 AICPU Put。
+`direct` 通过 `batch_get_ranges` 从源 DDR 直接读取，省去 CPU gather 和远端 staging。
 `transport="ubmem"` 要求 mode 为空；`gather_read_direct` 不对外开放。
 AICPU 包由 Runtime 从 CANN 安装目录自动定位，删除了公开 JSON 路径参数。
-Gather 和 Scatter 都支持 `npu_eids` 候选列表，按顺序尝试并选用一个 EID，
+AICPU 模式支持 `npu_eids` 候选列表，按顺序尝试并选用一个 EID，
 不指定时自动发现；AIV 的多 EID 条带语义不变。
 保留原有参数直到 `transport` 的位置参数调用方式；新增的 `aicpu_batch_get_mode`
 仅接受关键字传参。新代码建议使用关键字明确各项配置。

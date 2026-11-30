@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ $# -lt 1 ]]; then
-  echo "Usage: KVAF_CPU_SERVICE_ADDR=HOST:28999 bash $0 BUILD_DIR [--workers N] [--device ID]" >&2
+  echo "Usage: KVAF_CPU_SERVICE_ADDR=HOST:28999 bash $0 BUILD_DIR [--workers N] [--device ID] [--mode gather_read|direct]" >&2
   exit 2
 fi
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

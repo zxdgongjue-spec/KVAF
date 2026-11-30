@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise shared-slot range Get and the per-worker staging limit on NPU."""
+"""Exercise AICPU gather and direct range Get on NPU."""
 
 import argparse
 import os
@@ -28,6 +28,7 @@ def main(argv=None):
     parser.add_argument("--device", type=int, default=int(os.environ.get("DEVICE_ID", "0")))
     parser.add_argument("--workers", type=int, choices=range(1, 9), default=2)
     parser.add_argument("--peer", default=os.environ.get("KVAF_CPU_SERVICE_ADDR"))
+    parser.add_argument("--mode", choices=("gather_read", "direct"), default="gather_read")
     args = parser.parse_args(argv)
     if os.environ.get("KVAF_RUN_NPU_TESTS") != "1":
         print("AICPU_GATHER_RANGES_SKIP: enable KVAF_RUN_NPU_TESTS=1 on the NPU target")
@@ -43,7 +44,7 @@ def main(argv=None):
     device = f"npu:{args.device}"
     stream = torch.npu.current_stream()
     rt = kvaf.NpuRuntime("", TOKEN_BYTES, 1, device_id=args.device, npu_core_count=args.workers,
-                         transport="urma", aicpu_batch_get_mode="gather_read",
+                         transport="urma", aicpu_batch_get_mode=args.mode,
                          npu_eids=parse_npu_eids(os.environ.get("KVAF_NPU_EIDS")))
     rt.link_to(args.peer)
     handle = fixed_handle = None
@@ -114,18 +115,24 @@ def main(argv=None):
         # bytes each to exercise uneven bytes with the same request count.
         small = [(0, i, 1) for i in range(3 * (args.workers - 1))]
         exact = small + [(1, 0, MIB), (1, MIB, 31 * MIB), (2, 0, 32 * MIB)]
-        targets, used = submit(exact, sync=False)
+        targets, used = submit(exact, sync=False, chunk=4 * MIB if args.mode == "direct" else 0)
         rt.check_batch_get_ranges_status(stream)
         verify(exact, targets, used)
         print("AICPU_GATHER_RANGES_CASE_PASS exact_lane_capacity", flush=True)
 
         overflow = small + [(1, 0, 32 * MIB), (2, 0, 32 * MIB), (0, 0, 1)]
-        submit(overflow, sync=False)
-        over_limit = (rf"staging capacity exceeded: worker={args.workers - 1} .*"
-                      rf"required_at_least={SLOT + 1} capacity={SLOT}")
-        expect_value_error(lambda: rt.check_batch_get_ranges_status(stream), over_limit)
-        expect_value_error(lambda: rt.check_batch_get_ranges_status(stream), over_limit)
-        print("AICPU_GATHER_RANGES_CASE_PASS lane_capacity_overflow", flush=True)
+        if args.mode == "direct":
+            targets, used = submit(overflow, sync=False, chunk=4 * MIB)
+            rt.check_batch_get_ranges_status(stream)
+            verify(overflow, targets, used)
+            print("AICPU_GATHER_RANGES_CASE_PASS direct_bytes_above_gather_capacity", flush=True)
+        else:
+            submit(overflow, sync=False)
+            over_limit = (rf"staging capacity exceeded: worker={args.workers - 1} .*"
+                          rf"required_at_least={SLOT + 1} capacity={SLOT}")
+            expect_value_error(lambda: rt.check_batch_get_ranges_status(stream), over_limit)
+            expect_value_error(lambda: rt.check_batch_get_ranges_status(stream), over_limit)
+            print("AICPU_GATHER_RANGES_CASE_PASS lane_capacity_overflow", flush=True)
 
         # This range would read the first byte of the next Key in slot 0.
         expect_value_error(lambda: submit([(0, sizes[0], 1)]),
@@ -143,18 +150,19 @@ def main(argv=None):
         verify([], targets, used)
         print("AICPU_GATHER_RANGES_CASE_PASS bounds_empty_and_recovery", flush=True)
 
-        # Fixed Get uses the same session, with a table of 656-byte entries.
-        fixed_handle = rt.prepare_access_table([fixed_key])
-        fixed_table = rt.access_table_view(fixed_handle, device="npu")
-        zero = tensor([0], torch.int32)
-        count = tensor([1], torch.int32)
-        fixed_output = torch.empty((1, TOKEN_BYTES), dtype=torch.uint8, device=device)
-        expect_value_error(lambda: rt.batch_get(table, zero, zero, count, zero, fixed_output,
-                           stream=stream, synchronize=True), "entries do not match the configured layout")
-        rt.batch_get(fixed_table, zero, zero, count, zero, fixed_output,
-                     stream=stream, synchronize=True)
-        assert fixed_output.cpu().numpy().tobytes() == fixed_payload
-        print("AICPU_GATHER_RANGES_CASE_PASS fixed_get_after_ranges", flush=True)
+        if args.mode == "gather_read":
+            # Fixed Get uses the same session, with a table of 656-byte entries.
+            fixed_handle = rt.prepare_access_table([fixed_key])
+            fixed_table = rt.access_table_view(fixed_handle, device="npu")
+            zero = tensor([0], torch.int32)
+            count = tensor([1], torch.int32)
+            fixed_output = torch.empty((1, TOKEN_BYTES), dtype=torch.uint8, device=device)
+            expect_value_error(lambda: rt.batch_get(table, zero, zero, count, zero, fixed_output,
+                               stream=stream, synchronize=True), "entries do not match the configured layout")
+            rt.batch_get(fixed_table, zero, zero, count, zero, fixed_output,
+                         stream=stream, synchronize=True)
+            assert fixed_output.cpu().numpy().tobytes() == fixed_payload
+            print("AICPU_GATHER_RANGES_CASE_PASS fixed_get_after_ranges", flush=True)
 
         # Release validates the pending read before unlocking the source keys.
         assert rt.supports_deferred_batch_get_release
@@ -172,7 +180,7 @@ def main(argv=None):
         if handle is not None:
             rt.release_access_table(handle)
         rt.shutdown()
-    print(f"AICPU_GATHER_RANGES_HARDWARE_PASS workers={args.workers}", flush=True)
+    print(f"AICPU_GATHER_RANGES_HARDWARE_PASS workers={args.workers} mode={args.mode}", flush=True)
     return 0
 
 

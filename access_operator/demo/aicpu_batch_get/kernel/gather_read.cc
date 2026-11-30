@@ -48,6 +48,22 @@ struct RangeReadSpans {
   std::uint64_t Destination(std::uint32_t i) const { return destinations[i]; }
 };
 
+struct DirectRangeReadSpans : RangeReadSpans {
+  const std::uint64_t* addresses;
+  const std::int32_t* indices;
+  const std::int64_t* offsets;
+
+  explicit DirectRangeReadSpans(const AicpuBatchGetRangesInput& request)
+      : RangeReadSpans(request),
+        addresses(reinterpret_cast<const std::uint64_t*>(request.address_table)),
+        indices(reinterpret_cast<const std::int32_t*>(request.indices)),
+        offsets(reinterpret_cast<const std::int64_t*>(request.source_offsets)) {}
+  std::uint64_t Source(std::uint32_t i) const { return addresses[indices[i]] + offsets[i]; }
+};
+
+template <typename ReadSpans>
+constexpr bool kDirectRanges = std::is_same_v<ReadSpans, DirectRangeReadSpans>;
+
 void BeginGatherWave(RequestBuffer& queue, std::uint32_t sgl_size, std::uint32_t wave_wrs) {
   EnsureSlots(queue.wrs, wave_wrs);
   EnsureSlots(queue.local_sges, queue.wrs.size() * sgl_size);
@@ -64,10 +80,10 @@ struct GatherBuildLayout {
   urma_target_seg_t* remote_segment;
   urma_jfs_wr_t prototype{};
 
-  GatherBuildLayout(Queue& worker, const GatherReadArgs& args)
+  GatherBuildLayout(Queue& worker, const GatherReadArgs& args, bool direct_ranges)
       : output(args.output),
         staging(args.remote_staging),
-        sgl_size(std::min(args.sgl_size, kvaf::kGatherMaxSglSize)),
+        sgl_size(direct_ranges ? 1U : std::min(args.sgl_size, kvaf::kGatherMaxSglSize)),
         local_segment(LocalSegment(args.output, args.output_extent)),
         remote_segment(state.remote) {
     prototype.opcode = URMA_OPC_READ;
@@ -98,8 +114,21 @@ void BuildReadBatch(Queue& worker, const GatherBuildLayout& layout, const ReadSp
     const auto wr_index = wr_count++;
     const auto local_begin = local_index;
     std::uint32_t bytes = 0U, local_count = 0U;
-    const auto source = layout.staging + source_position;
-    if (spans.max_wr_bytes == 0U) {
+    auto source = layout.staging + source_position;
+    if constexpr (kDirectRanges<ReadSpans>) {
+      const auto length = spans.Length(index);
+      bytes = length - offset;
+      if (spans.max_wr_bytes) bytes = std::min(bytes, spans.max_wr_bytes);
+      source = spans.Source(index) + offset;
+      local[local_index++] = {layout.output + spans.Destination(index) + offset, bytes,
+                              layout.local_segment, nullptr};
+      local_count = 1U;
+      offset += bytes;
+      if (offset == length) {
+        ++index;
+        offset = 0U;
+      }
+    } else if (spans.max_wr_bytes == 0U) {
       // One complete range per SGE. The validated lane payload fits uint32,
       // so the sum of these lengths fits the source SGE's byte field.
       local_count = std::min(last - index, layout.sgl_size);
@@ -209,19 +238,19 @@ bool WaitBatchPrefix(GatherPrefix& prefix, const urma_jfs_wr_t& tail,
 template <typename ReadSpans>
 bool ReadBatches(Queue& worker, const ReadSpans& spans,
                  const GatherReadArgs& args, GatherReadStatus& status,
-                 std::uint32_t first, std::uint32_t last, UmdkControlStatus& error,
+                 std::uint32_t first, std::uint32_t last, std::uint64_t bytes,
+                 UmdkControlStatus& error,
                  BatchGetWorkerProfile* profile) {
   if (first == last) return true;
   const auto setup_start = profile ? BatchGetProfileNowNs() : 0U;
-  const GatherBuildLayout layout(worker, args);
+  const GatherBuildLayout layout(worker, args, kDirectRanges<ReadSpans>);
   if (!layout.local_segment) return Fail(error, "READ output is not registered");
   GatherPrefix prefix{args, status, args.worker_index, 0U, profile};
   if (profile) profile->read_setup_ns += BatchGetProfileNowNs() - setup_start;
   std::uint64_t max_wrs = (args.source_span_count + layout.sgl_size - 1U) / layout.sgl_size;
   // A nonzero byte limit can also end a WR partway through an SGE.
   if (spans.max_wr_bytes != 0U)
-    max_wrs += (static_cast<std::uint64_t>(args.bytes) + spans.max_wr_bytes - 1U) /
-               spans.max_wr_bytes;
+    max_wrs += (bytes + spans.max_wr_bytes - 1U) / spans.max_wr_bytes;
   const auto wave_wrs = static_cast<std::uint32_t>(std::min<std::uint64_t>(kGatherWaveWrs, max_wrs));
   std::uint32_t span_offset = 0;
   std::uint64_t remote_offset = 0;
@@ -242,9 +271,11 @@ bool ReadBatches(Queue& worker, const ReadSpans& spans,
       }
       auto* tail = &queue.wrs[queue.wr_count - 1U];
       bool ready = true;
-      if (args.pipeline_chunk_bytes) {
-        BatchGetProfileScope timer(profile ? &profile->ready_wait_ns : nullptr);
-        ready = WaitBatchPrefix(prefix, *tail, error);
+      if constexpr (!kDirectRanges<ReadSpans>) {
+        if (args.pipeline_chunk_bytes) {
+          BatchGetProfileScope timer(profile ? &profile->ready_wait_ns : nullptr);
+          ready = WaitBatchPrefix(prefix, *tail, error);
+        }
       }
       bool posted = false;
       if (ready) {
@@ -264,7 +295,7 @@ bool ReadBatches(Queue& worker, const ReadSpans& spans,
     {
       BatchGetProfileScope timer(profile ? &profile->cq_wait_ns : nullptr);
       // Range waves can spend time waiting on CPU gather between posts.
-      const auto cq_start = std::is_same_v<ReadSpans, RangeReadSpans> ? NowNs() : start;
+      const auto cq_start = std::is_same_v<ReadSpans, FixedReadSpans> ? start : NowNs();
       if (!WaitCompletion(worker, queue.wrs[queue.wr_count - 1U].user_ctx, cq_start, 1000, error))
         return false;
     }
@@ -273,10 +304,10 @@ bool ReadBatches(Queue& worker, const ReadSpans& spans,
 }
 
 template <typename ReadSpans>
-std::uint32_t ReadStaging(const ReadSpans& spans,
-                         const GatherReadArgs& args, GatherReadStatus& status,
-                         std::uint32_t first, std::uint32_t last,
-                         BatchGetWorkerProfile* profile) {
+std::uint32_t ReadPayload(const ReadSpans& spans,
+                          const GatherReadArgs& args, GatherReadStatus& status,
+                          std::uint32_t first, std::uint32_t last, std::uint64_t bytes,
+                          BatchGetWorkerProfile* profile) {
   std::shared_lock<std::shared_mutex> lock(state_mutex);
   const auto worker_index = args.worker_index;
   if (worker_index >= state.worker_count || args.worker_count != state.worker_count ||
@@ -285,13 +316,15 @@ std::uint32_t ReadStaging(const ReadSpans& spans,
     return kGatherTransportFailed;
   std::lock_guard<std::mutex> worker_lock(worker_mutexes[worker_index]);
   auto& worker = DataQueue(worker_index);
-  if (worker.poisoned || worker.target == nullptr) return kGatherTransportFailed;
+  if (worker.poisoned || worker.target == nullptr || state.remote == nullptr)
+    return kGatherTransportFailed;
   UmdkControlStatus error{};
-  if (!ReadBatches(worker, spans, args, status, first, last, error, profile)) {
+  if (!ReadBatches(worker, spans, args, status, first, last, bytes, error, profile)) {
     std::fprintf(stderr,
                  "==============[KVAF_AICPU_URMA]=========== "
-                 "GATHER_UMDK_READ_ERROR worker=%u stage=%s result=%d errno=%d cq_status=%d "
+                 "%s_UMDK_READ_ERROR worker=%u stage=%s result=%d errno=%d cq_status=%d "
                  "cq_context=%llu\n",
+                 kDirectRanges<ReadSpans> ? "DIRECT" : "GATHER",
                  worker_index, error.stage, error.result, error.error_number,
                  error.cq_status, static_cast<unsigned long long>(error.cq_context));
     status.cqe_word = error.cq_status != 0 ? error.cq_status : error.error_number;
@@ -356,13 +389,15 @@ bool BuildCurrentRequest(const UmdkBatchGetArgs& launch, GatherReadArgs& args,
   return true;
 }
 
-bool BuildCurrentRequest(const UmdkBatchGetRangesArgs& launch, GatherReadArgs& args,
-                         std::uint32_t first, std::uint32_t last, GatherReadStatus& status,
-                         BatchGetWorkerProfile*) {
+template <bool direct_ranges>
+bool BuildRangeRequest(const UmdkBatchGetRangesArgs& launch, GatherReadArgs& args,
+                       std::uint32_t first, std::uint32_t last, GatherReadStatus& status,
+                       std::uint64_t& total) {
   const auto& r = launch.request;
   if (!r.address_table || !r.valid_table || !r.table_lengths || !r.indices ||
       !r.source_offsets || !r.lengths || !r.output_offsets || !args.output ||
-      !r.table_capacity || r.request_capacity > kGatherMaxSpans || !launch.lane_staging_bytes)
+      !r.table_capacity || r.request_capacity > kGatherMaxSpans ||
+      (!direct_ranges && !launch.lane_staging_bytes))
     return false;
   if (first == last) return true;
 
@@ -374,9 +409,8 @@ bool BuildCurrentRequest(const UmdkBatchGetRangesArgs& launch, GatherReadArgs& a
   const auto* lengths = reinterpret_cast<const std::int64_t*>(r.lengths);
   const auto* destinations = reinterpret_cast<const std::int64_t*>(r.output_offsets);
   auto* descriptor = reinterpret_cast<peer::GatherDescriptorHeader*>(args.source_descriptor);
-  auto* sources = reinterpret_cast<peer::GatherSpan*>(descriptor + 1);
+  auto* sources = direct_ranges ? nullptr : reinterpret_cast<peer::GatherSpan*>(descriptor + 1);
   const auto capacity = std::min<std::uint64_t>(launch.lane_staging_bytes, UINT32_MAX);
-  std::uint64_t total = 0;
   for (auto i = first; i < last; ++i) {
     status.failed_request = i;
     const auto index = indices[i];
@@ -392,20 +426,26 @@ bool BuildCurrentRequest(const UmdkBatchGetRangesArgs& launch, GatherReadArgs& a
         offset > object_bytes || length > object_bytes - offset ||
         destination > args.output_extent || length > args.output_extent - destination)
       return false;
-    if (length > capacity - total) {
-      status.result = kGatherStagingExceeded;
-      status.required_bytes = total + length;
-      return false;
+    if constexpr (direct_ranges) {
+      if (length > UINT32_MAX) return false;
+    } else {
+      if (length > capacity - total) {
+        status.result = kGatherStagingExceeded;
+        status.required_bytes = total + length;
+        return false;
+      }
+      sources[i - first] = {address + offset, static_cast<std::uint32_t>(length), 0U};
     }
-    sources[i - first] = {address + offset, static_cast<std::uint32_t>(length), 0U};
     total += length;
   }
   status.failed_request = UINT64_MAX;
   args.source_span_count = last - first;
-  args.bytes = static_cast<std::uint32_t>(total);
-  *descriptor = {peer::kGatherDescriptorMagic, args.sequence, args.remote_staging,
-                 args.source_span_count, args.bytes, args.pipeline_chunk_bytes, 0U};
-  Flush(descriptor, peer::GatherDescriptorBytes(args.source_span_count));
+  if constexpr (!direct_ranges) {
+    args.bytes = static_cast<std::uint32_t>(total);
+    *descriptor = {peer::kGatherDescriptorMagic, args.sequence, args.remote_staging,
+                   args.source_span_count, args.bytes, args.pipeline_chunk_bytes, 0U};
+    Flush(descriptor, peer::GatherDescriptorBytes(args.source_span_count));
+  }
   return true;
 }
 
@@ -439,9 +479,11 @@ bool StartGather(GatherReadArgs& args, GatherReadStatus& status, BatchGetWorkerP
   return !status.result;
 }
 template <typename ReadSpans, typename Launch>
-std::uint32_t ExecuteGather(Launch* launch, std::uint64_t request_count, std::uint64_t lane_staging_bytes) {
-  constexpr bool ranges = std::is_same_v<ReadSpans, RangeReadSpans>;
-  if (!launch || !request_count || !launch->gather.core_status || !launch->gather.scratch ||
+std::uint32_t ExecuteRead(Launch* launch, std::uint64_t request_count, std::uint64_t lane_staging_bytes) {
+  constexpr bool ranges = !std::is_same_v<ReadSpans, FixedReadSpans>;
+  constexpr bool direct_ranges = kDirectRanges<ReadSpans>;
+  if (!launch || !request_count || !launch->gather.core_status ||
+      (!direct_ranges && !launch->gather.scratch) ||
       !launch->gather.execution_control ||
       !launch->gather.worker_count ||
       launch->gather.worker_count > kGatherMaxWorkers)
@@ -457,13 +499,15 @@ std::uint32_t ExecuteGather(Launch* launch, std::uint64_t request_count, std::ui
   const auto worker = ticket.worker;
   args.worker_index = worker;
   args.core_status += worker * sizeof(GatherReadStatus);
-  args.scratch += worker * 64U;
-  args.source_descriptor += worker * GatherLaneDescriptorBytes(args.worker_count);
-  args.remote_staging += worker * lane_staging_bytes;
-  args.remote_descriptor += worker * GatherLaneDescriptorBytes(args.worker_count);
-  args.remote_notify += worker * sizeof(kvaf::peer::GatherControl);
-  args.remote_ack += worker * sizeof(kvaf::peer::GatherControl);
-  args.remote_command += worker * sizeof(kvaf::peer::GatherControl);
+  if constexpr (!direct_ranges) {
+    args.scratch += worker * 64U;
+    args.source_descriptor += worker * GatherLaneDescriptorBytes(args.worker_count);
+    args.remote_staging += worker * lane_staging_bytes;
+    args.remote_descriptor += worker * GatherLaneDescriptorBytes(args.worker_count);
+    args.remote_notify += worker * sizeof(kvaf::peer::GatherControl);
+    args.remote_ack += worker * sizeof(kvaf::peer::GatherControl);
+    args.remote_command += worker * sizeof(kvaf::peer::GatherControl);
+  }
   auto& status = *reinterpret_cast<GatherReadStatus*>(args.core_status);
   status = {};
   status.magic = kGatherStatusMagic;
@@ -487,19 +531,28 @@ std::uint32_t ExecuteGather(Launch* launch, std::uint64_t request_count, std::ui
   const auto first = static_cast<std::uint64_t>(count) * worker / args.worker_count;
   const auto last = static_cast<std::uint64_t>(count) * (worker + 1U) / args.worker_count;
   bool built;
+  std::uint64_t bytes = 0;
   {
     BatchGetProfileScope timer(profile ? &profile->request_ns : nullptr);
-    built = BuildCurrentRequest(*launch, args, first, last, status, profile);
+    if constexpr (ranges) {
+      built = BuildRangeRequest<direct_ranges>(*launch, args, first, last, status, bytes);
+    } else {
+      built = BuildCurrentRequest(*launch, args, first, last, status, profile);
+      bytes = args.bytes;
+    }
   }
   if (!built) {
     if (!status.result) status.result = kInvalidGatherRequest;
-  } else if (!args.bytes)
+  } else if (!bytes) {
     status.ack_seen = args.sequence;
-  else if (StartGather(args, status, profile)) {
+  } else if constexpr (direct_ranges) {
+    status.phase = kReadDirect;
+    status.result = ReadPayload(ReadSpans(launch->request), args, status, first, last, bytes, profile);
+  } else if (StartGather(args, status, profile)) {
     {
       BatchGetProfileScope timer(profile ? &profile->read_ns : nullptr);
       status.phase = kReadStaging;
-      status.result = ReadStaging(ReadSpans(launch->request), args, status, first, last, profile);
+      status.result = ReadPayload(ReadSpans(launch->request), args, status, first, last, bytes, profile);
     }
     if (!status.result && args.pipeline_chunk_bytes) {
       if constexpr (ranges) status.phase = kWaitCpuAck;
@@ -509,7 +562,7 @@ std::uint32_t ExecuteGather(Launch* launch, std::uint64_t request_count, std::ui
   }
   // Status/profile are consumed by CANN D2H after kernel completion on this stream.
   if (profile) {
-    profile->bytes = args.bytes;
+    profile->bytes = bytes;
     profile->spans = args.source_span_count;
     profile->exit_ns = BatchGetProfileNowNs();
     auto* destination = reinterpret_cast<BatchGetWorkerProfile*>(args.profile) + worker;
@@ -527,13 +580,18 @@ std::uint32_t ExecuteGather(Launch* launch, std::uint64_t request_count, std::ui
 std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
   if (!launch || !launch->gather.worker_count || launch->gather.worker_count > kGatherMaxWorkers)
     return 1U;
-  return ExecuteGather<FixedReadSpans>(launch, launch->request.miss_count,
+  return ExecuteRead<FixedReadSpans>(launch, launch->request.miss_count,
       GatherLaneStagingBytes(launch->request.token_bytes, launch->gather.worker_count));
 }
 
 std::uint32_t ExecuteGatherReadRanges(UmdkBatchGetRangesArgs* launch) {
   if (!launch) return 1U;
-  return ExecuteGather<RangeReadSpans>(launch, launch->request.request_count, launch->lane_staging_bytes);
+  return ExecuteRead<RangeReadSpans>(launch, launch->request.request_count, launch->lane_staging_bytes);
+}
+
+std::uint32_t ExecuteDirectReadRanges(UmdkBatchGetRangesArgs* launch) {
+  if (!launch) return 1U;
+  return ExecuteRead<DirectRangeReadSpans>(launch, launch->request.request_count, 0U);
 }
 
 }  // namespace kvaf::aicpu_urma

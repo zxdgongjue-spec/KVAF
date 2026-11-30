@@ -477,7 +477,8 @@ Status RuntimeCore::BatchPut(const BatchPutRequest& request,
 Status RuntimeCore::PrepareBatchPut(BatchPutRequest request, std::uint64_t* handle, bool profile) {
   const auto start = profile ? BatchGetProfileNowNs() : 0;
   if (!initialized_) return Status::NotInitialized("Runtime has not been initialized");
-  if (!supports_async_batch_put()) return Status::NotImplemented("split BatchPut requires AICPU GatherRead");
+  if (!supports_async_batch_put())
+    return Status::NotImplemented("split BatchPut requires AICPU gather_read or direct mode");
   if (handle == nullptr) return Status::InvalidArgument("BatchPut handle output must not be null");
   if (pending_puts_.size() >= 2) return Status::Busy("BatchPut permits one submitted and one prepared request");
   auto status = ValidatePutLayout(request);

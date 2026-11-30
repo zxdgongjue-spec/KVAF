@@ -10,7 +10,8 @@ class UmdkSession;
 // Owns gather_read workspace and execution; borrows the Get/Put session.
 class BatchGetTransport {
  public:
-  BatchGetTransport(UmdkSession&, std::uint32_t token_bytes, bool direct_addresses = false);
+  BatchGetTransport(UmdkSession&, std::uint32_t token_bytes, bool direct_addresses = false,
+                    bool direct_ranges = false);
   ~BatchGetTransport();
   Status Initialize(const RemoteRegionDesc&, bool slot_sized_staging = false);
   Status Execute(const BatchGetExecRequest&);
@@ -29,7 +30,7 @@ class BatchGetTransport {
   std::unique_ptr<Impl> impl_;
 };
 int32_t LaunchBatchGet(const UmdkBatchGetArgs*, aclrtStream);
-int32_t LaunchBatchGetRanges(const UmdkBatchGetRangesArgs*, aclrtStream);
+int32_t LaunchBatchGetRanges(const UmdkBatchGetRangesArgs*, aclrtStream, bool direct_ranges);
 }  // namespace kvaf::aicpu_urma
 namespace kvaf::cpu_push {
 int32_t LaunchCpuPushScatter(const KernelArgs*, aclrtStream);

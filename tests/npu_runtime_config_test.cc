@@ -57,6 +57,11 @@ int main() {
   CHECK(backend == RuntimeBackend::kRoceHost && !UsesAicpu(backend));
   CHECK(!StripesEids(backend, true));
   CHECK(!ResolveRuntimeBackend(Transport::kRoce, "gather_read", &backend).ok());
+  CHECK(ResolveRuntimeBackend(Transport::kUrma, "direct", &backend).ok());
+  CHECK(backend == RuntimeBackend::kUrmaAicpuDirect && UsesAicpu(backend));
+  CHECK(!StripesEids(backend, true));
+  CHECK(!ResolveRuntimeBackend(Transport::kUbmem, "direct", &backend).ok());
+  CHECK(!ResolveRuntimeBackend(Transport::kRoce, "direct", &backend).ok());
   for (const auto& mode : {"gather_read_direct", "GATHER_READ", " ", "auto", "scatter"}) {
     CHECK(!ResolveRuntimeBackend(Transport::kUrma, mode, &backend).ok());
     CHECK(!ResolveRuntimeBackend(Transport::kUbmem, mode, &backend).ok());

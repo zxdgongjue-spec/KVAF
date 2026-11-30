@@ -63,15 +63,23 @@ bool LoadUmdkKernel(const char* json_path) {
   binary = loaded;
   return true;
 }
-Status PrepareUmdkKernel(const std::string& json, bool scatter) {
-  const std::string context = "AICPU mode=" + std::string(scatter ? "cpu_push_scatter" : "gather_read") +
-                              " json=" + json;
+Status PrepareUmdkKernel(const std::string& json, const std::string& mode) {
+  const std::string context = "AICPU mode=" + mode + " json=" + json;
   if (!LoadUmdkKernel(json.c_str()))
     return Status::Internal(context + ": failed to load installed device package");
+  const char* fixed_get = nullptr;
+  const char* range_get = nullptr;
+  if (mode == "direct") {
+    range_get = "KvafAicpuDirectReadRangesV1";
+  } else if (mode == "cpu_push_scatter") {
+    fixed_get = "KvafAicpuCpuPushScatterV2";
+  } else {
+    fixed_get = "KvafAicpuGatherReadV2";
+    range_get = "KvafAicpuGatherReadRangesV1";
+  }
   std::lock_guard<std::mutex> lock(kernel_mutex);
   for (const char* name : {"KvafAicpuUmdkControl", "KvafAicpuBatchPut",
-                          scatter ? "KvafAicpuCpuPushScatterV2" : "KvafAicpuGatherReadV2",
-                          scatter ? nullptr : "KvafAicpuGatherReadRangesV1"}) {
+                          fixed_get, range_get}) {
     if (!name) continue;
     if (functions.find(name) != functions.end()) continue;
     aclrtFuncHandle function = nullptr;

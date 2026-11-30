@@ -47,6 +47,19 @@ Put 源和 Get 输出 Tensor 到 Runtime 关闭。Range Get 使用 eager，工�
 限制单条 WR，例如 `65536` 恢复 64 KiB 分段。单条 WR 仍须满足实际设备及链路能力，
 staging 容量仍按整个 worker 的请求总量检查。
 
+### AICPU 直读模式
+
+设置 `transport="urma", aicpu_batch_get_mode="direct"` 后，`batch_get_ranges`
+由 AICPU 直接从各 Key 的 DDR 地址提交 URMA READ，并写到对应的 HBM 输出偏移。
+该模式跳过 CPU gather 和相关的远端 staging 预留，继续使用 AICPU BatchPut、
+完成事件与 AccessTable 生命周期。定长 `batch_get` 使用 `gather_read` 模式。
+`read_chunk_bytes` 仍控制单条 READ 的软件分段。长度须符合 READ ABI 和目标设备限制。
+
+MindSpeed-MM 使用 `features.swap_plan.kvaf_aicpu_batch_get_mode: direct` 切换。
+在启动日志确认 `aicpu_mode=direct`。在训练所用的 CANN 环境执行 `./build.sh npu`
+更新绑定和设备包，重启训练进程。下面的验收脚本加 `--mode direct` 可校验
+超过 GatherRead staging 上限的数据读回、分段 READ、状态检查和分段 PUT。
+
 在已启动 URMA CPU 服务、加载 CANN 环境的目标机上，从仓库根目录执行：
 
 ```bash

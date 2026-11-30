@@ -14,9 +14,9 @@ Status ResolveRuntimeBackend(Transport transport, const std::string& mode,
   if (!backend) return Status::InvalidArgument("backend output is null");
   if (transport != Transport::kUrma && transport != Transport::kUbmem && transport != Transport::kRoce)
     return Status::InvalidArgument("transport must be urma, ubmem or roce");
-  if (!mode.empty() && mode != "gather_read" && mode != "cpu_push_scatter")
+  if (!mode.empty() && mode != "gather_read" && mode != "direct" && mode != "cpu_push_scatter")
     return Status::InvalidArgument(
-        "aicpu_batch_get_mode must be empty, gather_read or cpu_push_scatter");
+        "aicpu_batch_get_mode must be empty, gather_read, direct or cpu_push_scatter");
   if (transport == Transport::kRoce) {
     if (!mode.empty()) return Status::InvalidArgument("roce requires an empty aicpu_batch_get_mode");
     *backend = RuntimeBackend::kRoceHost;
@@ -26,6 +26,8 @@ Status ResolveRuntimeBackend(Transport transport, const std::string& mode,
     *backend = RuntimeBackend::kUbmem;
   } else if (mode.empty()) {
     *backend = RuntimeBackend::kUrmaAiv;
+  } else if (mode == "direct") {
+    *backend = RuntimeBackend::kUrmaAicpuDirect;
   } else {
     *backend = mode == "gather_read" ? RuntimeBackend::kUrmaAicpuGather
                                      : RuntimeBackend::kUrmaAicpuScatter;

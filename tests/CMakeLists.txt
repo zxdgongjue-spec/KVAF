@@ -69,7 +69,9 @@ if(KVAF_BUILD_PYTHON)
   if(KVAF_ENABLE_AICPU_URMA)
     add_test(NAME kvaf_npu_aicpu_gather_ranges_python
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/python/test_npu_aicpu_gather_ranges.py")
-    set_tests_properties(kvaf_npu_aicpu_gather_ranges_python PROPERTIES
+    add_test(NAME kvaf_npu_aicpu_direct_ranges_python
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/python/test_npu_aicpu_gather_ranges.py" --mode direct)
+    set_tests_properties(kvaf_npu_aicpu_gather_ranges_python kvaf_npu_aicpu_direct_ranges_python PROPERTIES
       ENVIRONMENT "PYTHONPATH=${CMAKE_BINARY_DIR}/python"
       SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()

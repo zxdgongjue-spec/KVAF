@@ -20,6 +20,7 @@ enum GatherReadPhase : std::uint64_t {
   kWaitCpuAck = 3,
   kReadStaging = 4,
   kWaitReadyPrefix = 5,
+  kReadDirect = 6,
 };
 
 enum GatherReadError : std::uint64_t {

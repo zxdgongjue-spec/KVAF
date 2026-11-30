@@ -313,7 +313,8 @@ class NpuPythonRuntime final {
                    std::string allocation_mode, std::string rdma_device,
                    int rdma_port, int gid_index,
                    bool roce_cache_hbm)
-      : gather_read_backend_(transport == "urma" && aicpu_batch_get_mode == "gather_read"),
+      : deferred_range_release_backend_(transport == "urma" &&
+            (aicpu_batch_get_mode == "gather_read" || aicpu_batch_get_mode == "direct")),
         roce_backend_(transport == "roce"),
         roce_cache_hbm_(roce_backend_ && roce_cache_hbm),
         runtime_identity_(next_python_runtime_identity.fetch_add(1, std::memory_order_relaxed)) {
@@ -414,7 +415,7 @@ class NpuPythonRuntime final {
   }
 
   bool SupportsDeferredBatchGetRelease() const {
-    return Initialized() && gather_read_backend_;
+    return Initialized() && deferred_range_release_backend_;
   }
 
   std::uint64_t PreparePut(const py::object& keys, const py::object& offsets,
@@ -835,7 +836,7 @@ class NpuPythonRuntime final {
  private:
   std::unique_ptr<::kvaf::NpuRuntime> native_;
   bool aicpu_backend_{false};
-  const bool gather_read_backend_;
+  const bool deferred_range_release_backend_;
   const bool roce_backend_;
   const bool roce_cache_hbm_;
   const std::uint64_t runtime_identity_;
@@ -911,7 +912,7 @@ void BindNpuPythonRuntime(py::module_& module) {
                              "Whether AICPU range Get completion is checked when its table is released.")
       .def("prepare_put", &NpuPythonRuntime::PreparePut, py::arg("keys"),
            py::arg("input_offsets"), py::arg("lengths"), py::kw_only(), py::arg("profile") = false,
-           "Reserve DDR for an AICPU GatherRead write.")
+           "Reserve DDR for an AICPU URMA write.")
       .def("submit_put", &NpuPythonRuntime::SubmitPut, py::arg("handle"), py::arg("source"),
            py::arg("stream") = py::none(), "Enqueue the prepared write and retain its source storage.")
       .def("finish_put", &NpuPythonRuntime::FinishPut, py::arg("handle"),

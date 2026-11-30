@@ -10,19 +10,20 @@ namespace kvaf {
 struct UmdkAccessOperator::Impl {
   explicit Impl(UmdkAccessOperatorConfig config)
       : valid_mode(config.batch_get_mode == "gather_read" ||
-                   config.batch_get_mode == "cpu_push_scatter"),
+                   config.batch_get_mode == "direct"),
         slot_sized_staging(config.slot_sized_staging),
-        async_batch_put(config.enable_async_batch_put && config.batch_get_mode == "gather_read"),
+        async_batch_put(config.enable_async_batch_put && valid_mode),
         session({config.kernel_json, config.workers,
                  config.peer_link, config.local_eid}),
-        get(session, config.token_bytes),
+        get(session, config.token_bytes, /*direct_addresses=*/false,
+            /*direct_ranges=*/config.batch_get_mode == "direct"),
         put(session) {
 #if defined(KVAF_ENABLE_AICPU_CPU_PUSH)
-    if (config.batch_get_mode == "cpu_push_scatter")
+    if (config.batch_get_mode == "cpu_push_scatter") {
       push = std::make_unique<cpu_push::CpuPushTransport>(cpu_push::Config{
           config.peer_link, config.kernel_json, config.local_eid, config.token_bytes, config.workers});
-#else
-    valid_mode = config.batch_get_mode == "gather_read";
+      valid_mode = true;
+    }
 #endif
   }
   bool valid_mode;
