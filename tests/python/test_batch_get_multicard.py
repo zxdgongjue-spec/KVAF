@@ -48,6 +48,7 @@ if args.backend == "aiv":
     result["jettys_per_core"] = args.jettys_per_core
 if args.transport == "urma":
     result["peer_ub_device"] = runtime_options(args)["peer_ub_device"]
+    result["npu_eids"] = runtime_options(args)["npu_eids"]
 result[parallelism_field(args.backend)] = args.parallelism
 result["get_core_fe_map"] = runtime_options(args).get("get_core_fe_map")
 args.contention_result.write_text(json.dumps(result))
@@ -180,6 +181,18 @@ class MultiCardServices(unittest.TestCase):
         self.invoke(["--summarize", str(directory)])
         self.assertEqual((directory / "report.md").read_text(), report)
 
+    def test_gather_device_npu_eids_in_both_phases(self):
+        eids = {"1": ["11" * 16], "3": ["ab" * 16]}
+        self.env["KVAF_NPU_EIDS"] = eids["1"][0]
+        directory = self.run_case("gather-eids", peers=(
+            "--device-npu-eids", "3=" + eids["3"][0].upper(),))
+        config = json.loads((directory / "config.json").read_text())
+        self.assertEqual(config["device_npu_eids"], {"3": eids["3"]})
+        for device, expected in eids.items():
+            for phase in (f"isolated_{device}", "concurrent"):
+                result = json.loads((directory / phase / f"device_{device}.json").read_text())
+                self.assertEqual(result["npu_eids"], expected)
+
     def test_device_override_keeps_fixed_cores_during_global_sweep(self):
         directory = self.run_case("sweep-overrides", "aiv", sweep=True, peers=(
             "--jettys-per-core", "2", "--peer-ub-device", "E3,E4",
@@ -206,6 +219,8 @@ class MultiCardServices(unittest.TestCase):
              "--device-peer-ub-device", "3=E2,E3"),
             ("--backend", "ubmem", "--device-jettys-per-core", "1=2"),
             ("--backend", "ubmem", "--device-peer-ub-device", "1=E2"),
+            ("--backend", "ubmem", "--device-npu-eids", "1=" + "ab" * 16),
+            ("--device-npu-eids", "1=invalid"),
             ("--backend", "gather_read", "--device-aiv-cores", "1=4"),
         )
         for options in cases:

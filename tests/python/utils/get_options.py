@@ -324,7 +324,7 @@ def configure_backend_help(parser, argv=None):
     if backend != "cpu_push_scatter":
         hidden.add("scatter_hbm_bytes")
     if backend == "ubmem":
-        hidden.update(("npu_eids", "peer_ub_device", "device_peer_ub_devices"))
+        hidden.update(("npu_eids", "device_npu_eids", "peer_ub_device", "device_peer_ub_devices"))
     if aicpu:
         hidden.add("kernel_profile_clock_mhz")
         hidden.add("device_aiv_cores")

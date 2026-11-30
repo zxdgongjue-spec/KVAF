@@ -19,6 +19,7 @@ from utils.get_options import (
     gather_read_wave_settings, parallelism_field, parse_core_fe_map,
     resolve_backend, validate_workload, workload_command,
 )
+from utils.npu_eids import parse_npu_eids
 from utils.perf_execution import add_execution_metadata
 
 
@@ -76,6 +77,7 @@ def worker_options(args, device, count):
     worker.parallelism = args.device_aiv_cores.get(key, count)
     setattr(worker, parallelism_field(args.backend), worker.parallelism)
     worker.jettys_per_core = args.device_jettys_per_core.get(key, args.jettys_per_core)
+    worker.npu_eids = args.device_npu_eids.get(key, args.npu_eids)
     worker.peer_ub_device = args.device_peer_ub_devices.get(key, args.peer_ub_device)
     worker.core_fe_map = args.device_core_fe_maps.get(key)
     return worker
@@ -422,6 +424,8 @@ def main(argv=None):
                         metavar="DEVICE=HOST:PORT", help="CPU service for one device; repeat for multiple devices")
     parser.add_argument("--device-aiv-cores", action="append", default=[], metavar="DEVICE=N",
                         help="AIV core count for one aiv or ubmem device; overrides the current sweep value")
+    parser.add_argument("--device-npu-eids", action="append", default=[], metavar="DEVICE=EID[,EID...]",
+                        help="override --npu-eids for one URMA device; repeat for multiple devices")
     parser.add_argument("--device-peer-ub-device", dest="device_peer_ub_devices", action="append",
                         default=[], metavar="DEVICE=NAME[,NAME...]",
                         help="ordered CPU UB device list for one URMA device")
@@ -456,12 +460,15 @@ def main(argv=None):
     if len(args.devices) < 2 or len(set(args.devices)) != len(args.devices) or min(args.devices) < 0:
         parser.error("--devices requires at least two distinct nonnegative device IDs")
     resolve_device_peers(args, parser)
+    if args.device_npu_eids and args.transport != "urma":
+        parser.error("--device-npu-eids applies only to URMA")
     if args.device_aiv_cores and field != "aiv_cores":
         parser.error("--device-aiv-cores requires --backend aiv or ubmem")
     if args.device_jettys_per_core and args.backend != "aiv":
         parser.error("--device-jettys-per-core requires --backend aiv")
     for dest, option, convert in (
         ("device_aiv_cores", "--device-aiv-cores", int),
+        ("device_npu_eids", "--device-npu-eids", parse_npu_eids),
         ("device_peer_ub_devices", "--device-peer-ub-device", str),
         ("device_jettys_per_core", "--device-jettys-per-core", int),
         ("device_core_fe_maps", "--device-core-fe-map", parse_core_fe_map),

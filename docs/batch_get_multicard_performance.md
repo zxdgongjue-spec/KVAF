@@ -78,6 +78,18 @@ bash tests/run_remote_cpu_batch_get_multicard_perf.sh build-npu \
 `--device-aiv-cores` 适用于 `aiv` 和 `ubmem`，`--device-jettys-per-core` 适用于 `aiv`。
 `--device-peer-ub-device` 沿用 URMA 后端原有的 UB 设备选择规则。
 
+## 为每张卡指定 NPU EID
+
+在 `--devices 6 7` 的 URMA 压测命令中加入这两项，将 `NPU_EID_6` 和 `NPU_EID_7` 分别设为对应卡的 32 位十六进制 EID（非零、无冒号）。
+
+```bash
+--device-npu-eids "6=${NPU_EID_6}" --device-npu-eids "7=${NPU_EID_7}"
+```
+
+独跑和并发阶段都按设备号选取 EID。`gather_read` 使用每卡列表的首项。未覆盖的卡沿用 `--npu-eids` 或 `KVAF_NPU_EIDS`。
+均未指定时，本机 CPU service 优先使用该物理卡活动通道的 `pair_info.remote_eid`，缺失时取首个有效 CLOS EID。跨机使用首个有效 CLOS EID。
+可在 `concurrent/device_6.log` 和 `concurrent/device_7.log` 中查看 `PEER_LINK_NPU_EID_DISCOVERED` 的 `source` 和 `eid`。
+
 ## 每张卡连接独立的 CPU service
 
 使用可重复的 `--device-peer DEVICE=HOST:PORT` 按设备号指定服务，映射与 `--devices`
