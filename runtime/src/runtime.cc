@@ -463,9 +463,7 @@ Status RuntimeCore::BatchPut(const BatchPutRequest& request,
   PutContext put_context;
   PutAccessDesc put_desc;
   status = meta_manager_.PreparePut(request.keys, request.lengths, &put_context, &put_desc);
-  if (!status.ok()) {
-    return status;
-  }
+  if (!status.ok()) return status;
 
   status = access_operator_.ExecuteBatchPut(
       BatchPutExecRequest{&request, &put_desc, execution});
@@ -473,11 +471,7 @@ Status RuntimeCore::BatchPut(const BatchPutRequest& request,
     (void)meta_manager_.AbortPut(put_context);
     return status;
   }
-  status = meta_manager_.CommitPut(put_context);
-  if (!status.ok()) {
-    return status;
-  }
-  return Status::OK();
+  return meta_manager_.CommitPut(put_context);
 }
 
 Status RuntimeCore::PrepareBatchPut(BatchPutRequest request, std::uint64_t* handle, bool profile) {
