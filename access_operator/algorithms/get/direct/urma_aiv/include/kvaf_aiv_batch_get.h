@@ -68,6 +68,8 @@ int32_t KvafBatchGetLocalBufferAcquireForRemote(KvafBatchGetTransport *transport
     uint64_t mr_id, void *output_hbm, uint64_t output_hbm_bytes,
     KvafBatchGetLocalBuffer **local_buffer, uint64_t *device_channel_entity);
 void KvafBatchGetTransportDestroy(KvafBatchGetTransport *transport);
+// Stop all queue DMA before unregistering buffers. Retains failed handles for retry.
+int32_t KvafGatherBatchGetTransportQuiesce(KvafBatchGetTransport *transport);
 
 // Acquire registers/caches one caller-owned HBM output range. Re-acquiring
 // the exact (address, bytes) pair returns the same local-buffer handle and

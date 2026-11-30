@@ -13,63 +13,31 @@ struct Layout {
   std::uint64_t descriptor{}, staging{}, bytes{};
 };
 inline bool MakeLayout(std::uint32_t token_bytes, std::uint32_t workers, Layout* out,
-                       std::uint32_t capacity = kDefaultGetWindow) {
-  if (!out || !token_bytes || !workers || workers > kMaxWorkers ||
+                       std::uint32_t capacity = kDefaultGetWindow,
+                       std::uint32_t jettys = kJettyCount) {
+  if (!out || !token_bytes || !workers ||
+      !jettys || jettys > kMaxJettyCount ||
       !capacity || capacity > INT32_MAX || capacity % kGetWindowGranularity ||
       std::uint64_t{token_bytes} * capacity > UINT32_MAX) return false;
   Layout l;
-  l.descriptor = l.ready + workers * sizeof(Ready);
+  l.descriptor = l.ready + std::uint64_t{workers} * ReadyStride(jettys);
   l.staging = Align64(l.descriptor + std::uint64_t{capacity} * sizeof(std::uint64_t));
   l.bytes = Align64(l.staging + std::uint64_t{token_bytes} * capacity);
   *out = l;
   return true;
 }
 inline std::uint32_t ScatterWindowCapacity(std::uint32_t token_bytes, std::uint32_t workers,
-                                         std::uint64_t budget) {
+                                         std::uint64_t budget,
+                                         std::uint32_t jettys = kJettyCount) {
   if (!budget) {
     Layout layout;
-    return MakeLayout(token_bytes, workers, &layout) ? kDefaultGetWindow : 0U;
+    return MakeLayout(token_bytes, workers, &layout, kDefaultGetWindow, jettys) ? kDefaultGetWindow : 0U;
   }
   return LargestGetWindow([&](std::uint32_t capacity) {
     Layout layout;
-    return MakeLayout(token_bytes, workers, &layout, capacity) && layout.bytes <= budget;
+    return MakeLayout(token_bytes, workers, &layout, capacity, jettys) &&
+        layout.bytes + layout.staging <= budget;
   });
-}
-struct Range { std::uint32_t begin{}, end{}; };
-inline std::uint32_t RowsPerCacheGroup(std::uint32_t bytes) {
-  auto divisor = 64U;
-  while (divisor) {
-    const auto remainder = bytes % divisor;
-    bytes = divisor; divisor = remainder;
-  }
-  return 64 / bytes;
-}
-inline std::uint32_t ActiveWorkers(std::uint32_t count, std::uint32_t bytes,
-                                   std::uint32_t workers) {
-  const auto quantum = RowsPerCacheGroup(bytes);
-  return std::min(workers, (count + quantum - 1) / quantum);
-}
-// Worker boundaries own complete staging cache lines.
-inline Range WorkerRange(std::uint32_t count, std::uint32_t bytes,
-                         std::uint32_t worker, std::uint32_t workers) {
-  const auto active = ActiveWorkers(count, bytes, workers);
-  if (worker >= active) return {count, count};
-  const auto quantum = RowsPerCacheGroup(bytes);
-  const auto groups = (count + quantum - 1) / quantum;
-  return {static_cast<std::uint32_t>(std::uint64_t{groups} * worker / active * quantum),
-          static_cast<std::uint32_t>(std::min(std::uint64_t{groups} * (worker + 1) / active * quantum,
-                                            std::uint64_t{count}))};
-}
-inline std::uint32_t ChunkCount(Range r) { return (r.end - r.begin + kChunkRows - 1) / kChunkRows; }
-inline Range ChunkRange(Range r, std::uint32_t chunk) {
-  const auto begin = r.begin + chunk * kChunkRows;
-  return {begin, std::min(r.end, begin + kChunkRows)};
-}
-inline Range JettyRange(Range range, std::uint32_t queue) {
-  const auto rows = range.end - range.begin;
-  const auto base = rows / kJettyCount, remainder = rows % kJettyCount;
-  const auto begin = range.begin + queue * base + std::min(queue, remainder);
-  return {begin, begin + base + (queue < remainder ? 1U : 0U)};
 }
 template <class Emit>
 void ForEachPipelineChunk(std::uint32_t count, std::uint32_t bytes,

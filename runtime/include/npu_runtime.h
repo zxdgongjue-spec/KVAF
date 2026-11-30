@@ -9,12 +9,14 @@
 
 #include "runtime.h"
 #include "npu_runtime_config.h"
+#include "scatter_batch_get_profile.h"
 #include "remote_offload.h"
 #include "hbm_read.h"
 
 namespace kvaf {
 
 struct BatchGetKernelProfile;
+struct GatherBatchGetProfile;
 
 struct CpuPullOptions {
   std::uint32_t timeout_ms{30000};
@@ -149,6 +151,10 @@ class NpuRuntime final : public Runtime {
   Status Recover(PutExecutionConfig);
   Status Recover(GetExecutionConfig);
 
+  Status SetScatterProfiling(bool enabled);
+  Status CopyScatterProfiles(std::vector<ScatterBatchGetCoreProfile>* profiles, std::uint64_t graph_lease = 0) const;
+  Status SetGatherBatchGetProfiling(bool enabled);
+  Status CopyGatherBatchGetProfile(GatherBatchGetProfile* profile) const;
   Status SetBatchGetKernelProfiling(bool enabled, bool detailed = false,
                                     std::optional<GetExecutionConfig> config = std::nullopt);
   // Outside capture: synchronize the execution stream and report retained

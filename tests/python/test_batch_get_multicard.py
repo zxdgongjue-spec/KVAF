@@ -44,7 +44,7 @@ result = dict(device=args.device_id, peer=args.peer, backend=args.backend,
               start=window["start"], end=window["stop"], payload_bytes=1000000,
               bandwidth_GBps=1000000 / (window["stop"] - window["start"]) / 1e9,
               verified=True)
-if args.backend == "aiv":
+if args.backend in ("aiv", "aiv_scatter"):
     result["jettys_per_core"] = args.jettys_per_core
 if args.transport == "urma":
     result["peer_ub_device"] = runtime_options(args)["peer_ub_device"]
@@ -56,7 +56,7 @@ args.contention_result.write_text(json.dumps(result))
 
 
 def run_profiled_worker(args, window):
-    from test_npu_batch_get_perf import MAX_JETTYS_PER_CORE, summarize_multicard_profile
+    from test_npu_batch_get_perf import MAX_JETTYS_PER_CORE, profile_snapshot, summarize_multicard_profile
     from utils.multicard import run_worker
 
     # Two timed replays with independently timestamped cores and node leases.
@@ -65,9 +65,19 @@ def run_profiled_worker(args, window):
     def snapshot(*, graph_lease):
         assert graph_lease == leases[-1]
         assert graph.synchronize.call_count > 1 + args.warmup
+        if args.backend == "aiv_scatter":
+            assert runtime.check_batch_get_status.call_count == runtime.scatter_profile.call_count
+            runtime.check_batch_get_status.assert_called_with(stream, graph_lease=graph_lease)
         workers = []
         for core in range(args.parallelism):
             start = 1000 + 100 * core
+            if args.backend == "aiv_scatter":
+                workers.append(dict(core=core, start_cycle=start, finish_cycle=start + 500,
+                                    inputs_ready_cycle=start + 10, notify_cycle=start + 20,
+                                    done_cycle=start + 400, ready_wait_cycles=30, scatter_cycles=60,
+                                    requests=1, window_count=2, cpu_header_ns=1, cpu_descriptor_ns=2,
+                                    cpu_comm_ns=3, cpu_write_ns=4, cpu_post_ns=5, cpu_cq_wait_ns=6))
+                continue
             profile = dict.fromkeys(("active_requests", "total_posts", "submitted_group_count",
                                      "completed_group_count", "completion_count", "post_active_cycles",
                                      "drain_wait_cycles", "peak_submitted_not_drained"), 1)
@@ -78,13 +88,17 @@ def run_profiled_worker(args, window):
                            jetty_completion_polls=[0] * MAX_JETTYS_PER_CORE)
             workers.append(profile)
         return workers
-    runtime.batch_get_kernel_profile.side_effect = snapshot
+    reader = runtime.scatter_profile if args.backend == "aiv_scatter" else runtime.batch_get_kernel_profile
+    reader.side_effect = snapshot
     start, stop = window["start"], window["stop"]
     clock = [start, start, start, (start + stop) / 2, stop, stop]
+    torch = Mock()
+    stream = torch.npu.current_stream()
     with patch("utils.multicard.captured_get_nodes", return_value=nullcontext((graph, leases))), \
          patch("utils.multicard.time.monotonic", side_effect=clock):
-        run_worker(None, Mock(), args, runtime, Mock(), None, Mock(), Mock(), Mock(), summarize_multicard_profile)
-    assert runtime.batch_get_kernel_profile.call_args_list == [call(graph_lease=leases[-1])] * 2
+        run_worker(None, torch, args, runtime, Mock(), None, Mock(), Mock(), Mock(), profile_snapshot,
+                   summarize_multicard_profile)
+    assert reader.call_args_list == [call(graph_lease=leases[-1])] * 2
 
 
 def read_csv(path):
@@ -138,7 +152,8 @@ class MultiCardServices(unittest.TestCase):
 
     def test_independent_services_all_backends_and_sweeps(self):
         peers = {"3": "cpu-b:21112", "1": "cpu-a:21111"}
-        for backend in ("aiv", "ubmem", "gather_read", "cpu_push_scatter"):
+        from utils.get_options import BACKENDS
+        for backend in BACKENDS:
             with self.subTest(backend=backend):
                 directory = self.run_case(backend, backend, sweep=True, peers=(
                     "--device-peer", "1=cpu-a:21111", "--device-peer", "3=cpu-b:21112"))
@@ -222,6 +237,9 @@ class MultiCardServices(unittest.TestCase):
             ("--backend", "ubmem", "--device-npu-eids", "1=" + "ab" * 16),
             ("--device-npu-eids", "1=invalid"),
             ("--backend", "gather_read", "--device-aiv-cores", "1=4"),
+            ("--backend", "aiv_gather", "--kernel-profile"),
+            ("--backend", "aiv_gather", "--device-npu-eids", "1=" + "ab" * 16 + "," + "cd" * 16),
+            ("--backend", "aiv_scatter", "--device-aiv-cores", "1=8", "--device-jettys-per-core", "1=5"),
         )
         for options in cases:
             with self.subTest(options=options):
@@ -272,6 +290,20 @@ class MultiCardServices(unittest.TestCase):
             self.assertIn("KERNEL_PROFILE_CORE", path.with_suffix(".log").read_text())
         self.invoke(["--summarize", str(directory)])
         self.assertEqual(read_csv(directory / "summary.csv"), rows)
+
+    def test_scatter_profiles_use_each_devices_final_window(self):
+        directory = self.run_case("scatter-profile", "aiv_scatter", peers=(
+            "--kernel-profile", "--device-peer", "1=cpu-a:21111", "--device-peer", "3=cpu-b:21112",
+            "--device-aiv-cores", "1=2", "--device-jettys-per-core", "3=2", "--device-jettys-per-core", "1=3"))
+        for device, cores, jettys in ((3, 1, 2), (1, 2, 3)):
+            for phase in (f"isolated_{device}", "concurrent"):
+                result = json.loads((directory / phase / f"device_{device}.json").read_text())
+                self.assertEqual(result["jettys_per_core"], jettys)
+                profile = result["kernel_profile"]
+                self.assertEqual(profile["samples"], 2)
+                self.assertEqual(profile["scope"], "last_window_of_last_get_per_measured_replay")
+                self.assertEqual(profile["payload_bytes_per_sample"], cores * 8)
+                self.assertEqual(result["calls"] * 32, result["payload_bytes"])
 
     def test_shared_environment_service_and_legacy_summary(self):
         directory = self.run_case("shared")

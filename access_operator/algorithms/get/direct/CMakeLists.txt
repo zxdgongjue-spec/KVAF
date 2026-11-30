@@ -38,3 +38,7 @@ if(KVAF_ENABLE_AIV_BATCH_GET)
   add_subdirectory(common/kernel)
 endif()
 add_subdirectory(urma_aiv/host)
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR AND KVAF_ENABLE_AIV_BATCH_GET)
+  add_subdirectory("../common/aiv" "${CMAKE_CURRENT_BINARY_DIR}/common/aiv")
+endif()

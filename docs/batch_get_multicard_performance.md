@@ -1,6 +1,6 @@
-# 四种 Get 的多卡带宽测试
+# BatchGet 多卡带宽测试
 
-多卡入口支持 `aiv`、`ubmem`、`gather_read`、`cpu_push_scatter`。
+多卡入口支持 `aiv`、`ubmem`、`gather_read`、`cpu_push_scatter`、`aiv_gather` 和 `aiv_scatter`。
 CPU service 须先启动，各卡使用相同构建与已安装的 AICPU 包。
 例如在 CPU 端运行：
 
@@ -75,7 +75,7 @@ bash tests/run_remote_cpu_batch_get_multicard_perf.sh build-npu \
 每卡的 `--device-core-fe-map` 按该卡的核数和 FE 列表顺序解释。显式指定列表时，列表长度决定该卡选用的 FE 数量。
 使用按卡覆盖时，可在 `summary.csv` 和每轮 `report.md` 中核对各卡的资源配置。
 
-`--device-aiv-cores` 适用于 `aiv` 和 `ubmem`，`--device-jettys-per-core` 适用于 `aiv`。
+`--device-aiv-cores` 适用于四个 AIV 后端，`--device-jettys-per-core` 适用于 `aiv` 和 `aiv_scatter`。
 `--device-peer-ub-device` 沿用 URMA 后端原有的 UB 设备选择规则。
 
 ## 为每张卡指定 NPU EID
@@ -86,7 +86,8 @@ bash tests/run_remote_cpu_batch_get_multicard_perf.sh build-npu \
 --device-npu-eids "6=${NPU_EID_6}" --device-npu-eids "7=${NPU_EID_7}"
 ```
 
-独跑和并发阶段都按设备号选取 EID。`gather_read` 使用每卡列表的首项。未覆盖的卡沿用 `--npu-eids` 或 `KVAF_NPU_EIDS`。
+独跑和并发阶段都按设备号选取 EID。`gather_read` 使用每卡列表的首项。
+`aiv_gather` 和 `aiv_scatter` 每卡最多指定一个 NPU EID。未覆盖的卡沿用 `--npu-eids` 或 `KVAF_NPU_EIDS`。
 均未指定时，本机 CPU service 优先使用该物理卡活动通道的 `pair_info.remote_eid`，缺失时取首个有效 CLOS EID。跨机使用首个有效 CLOS EID。
 可在 `concurrent/device_6.log` 和 `concurrent/device_7.log` 中查看 `PEER_LINK_NPU_EID_DISCOVERED` 的 `source` 和 `eid`。
 
@@ -122,7 +123,7 @@ bash tests/run_remote_cpu_batch_get_multicard_perf.sh build-npu \
 让 1、2 卡共享服务，3 卡使用另一个服务。同一设备重复配置、配置未参与测试的设备，
 以及无效的 `DEVICE=HOST:PORT` 都会在启动 worker 前报错。
 
-独立、并发和并行度扫描的所有阶段使用相同映射，四种后端均支持。
+六个后端在独跑、并发和并行度扫描时都使用同一份逐卡服务映射。
 每个服务可独立配置线程数、内存页模式与外部 CPU/NUMA 亲和性，
 设置方式见 [CPU service 说明](../runtime/README.md#cpu-runtime-服务与-npu-link)。
 独立服务进程仍可能共享主机的 CPU、内存或链路资源；需要区分这些资源的竞争时，
@@ -137,6 +138,7 @@ bash tests/run_remote_cpu_batch_get_multicard_perf.sh build-npu \
 带宽按实际测量时间计算。
 
 在原多卡命令中加 `--kernel-profile` 并指定新的 `--output` 目录，可同时查看独跑和并发阶段每张卡的 kernel 结果。
+`aiv_gather` 在多卡 Graph 中提供端到端吞吐，其 kernel profiling 需要使用单卡入口的 `--execution eager --get-timing sync-call`。
 设备在录图前启用 profiling。每次正式回放同步完成后，worker 读取图中最后一个 Get 的 profile。
 默认图中有 256 个 Get，每轮产生 1 个 kernel 样本。校验和预热回放不计入样本。
 每个 Get 的耗时取最早 worker 开始至最晚 worker 结束。AIV 按 `--kernel-profile-clock-mhz` 将周期换算为时间，
@@ -144,11 +146,12 @@ bash tests/run_remote_cpu_batch_get_multicard_perf.sh build-npu \
 
 `summary.csv` 中的 `concurrent_kernel_mean_GBps` 用采样 Get 的有效字节总和除以这些 Get 的设备耗时之和，
 `concurrent_kernel_p50_GBps` 用一次 Get 的有效字节除以设备耗时 P50。`isolated_kernel_*` 给出对应独跑结果。
-带宽单位为十进制 GB/s。AIV 另有 `concurrent_kernel_max_core_p50_GBps`，每个样本先取各核自身耗时的最大值，
+对于分窗执行的 `aiv_scatter`，kernel 带宽取最后一个窗口的有效字节和设备耗时，主机吞吐仍统计全部窗口。
+带宽单位为十进制 GB/s。`aiv` 另有 `concurrent_kernel_max_core_p50_GBps`，每个样本先取各核自身耗时的最大值，
 再取跨样本 P50 换算带宽，可与 peer-eid 的 `p50_GBps` 按相同定义对照。各卡的阶段耗时和 worker 明细见 `concurrent/device_<id>.log`；
 AIV 的各核记录含 Jetty 轮询与等待数据。启用采样时，原 `concurrent_GBps` 的主机时间也包含每轮回读开销。
 
-## 四种后端使用相同负载
+## 六种后端使用相同负载
 
 | backend | 并行度参数 | 通信参数 |
 |---|---|---|
@@ -156,6 +159,8 @@ AIV 的各核记录含 Jetty 轮询与等待数据。启用采样时，原 `conc
 | `ubmem` | `--aiv-cores 16` | 不使用 Jetty / READ 在途预算 |
 | `gather_read` | `--aicpu-workers 5` | 使用算法自身的通信布局 |
 | `cpu_push_scatter` | `--aicpu-workers 5` | 使用算法自身的通信布局 |
+| `aiv_gather` | `--aiv-cores 1..8` 或自动 | 每核一条控制 Jetty 和一条数据 Jetty，可调 `--gather-sgl-size 1..6` |
+| `aiv_scatter` | `--aiv-cores 1..8` 或自动 | 默认共享 Jetty 池，可按核设置 Jetty，总数最多 32 |
 
 依次测试全部后端：
 
@@ -163,10 +168,11 @@ AIV 的各核记录含 Jetty 轮询与等待数据。启用采样时，原 `conc
 bash <<'BASH'
 set -euo pipefail
 report_root="reports/multicard-$(date +%Y%m%d-%H%M%S)"
-for backend in aiv ubmem gather_read cpu_push_scatter; do
+for backend in aiv ubmem gather_read cpu_push_scatter aiv_gather aiv_scatter; do
   case "$backend" in
     aiv) resources=(--max-inflight-total 2048) ;;
     ubmem) resources=(--aiv-cores 16) ;;
+    aiv_gather|aiv_scatter) resources=(--aiv-cores 4) ;;
     *) resources=(--aicpu-workers 5) ;;
   esac
   KVAF_CPU_SERVICE_ADDR=127.0.0.1:21111 \
@@ -200,7 +206,8 @@ BASH
 控制器只负责设备进程、起跑屏障、测量窗口、扫描和报告。
 
 单卡入口支持动态输入校验；多卡入口固定各节点的请求，校验在测量窗口外。
-单卡和多卡均默认使用 ACL Graph；单卡可通过 `--graph-api torch` 显式切换。
+单卡和多卡均默认使用 ACL Graph。`aiv_gather`、`aiv_scatter` 和 `cpu_push_scatter` 的 Graph 测试使用 ACL Graph。
+其余后端的单卡测试可通过 `--graph-api torch` 切换图接口。
 持续吞吐包含回放、等待及循环控制成本，与单卡 `scope=kernel` 的带宽口径不同。
 
 ## 查看帮助和结果

@@ -1,19 +1,25 @@
 """All Get paths accept large batches; workspace windows and Put remain bounded."""
 import argparse
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import csv
+from io import StringIO
+import json
 import os
 from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
+
+import batch_get_multicard_perf as multicard
+import test_npu_batch_get_perf as perf
 
 from utils.get_options import (
     add_backend_arguments, add_workload_arguments, gather_read_wave_settings,
     resolve_backend, validate_workload, workload_command,
 )
 from utils.perf_execution import BenchmarkExecution
-from utils.batch_get_csv import BatchGetCsv
+from utils.batch_get_csv import BatchGetCsv, METRICS, SUMMARY_FIELDS
 
 
 def workload(backend, count):
@@ -75,6 +81,7 @@ class WindowOptions(unittest.TestCase):
         kvaf = SimpleNamespace(PutExecutionConfig=lambda *a: a, GetExecutionConfig=lambda *a: a,
                                ExecutionResources=lambda **kw: kw)
         args = workload("gather_read", 1000000)
+        self.assertEqual(args.jettys_per_worker, 1)
         for count in (0, 8191, 8192, 8193, 1000000):
             args.miss_count = count
             self.assertIsNone(validate_workload(args))
@@ -91,8 +98,10 @@ class WindowOptions(unittest.TestCase):
             resolve_backend(child, parser)
             self.assertIsNone(child.gather_read_wave_wrs)
             self.assertEqual(child.miss_count, count)
+            self.assertEqual(child.jettys_per_worker, 1)
         run = BenchmarkExecution(kvaf, executor="aicpu", algorithm="gather")
         self.assertNotIn("gather_read_wave_wrs", run.runtime_kwargs["get_resources"][0][1])
+        self.assertEqual(run.runtime_kwargs["get_resources"][0][1]["jettys"], 1)
         for count, limit in ((1000000, 512), (8192, 64)):
             args.miss_count, args.gather_read_wave_wrs = count, limit
             self.assertEqual(gather_read_wave_settings(args), dict(
@@ -159,6 +168,248 @@ class WindowOptions(unittest.TestCase):
                 BenchmarkExecution(kvaf, **{name: 1})
             with self.assertRaises(ValueError):
                 BenchmarkExecution(kvaf, executor="aicpu", algorithm=algorithm, **{name: 1 << 64})
+
+
+@patch.dict(os.environ, {}, clear=True)
+class AivSequentialOptions(unittest.TestCase):
+    def test_child_command_round_trip_and_resource_budgets(self):
+        kvaf = SimpleNamespace(PutExecutionConfig=lambda *a: a, GetExecutionConfig=lambda *a: a,
+                               ExecutionResources=lambda **kw: kw)
+        for algorithm, cli, budget in (
+            ("gather", ["--gather-sgl-size", "5"], {"gather_sgl_size": 5}),
+            ("scatter", ["--jettys-per-core", "4"], {"jettys": 4}),
+        ):
+            backend = f"aiv_{algorithm}"
+            with self.subTest(backend=backend):
+                parser = argparse.ArgumentParser()
+                add_backend_arguments(parser, sweep=True)
+                add_workload_arguments(parser)
+                parent = parser.parse_args(["--backend", backend, "--aiv-cores", "8", "--trusted-get-inputs", *cli])
+                resolve_backend(parent, parser, sweep=True)
+                parent.parallelism = parent.parallelism[0]
+                args = perf.parse_args(workload_command(parent))
+                self.assertIsNone(perf.validate_args(args))
+                run = perf.benchmark_execution(args, kvaf, "get.o", "put.o")
+                self.assertEqual(run.runtime_kwargs["get_resources"], [
+                    (("urma", "aiv", algorithm), dict(cores=8, request_capacity=args.request_length,
+                                                     kernel_path="get.o", trusted_get_inputs=True, **budget)),
+                ])
+                self.assertEqual(run.runtime_kwargs["put_resources"], [
+                    (("urma", "aiv"), dict(cores=0, jettys=0, request_capacity=args.populate_chunk_entries,
+                                           kernel_path="put.o")),
+                ])
+                self.assertEqual(run.output_binding, "not-needed")
+                self.assertNotIn("output_lease", run.get_kwargs)
+                for cli in ([], ["--aiv-cores", "0"]):
+                    args = perf.parse_args(["--backend", backend, *cli])
+                    self.assertIsNone(perf.validate_args(args))
+                    run = perf.benchmark_execution(args, kvaf)
+                    expected = {"jettys": 0} if algorithm == "scatter" else {}
+                    self.assertEqual(run.runtime_kwargs["get_resources"][0][1], dict(
+                        cores=0, request_capacity=args.request_length, kernel_path="", **expected))
+                    self.assertFalse(args.trusted_get_inputs)
+
+    def test_backend_specific_environment_and_cli_overrides(self):
+        with patch.dict(os.environ, {"KVAF_AIV_GATHER_SGL_SIZE": "4", "KVAF_SCATTER_JETTYS_PER_CORE": "3",
+                                     "KVAF_GATHER_TRUSTED_INPUTS": "1"}):
+            gather = perf.parse_args(["--backend", "aiv_gather", "--no-trusted-get-inputs"])
+            self.assertEqual(gather.gather_sgl_size, 4)
+            self.assertIsNone(gather.jettys_per_core)
+            self.assertFalse(perf.parse_args(workload_command(gather)).trusted_get_inputs)
+            scatter = perf.parse_args(["--backend", "aiv_scatter"])
+            self.assertEqual(scatter.jettys_per_core, 3)
+            self.assertIsNone(scatter.gather_sgl_size)
+            self.assertTrue(scatter.trusted_get_inputs)
+            self.assertIsNone(perf.parse_args(["--backend", "aiv"]).jettys_per_core)
+            self.assertIsNone(perf.parse_args(["--backend", "aiv"]).gather_sgl_size)
+
+    def test_sequential_validation(self):
+        for backend, options, error in (
+            ("aiv_gather", ["--aiv-cores", "9"], "aiv-cores"),
+            ("aiv_scatter", ["--aiv-cores", "-1"], "aiv-cores"),
+            ("aiv_scatter", ["--token-bytes", "65536"], "token-bytes"),
+            ("aiv_gather", ["--npu-eids", "1" * 32 + "," + "2" * 32], "one NPU EID"),
+            ("aiv_gather", ["--gather-sgl-size", "0"], "gather-sgl-size"),
+            ("aiv_gather", ["--gather-sgl-size", "7"], "gather-sgl-size"),
+            ("aiv_scatter", ["--jettys-per-core", "0"], "jettys-per-core"),
+            ("aiv_scatter", ["--jettys-per-core", "33"], "jettys-per-core"),
+            ("aiv_scatter", ["--aiv-cores", "8", "--jettys-per-core", "5"], "at most 32"),
+            ("aiv_gather", ["--kernel-profile"], "--execution eager --get-timing sync-call"),
+            ("aiv_gather", ["--kernel-profile", "--execution", "both", "--get-timing", "sync-call"],
+             "--execution eager --get-timing sync-call"),
+        ):
+            with self.subTest(backend=backend, options=options):
+                self.assertIn(error, perf.validate_args(perf.parse_args(["--backend", backend, *options])))
+        for backend, options, error in (
+            ("aiv_gather", ["--jettys-per-core", "3"], "one control and one data Jetty"),
+            ("aiv_gather", ["--max-inflight-total", "0"], "only for --backend aiv"),
+            ("aiv_scatter", ["--max-inflight-total", "2048"], "only for --backend aiv"),
+            ("aiv_scatter", ["--gather-sgl-size", "4"], "requires --backend aiv_gather"),
+            ("aiv", ["--no-trusted-get-inputs"], "require aiv_gather or aiv_scatter"),
+            ("aiv_scatter", ["--graph-api", "torch"], "requires --graph-api acl"),
+            ("aiv_gather", ["--graph", "--graph-api", "torch"], "requires --graph-api acl"),
+        ):
+            err = StringIO()
+            with self.subTest(backend=backend, options=options), redirect_stderr(err):
+                with self.assertRaises(SystemExit):
+                    perf.parse_args(["--backend", backend, *options])
+                self.assertIn(error, err.getvalue())
+        self.assertIsNone(perf.parse_args(["--backend", "aiv_gather", "--jettys-per-core", "2"]).jettys_per_core)
+
+    def test_get_and_put_kernel_paths(self):
+        base = Path("example-build/bin")
+        put = base / "kvaf_execute_batch_put_kernels.o"
+        with patch.dict(os.environ, {"KVAF_BATCH_GET_KERNEL": str(base / "kvaf_execute_batch_get_kernels.o")}):
+            for backend, name in (("aiv_gather", "gather"), ("aiv_scatter", "scatter"),
+                                  ("aiv", "execute"), ("ubmem", "execute")):
+                expected = (base / f"kvaf_{name}_batch_get_kernels.o", put)
+                self.assertEqual(perf.resolve_kernel_paths(perf.parse_args(["--backend", backend])), expected)
+                self.assertEqual(perf.resolve_kernel_paths(perf.parse_args(
+                    ["--backend", backend, "--build-dir", str(base.parent)])), expected)
+        with patch.dict(os.environ, {"KVAF_BATCH_GET_KERNEL": "custom-get.o", "KVAF_BATCH_PUT_KERNEL": "custom-put.o"}):
+            self.assertEqual(perf.resolve_kernel_paths(perf.parse_args(["--backend", "aiv_scatter"])),
+                             (Path("custom-get.o"), Path("custom-put.o")))
+
+    def test_multicard_reports_resolved_cores_and_backend_options(self):
+        def run_group(args, devices, _directory):
+            self.assertIsNone(args.parallelism)
+            child = perf.parse_args(workload_command(args))
+            self.assertEqual(child.jettys_per_core, 3)
+            self.assertTrue(child.trusted_get_inputs)
+            return [dict(device=device, aiv_cores=4, bandwidth_GBps=1, payload_bytes=10**9,
+                         start=1.0, end=2.0) for device in devices]
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "report"
+            with patch.object(multicard, "run_group", side_effect=run_group) as worker, redirect_stdout(StringIO()):
+                self.assertEqual(multicard.main(["build-npu", "--backend", "aiv_scatter", "--devices", "1", "2",
+                                                 "--jettys-per-core", "3", "--trusted-get-inputs",
+                                                 "--output", str(output)]), 0)
+            self.assertEqual(worker.call_count, 3)
+            config = json.loads((output / "config.json").read_text())
+            self.assertEqual(config["aiv_cores"], 4)
+            self.assertEqual(config["graph_api"], "acl")
+            with (output / "aggregate.csv").open(newline="") as source:
+                row = next(csv.DictReader(source))
+            self.assertEqual(row["backend"], "aiv_scatter")
+            self.assertEqual(row["jettys_per_core"], "3")
+            self.assertEqual(row["max_inflight_total"], "")
+
+    def test_profile_modes_and_eager_status(self):
+        gather = ["--backend", "aiv_gather"]
+        sync = ["--get-timing", "sync-call"]
+        gather_methods = ("start_gather_batch_get_profile", "gather_batch_get_profile",
+                          "stop_gather_batch_get_profile")
+        for execution in ("eager", "both", "graph"):
+            options = gather + ["--execution", execution]
+            self.assertEqual(perf.profile_methods(perf.parse_args(options)), ())
+            self.assertEqual(perf.profile_methods(perf.parse_args(options + sync)),
+                             () if execution == "graph" else gather_methods)
+        runtime = Mock()
+        args = perf.parse_args(gather + sync + ["--kernel-profile"])
+        self.assertIsNone(perf.validate_args(args))
+        runtime.gather_batch_get_profile.return_value = {"host": {}, "cores": []}
+        self.assertEqual(perf.profile_snapshot(args, runtime), {"host": {}, "cores": []})
+        runtime.gather_batch_get_profile.assert_called_once_with()
+        scatter = perf.parse_args(["--backend", "aiv_scatter"])
+        self.assertEqual(perf.profile_methods(scatter), ("start_scatter_profile", "scatter_profile",
+                                                        "stop_scatter_profile"))
+        runtime.scatter_profile.return_value = [{"core": 0}]
+        self.assertEqual(perf.profile_snapshot(scatter, runtime), [{"core": 0}])
+        runtime.scatter_profile.assert_called_once_with(graph_lease=0)
+        for args in (args, scatter):
+            perf.check_get_status(args, runtime, "stream")
+        runtime.check_batch_get_status.assert_not_called()
+        runtime.batch_get_kernel_profile.assert_not_called()
+        worker = perf.parse_args(["--backend", "aiv_scatter", "--contention-control-dir", "control"])
+        self.assertEqual(perf.profile_methods(worker), ())
+
+    def test_sequential_graph_checks_status_before_profile(self):
+        for backend in ("aiv_gather", "aiv_scatter"):
+            args = perf.parse_args(["--backend", backend, "--graph", "--multi-graph-check",
+                                    "--aiv-cores", "1", "--warmup", "0", "--iterations", "1"])
+            stream = object()
+            torch = SimpleNamespace(npu=SimpleNamespace(current_stream=lambda: stream))
+            runtime = Mock()
+            runtime.scatter_profile.return_value = [{"core": 0}]
+            graph = SimpleNamespace(leases=[42], replay_timed=lambda: .1, validated=False)
+            execution = Mock(get_kwargs={})
+            inputs = Mock(fixed=("indices", "offsets", "rows"))
+            with (patch.object(perf, "GraphInputs", return_value=inputs),
+                  patch.object(perf, "validate_graph_inputs"),
+                  patch.object(perf, "captured_get", return_value=nullcontext(graph)),
+                  patch.object(perf, "validate_aiv_gather_scatter_graphs") as sequential,
+                  patch.object(perf, "check_graph_resource_scopes") as two_streams,
+                  patch.object(perf, "check_multiple_graphs") as multiple,
+                  patch.object(perf, "print_measurements") as measurements,
+                  redirect_stdout(StringIO())):
+                perf.run_graph_benchmark(args, runtime, torch, object(), lambda: inputs.fixed, "table",
+                                         "count", "output", Mock(), execution)
+            app_calls = [c for c in runtime.mock_calls if c[0] != "batch_get"]
+            if backend == "aiv_scatter":
+                self.assertEqual(app_calls, [call.check_batch_get_status(stream, graph_lease=42),
+                                             call.scatter_profile(graph_lease=42)])
+                self.assertEqual(measurements.call_args.args[3], [[{"core": 0}]])
+            else:
+                self.assertEqual(app_calls, [call.check_batch_get_status(stream, graph_lease=42)])
+                self.assertIsNone(measurements.call_args.args[3])
+            self.assertTrue(graph.validated)
+            sequential.assert_called_once()
+            two_streams.assert_not_called()
+            multiple.assert_not_called()
+
+    def test_device_timing_and_csv(self):
+        gather_core = dict(core=0, kernel_start_cycle=100, kernel_finish_cycle=600, input_done_cycle=140,
+                           descriptor_done_cycle=180, notify_done_cycle=200, ack_done_cycle=400,
+                           read_done_cycle=550, ready_wait_cycles=20, read_build_cycles=30,
+                           data_cq_wait_cycles=80, requests=2, data_wrs=1, window_count=1)
+        scatter_core = dict(core=0, start_cycle=100, finish_cycle=600, inputs_ready_cycle=140,
+                            notify_cycle=200, done_cycle=400, scatter_cycles=150, ready_wait_cycles=20,
+                            requests=2, bytes=1312, window_count=2, cpu_header_ns=10, cpu_descriptor_ns=20,
+                            cpu_comm_ns=200, cpu_write_ns=60, cpu_post_ns=40, cpu_cq_wait_ns=50)
+        for core in (gather_core, scatter_core):
+            self.assertAlmostEqual(perf.device_profile_ms([core], 1000), .0005)
+        self.assertAlmostEqual(perf.device_profile_ms([scatter_core, dict(start_cycle=80, finish_cycle=650)], 1000),
+                               .00057)
+
+        for backend, options, profile, jettys, host_stage in (
+            ("aiv_gather", ["--graph"], None, "", None),
+            ("aiv_gather", ["--get-timing", "sync-call", "--kernel-profile"],
+             {"sequence": 1, "host": {"prepare_ns": 200}, "cores": [gather_core]}, "", "prepare"),
+            ("aiv_scatter", ["--graph", "--jettys-per-core", "4", "--kernel-profile"],
+             [scatter_core], "4", "cpu_comm"),
+        ):
+            with self.subTest(backend=backend, options=options), tempfile.TemporaryDirectory() as directory:
+                args = perf.parse_args(["--backend", backend, "--aiv-cores", "1", "--miss-count", "4",
+                                        "--output-dir", directory, *options])
+                report = BatchGetCsv(args)
+                output = StringIO()
+                with redirect_stdout(output):
+                    perf.print_measurements(args, args.execution, [.01], None if profile is None else [profile], report)
+                    report.write()
+                with report.summary_path.open(newline="") as source:
+                    reader = csv.DictReader(source)
+                    self.assertEqual(tuple(reader.fieldnames), SUMMARY_FIELDS)
+                    row = next(reader)
+                self.assertEqual(row["e2e_p50_us"], "10.000000")
+                self.assertEqual(row["jettys_per_core"], jettys)
+                self.assertEqual(row["max_inflight_total"], "")
+                if profile is None:
+                    self.assertNotIn("scope=kernel", output.getvalue())
+                    self.assertIn("profiling_enabled=0", output.getvalue())
+                    self.assertTrue(all(row["kernel_" + metric] == "" for metric in METRICS))
+                else:
+                    self.assertEqual(row["kernel_p50_us"], "0.500000")
+                    self.assertIn("scope=kernel", output.getvalue())
+                    self.assertIn("BATCH_GET_PROFILE_CORE", output.getvalue())
+                    with report.profile_path.open(newline="") as source:
+                        rows = {(r["kind"], r["name"], r["metric"]): r["value"] for r in csv.DictReader(source)}
+                    self.assertIn(("host", host_stage, "p50_us"), rows)
+                    self.assertEqual(rows[("core", "0", "requests_mean")], "2.000")
+                    self.assertEqual(rows[("stage", "ready_wait", "p50_cycles")], "20.000")
+                    if backend == "aiv_scatter":
+                        self.assertIn("profile_scope=last_window profiled_payload_bytes=1312", output.getvalue())
+                        self.assertEqual(row["kernel_p50_GBps"], "2.624000")
 
 
 if __name__ == "__main__":

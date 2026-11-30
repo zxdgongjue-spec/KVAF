@@ -71,12 +71,14 @@ cd /path/to/kvaf
 
 统一构建默认使用 `RelWithDebInfo`，可通过 `--build-type` 覆盖。
 
-CPU Gather 默认线程总预算为 10，等待模式为 `active`；可用 `--gather-threads N` 和
-`--gather-mode adaptive|active|passive` 显式覆盖。
+CPU Gather 默认线程总预算为 12，等待模式为 `active`，内部绑核默认为 `on`。
+`--gather-threads N` 和 `--gather-mode adaptive|active|passive` 适用于 Gather Read 和 AIV Gather→Push。
+`--gather-affinity on|off` 控制这两条 AIV 路径的内部绑核。AICPU Gather Read 的 CPU 线程
+遵循进程亲和性。纯 SGL Push 的执行路径不读取这三个 Gather 参数。
 
 需要固定 NUMA 位置时，应在 UB device 所在 node 启动服务，例如
-`numactl --cpunodebind=N --membind=N ...`。Gather 线程继承外部 CPU 亲和性，在允许的
-CPU 范围内由系统调度；也可用 `taskset -c CPU_LIST` 限定调度范围。
+`numactl --cpunodebind=N --membind=N ...`。也可用 `taskset -c CPU_LIST` 限定允许的 CPU。
+AIV Gather 和 AIV Gather→Push 开启内部绑核时，在这个允许范围内为 worker 选核。
 
 服务启动时记录 CPU 亲和性。普通 URMA 缓存操作使用匹配的 `--cpunodebind N --membind N` 时，通过 Linux CPU topology 确定节点所属的 CPU Chip，只枚举该 Chip 上所有 FE 的非零 EID。
 未绑定时枚举所有 UB 设备。候选按设备名和 EID index 排序。服务端 `--ub-device NAME` 选该设备首项，
@@ -180,6 +182,17 @@ runtime.initialize(ddr_bytes, kv_block_bytes)
 
 已知设备名时可设置 `peer_ub_device="udmac0d1e2"`，固定 CPU 侧候选设备。
 Runtime 使用该设备的首个候选，不进行启动带宽测速或探测写入。
+
+Execution 控制连接的接收和发送超时默认各为 300 秒，可在发起请求的 NPU 进程环境中
+通过 `KVAF_EXECUTION_TIMEOUT_SECONDS` 配置，单位为秒，例如：
+
+```bash
+export KVAF_EXECUTION_TIMEOUT_SECONDS=600
+```
+
+未设置时使用默认值；设置值必须为正整数，空值、0、负数、非整数或超出系统秒数类型范围的值
+会在发送请求前返回配置错误。该配置作用于 `SO_RCVTIMEO` 和 `SO_SNDTIMEO`，
+不改变数据面 CQ 或 CPU Pull 等待的超时。
 
 `link_to` 必须在 `initialize_ddr(ddr_bytes, slot_size)` 或带 DDR 参数的 `initialize` 前调用；
 无参数 `initialize()` 只初始化基础设备，可用于无 DDR 的 NPU Pull。
@@ -326,7 +339,8 @@ entry，`offsets[i]` 给出 entry 内
 ## A5 / CANN BatchGet 性能测试
 
 `KVAF_ENABLE_AIV_BATCH_GET=ON` 配合 `KVAF_BUILD_PYTHON=ON` 构建 AIV kernel/host 库、
-`DefaultAccessOperator` 和 `kvaf.NpuRuntime`。统一构建命令包含四种 Get 后端：
+`DefaultAccessOperator` 和 `kvaf.NpuRuntime`。统一构建包含 AIV Gather 和 Scatter。
+以下使用原有 Get 的统一性能入口测 URMA AIV Direct。
 
 ```bash
 ./build.sh npu
@@ -340,6 +354,8 @@ bash tests/run_remote_cpu_batch_get_perf.sh build-npu \
 
 CPU service 须预先启动。替换 `--backend` 及对应的 `--aiv-cores` / `--aicpu-workers` 可测 UBMEM、Gather、Scatter，
 具体参数及计时范围见[统一 Get 性能测试](../docs/batch_get_performance.md)。
+AIV Gather/Scatter 的配置和能力边界见 [AIV Gather 与 Scatter](../docs/aiv_gather_scatter.md)，
+测试入口见 [AIV Gather 与 Scatter 性能验证](../docs/aiv_gather_scatter_performance.md)。
 普通 Get 的数据预检和输出校验随性能入口执行，位于性能计时外；Pull 功能和
 Host 故障注入验证见 [诊断入口](../tests/diagnostics/README.md)。
 默认关闭 kernel profiling；上例显式使用 `--kernel-profile` 开启设备打点与报告读取，

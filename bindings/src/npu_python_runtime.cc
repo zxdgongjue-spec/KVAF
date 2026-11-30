@@ -15,6 +15,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -140,6 +141,29 @@ class TensorMetadataMethods {
     if (!current_stream_) current_stream_ = py::module_::import("torch").attr("npu").attr("current_stream");
     return current_stream_();
   }
+  void* Pointer(const py::object& tensor) const {
+    return PointerFromValue(Call(tensor, data_ptr_).cast<std::uint64_t>());
+  }
+
+  std::size_t Elements(const py::object& tensor) const {
+    return Call(tensor, numel_).cast<std::size_t>();
+  }
+
+  std::size_t Rows(const py::object& tensor) const {
+#if PY_VERSION_HEX >= 0x03090000
+    auto* result = PyObject_CallMethodOneArg(tensor.ptr(), size_.ptr(), zero_.ptr());
+    if (!result) throw py::error_already_set();
+    return py::reinterpret_steal<py::object>(result).cast<std::size_t>();
+#else
+    return tensor.attr(size_)(zero_).cast<std::size_t>();
+#endif
+  }
+
+  aclrtStream StreamHandle(const py::object& selected) const {
+    return reinterpret_cast<aclrtStream>(PointerFromValue(
+        selected.attr(stream_handle_).cast<std::uint64_t>()));
+  }
+
   NpuTensorLayout View(const py::object& tensor, const char* name) const {
     if (!Call(tensor, contiguous_).cast<bool>())
       throw py::value_error(std::string(name) + " must be contiguous");
@@ -160,11 +184,36 @@ class TensorMetadataMethods {
   }
  private:
   py::str contiguous_{"is_contiguous"}, data_ptr_{"data_ptr"}, numel_{"numel"}, element_size_{"element_size"};
+  py::str size_{"size"}, stream_handle_{"npu_stream"};
+  py::int_ zero_{0};
   py::object current_stream_;
 };
 using python_binding::GetNpuTensorView;
 
 using python_binding::TensorStorageOwner;
+BatchGetRequest TrustedNpuRequest(
+    const AccessTableHandle& table, const py::object& addresses,
+    const py::object& valid, const py::object& indices, const py::object& offsets,
+    const py::object& miss_count, const py::object& output_indices,
+    const py::object& output, std::uint32_t token_bytes, std::uint32_t tokens_per_block,
+    const TensorMetadataMethods& methods) {
+  // Tensor layout/lifetime is the caller's contract. Read only metadata needed
+  // to launch: seven current pointers, two capacities and the output row count.
+  // No dtype/device/contiguity/shape checks or cross-call pointer cache.
+  const auto request_bytes = methods.Elements(indices) * sizeof(std::int32_t);
+  const auto entries = methods.Elements(addresses);
+  const auto output_rows = methods.Rows(output);
+  return BatchGetRequest{
+      table,
+      {methods.Pointer(indices), request_bytes, DeviceKind::kNpu},
+      {methods.Pointer(offsets), request_bytes, DeviceKind::kNpu},
+      {methods.Pointer(miss_count), sizeof(std::int32_t), DeviceKind::kNpu},
+      {methods.Pointer(output_indices), request_bytes, DeviceKind::kNpu},
+      {methods.Pointer(output), output_rows * token_bytes, DeviceKind::kNpu},
+      token_bytes, tokens_per_block,
+      {{methods.Pointer(addresses), entries * sizeof(Address), DeviceKind::kNpu},
+       {methods.Pointer(valid), entries, DeviceKind::kNpu}}};
+}
 
 void CopyPrepareKeysInto(const py::object& keys, std::vector<KeyId>* result) {
   if (result == nullptr) {
@@ -321,13 +370,15 @@ py::dict BatchGetProfileDict(const BatchGetProfile& profile) {
     worker["first_post_wrs"] = sample.first_post_wrs;
     worker["post_calls"] = sample.post_calls;
     worker["ready_queries"] = sample.ready_queries;
-    if (const auto& progress = profile.gather_ready_progress[index]) {
-      worker["first_ready_bytes"] = progress->first_ready_bytes;
-      worker["ready_repeat_queries"] = progress->ready_repeat_queries;
-    }
-    if (const auto& progress = profile.gather_pull_progress[index]) {
-      worker["ready_advances"] = progress->ready_advances;
-      worker["planned_groups"] = progress->planned_groups;
+    if (index < profile.gather_ready_progress.size()) {
+      if (const auto& progress = profile.gather_ready_progress[index]) {
+        worker["first_ready_bytes"] = progress->first_ready_bytes;
+        worker["ready_repeat_queries"] = progress->ready_repeat_queries;
+      }
+      if (const auto& progress = profile.gather_pull_progress[index]) {
+        worker["ready_advances"] = progress->ready_advances;
+        worker["planned_groups"] = progress->planned_groups;
+      }
     }
     worker["scatter_copies"] = sample.scatter_copies;
     workers.append(worker);
@@ -367,6 +418,8 @@ class NpuPythonRuntime final {
       options.put_resources = put_resources.cast<decltype(options.put_resources)>();
     if (!get_resources.is_none())
       options.get_resources = get_resources.cast<decltype(options.get_resources)>();
+    for (const auto& [config, resources] : options.get_resources)
+      if (resources.trusted_get_inputs) trusted_get_configs_.push_back(config);
     if (!default_put.is_none()) options.default_put = default_put.cast<PutExecutionConfig>();
     if (!default_get.is_none()) options.default_get = default_get.cast<GetExecutionConfig>();
     options.device_id = device_id;
@@ -384,6 +437,7 @@ class NpuPythonRuntime final {
 
   void Initialize(std::uint64_t ddr_bytes, std::uint64_t slot_size) {
     ThrowIfError(native_->Initialize(ddr_bytes, slot_size));
+    ++generation_;
   }
 
   aclrtStream ResolveStream(const py::object& stream) {
@@ -395,6 +449,7 @@ class NpuPythonRuntime final {
     ThrowIfError(native_->InitializeDdr(ddr_bytes, slot_size));
   }
   void ShutdownDdr() {
+    ++generation_;
     Status status;
     std::unique_lock<std::mutex> get(get_mutex_, std::defer_lock), put(put_mutex_, std::defer_lock);
     { py::gil_scoped_release release; std::lock(get, put); status = native_->ShutdownDdr(); }
@@ -801,6 +856,70 @@ class NpuPythonRuntime final {
     ThrowIfError(native_->core().BatchFree(BatchFreeRequest{std::move(copied_keys)}));
   }
 
+  void StartScatterProfile() {
+    const char* value = std::getenv("KVAF_SCATTER_HOST_PROFILE");
+    if (value && std::string(value) != "0" && std::string(value) != "1")
+      throw py::value_error("KVAF_SCATTER_HOST_PROFILE must be 0 or 1");
+    ThrowIfError(native_->SetScatterProfiling(true));
+    host_profile_enabled_ = value && std::string(value) == "1";
+    host_profile_ready_ = false;
+  }
+  void StopScatterProfile() {
+    ThrowIfError(native_->SetScatterProfiling(false));
+    host_profile_enabled_ = host_profile_ready_ = false;
+  }
+  py::list ScatterProfileSnapshot(std::uint64_t graph_lease) const {
+    std::vector<kvaf::ScatterBatchGetCoreProfile> profiles;
+    ThrowIfError(native_->CopyScatterProfiles(&profiles, graph_lease));
+    py::list result;
+    for (std::size_t core = 0; core < profiles.size(); ++core) {
+      const auto& profile = profiles[core];
+      py::dict item;
+      item["core"] = core;
+      item["magic"] = profile.magic;
+      item["sequence"] = profile.sequence;
+      item["start_cycle"] = profile.start_cycle;
+      item["inputs_ready_cycle"] = profile.inputs_ready_cycle;
+      item["notify_cycle"] = profile.notify_cycle;
+      item["done_cycle"] = profile.done_cycle;
+      item["finish_cycle"] = profile.finish_cycle;
+      item["requests"] = profile.requests;
+      item["bytes"] = profile.bytes;
+      item["cpu_magic"] = profile.cpu_magic;
+      item["cpu_header_ns"] = profile.cpu_header_ns;
+      item["cpu_descriptor_ns"] = profile.cpu_descriptor_ns;
+      item["cpu_write_ns"] = profile.cpu_write_ns;
+      item["cpu_comm_ns"] = profile.cpu_comm_ns;
+      item["cpu_post_ns"] = profile.cpu_post_ns;
+      item["cpu_cq_wait_ns"] = profile.cpu_cq_wait_ns;
+      item["pipeline"] = profile.pipeline;
+      item["scatter_cycles"] = profile.scatter_cycles;
+      item["ready_wait_cycles"] = profile.ready_wait_cycles;
+      item["scatter_start_cycle"] = profile.scatter_start_cycle;
+      item["scatter_finish_cycle"] = profile.scatter_finish_cycle;
+      item["scatter_chunks"] = profile.scatter_chunks;
+      item["window_count"] = profile.window_count;
+      item["wire_sequence"] = profile.wire_sequence;
+      if (!core && !graph_lease && host_profile_enabled_ && host_profile_ready_) {
+        py::dict host;
+        const auto& timing = host_profile_;
+        host["host_binding_ns"] = timing.total_ns;
+        host["host_tensor_metadata_ns"] = timing.tensor_views_ns;
+        host["host_stream_resolve_ns"] = timing.stream_ns;
+        host["host_native_ns"] = timing.core_call_ns;
+        host["host_runtime_validation_ns"] = timing.core_validate_ns;
+        host["host_operator_ns"] = timing.provider.total_ns;
+        host["host_launch_ns"] = timing.provider.aiv_kernel_launch_ns;
+        host["host_status_copy_enqueue_ns"] = timing.provider.status_copy_ns;
+        host["host_stream_sync_ns"] = timing.stream_sync_ns + timing.provider.stream_sync_ns;
+        host["host_status_validate_ns"] = timing.provider.status_validate_ns;
+        item["host_profile"] = std::move(host);
+      }
+      result.append(std::move(item));
+    }
+    return result;
+  }
+
   void ConfigureGetKernelProfile(bool enabled, bool detailed,
                                  std::optional<GetExecutionConfig> config) {
     Status status;
@@ -841,7 +960,7 @@ class NpuPythonRuntime final {
         item["device_finish_ns"] = profile.device_finish_ns;
         BatchGetProfile detailed{};
         detailed.worker_count = 1;
-        detailed.workers[0] = profile.aicpu_profile;
+        detailed.workers.push_back(profile.aicpu_profile);
         detailed.gather_ready_progress[0] = profile.gather_ready_progress;
         detailed.gather_pull_progress[0] = profile.gather_pull_progress;
         auto fields = BatchGetProfileDict(detailed);
@@ -884,6 +1003,67 @@ class NpuPythonRuntime final {
     return result;
   }
 
+  void StartGatherBatchGetProfile() {
+    ThrowIfError(native_->SetGatherBatchGetProfiling(true));
+  }
+
+  py::dict GatherBatchGetProfileSnapshot() const {
+    kvaf::GatherBatchGetProfile profile;
+    ThrowIfError(native_->CopyGatherBatchGetProfile(&profile));
+    py::dict host;
+    host["prepare_ns"] = profile.prepare_ns;
+    host["launch_ns"] = profile.launch_ns;
+    host["status_enqueue_ns"] = profile.status_enqueue_ns;
+    host["wait_ns"] = profile.wait_ns;
+    host["finish_ns"] = profile.finish_ns;
+    host["total_ns"] = profile.total_ns;
+    py::list cores;
+    for (std::size_t core = 0; core < profile.cores.size(); ++core) {
+      const auto& p = profile.cores[core];
+      py::dict item;
+      item["core"] = core;
+      item["sequence"] = p.sequence;
+      item["kernel_start_cycle"] = p.kernel_start_cycle;
+      item["input_done_cycle"] = p.input_done_cycle;
+      item["descriptor_done_cycle"] = p.descriptor_done_cycle;
+      item["notify_done_cycle"] = p.notify_done_cycle;
+      item["ack_done_cycle"] = p.ack_done_cycle;
+      item["read_done_cycle"] = p.read_done_cycle;
+      item["kernel_finish_cycle"] = p.kernel_finish_cycle;
+      item["requests"] = p.requests;
+      item["data_wrs"] = p.data_wrs;
+      item["ack_queries"] = p.ack_queries;
+      item["data_wqebbs"] = p.data_wqebbs;
+      item["data_doorbells"] = p.data_doorbells;
+      item["data_cq_wait_cycles"] = p.data_cq_wait_cycles;
+      item["read_build_cycles"] = p.read_build_cycles;
+      item["first_ready_cycle"] = p.first_ready_cycle;
+      item["first_read_submit_cycle"] = p.first_read_submit_cycle;
+      item["first_read_ready_bytes"] = p.first_read_ready_bytes;
+      item["ready_queries"] = p.ready_queries;
+      item["ready_wait_cycles"] = p.ready_wait_cycles;
+      item["pipeline_chunk_bytes"] = p.pipeline_chunk_bytes;
+      item["read_vf_calls"] = p.read_vf_calls;
+      item["prepare_ahead"] = p.prepare_ahead;
+      item["cooperative_chunks"] = p.cooperative_chunks;
+      item["prepare_ahead_wrs"] = p.prepare_ahead_wrs;
+      item["prepare_ahead_cycles"] = p.prepare_ahead_cycles;
+      item["window_count"] = p.window_count;
+      cores.append(std::move(item));
+    }
+    py::dict result;
+    result["sequence"] = profile.sequence;
+    result["host"] = std::move(host);
+    result["cores"] = std::move(cores);
+    return result;
+  }
+
+  void StopGatherBatchGetProfile() {
+    // Disabling also works before the first sample or after a failed launch.
+    // Snapshot remains explicit so stopping never hides the original error.
+    ThrowIfError(native_->SetGatherBatchGetProfiling(false));
+  }
+
   // KVAF creates no output Tensor. Managed calls retain request storage through
   // completion; explicit output bindings retain output until successful release.
   // Legacy calls require caller-owned tensors to outlive stream completion.
@@ -913,7 +1093,61 @@ class NpuPythonRuntime final {
                         graph_lease, output_lease);
   }
 
+  // Prepare only immutable launch metadata. The kernel reads the current
+  // contents of these same Tensor allocations on every invocation.
+  py::object PrepareScatterBatchGet(const DeviceAccessTable& table,
+                                   const py::object& indices, const py::object& offsets,
+                                   const py::object& miss_count, const py::object& output_indices,
+                                   const py::object& output, const py::object& stream,
+                                   bool synchronize, bool wait_stream, std::uint64_t graph_lease) {
+    const auto config = native_->default_get();
+    if (!config || !(*config == GetExecutionConfig{Transport::Urma, Executor::Aiv, GetAlgorithm::Scatter}) ||
+        !native_->ddr_initialized())
+      throw py::value_error("prepare_scatter_batch_get requires initialized cpu_push_scatter");
+    if (synchronize && wait_stream)
+      throw py::value_error("choose synchronize (validated) or wait_stream (deferred status), not both");
+    if (graph_lease && (synchronize || wait_stream))
+      throw py::value_error("graph capture requires an asynchronous node");
+    const auto selected = metadata_.SelectStream(stream);
+    const auto request = TrustedNpuRequest(table.source(), table.addresses(), table.valid(),
+        indices, offsets, miss_count, output_indices, output, native_->batch_get_token_bytes(),
+        native_->batch_get_tokens_per_block(), metadata_);
+    const auto generation = generation_;
+    auto storage = py::make_tuple(selected, table.addresses(), table.valid(), indices,
+                                  offsets, miss_count, output_indices, output);
+    return py::cpp_function(
+        [this, request, selected, synchronize, wait_stream, generation, graph_lease,
+         storage = std::move(storage), owner = py::cast(this, py::return_value_policy::reference)]() {
+          (void)owner;  // Keep Runtime alive for the prepared callable.
+          std::optional<BatchGetHostTiming> host;
+          auto* timing = BeginScatterHostTiming(host, graph_lease);
+          const auto started = timing ? BatchGetProfileNowNs() : 0U;
+          if (generation != generation_)
+            throw py::value_error("prepared scatter request expired after Runtime shutdown/reinitialize");
+          // Read the stream handle on every submission to fence torch_npu's
+          // Host task queue before consuming in-place Tensor updates.
+          aclrtStream acl_stream;
+          {
+            BatchGetProfileScope stream_timer(timing ? &timing->stream_ns : nullptr);
+            acl_stream = metadata_.StreamHandle(selected);
+          }
+          SubmitScatterBatchGet(request, acl_stream, synchronize, graph_lease, storage, timing);
+          if (wait_stream) {
+            // Preserve the eager prepared API: wait only for this stream's DMA;
+            // status validation remains in the ordinary drain/profile path.
+            BatchGetProfileScope sync_timer(timing ? &timing->stream_sync_ns : nullptr);
+            ThrowIfAclError(aclrtSynchronizeStream(acl_stream), "synchronize prepared scatter stream");
+          }
+          FinishScatterHostTiming(timing, started);
+        }, py::name("submit_scatter_batch_get"));
+  }
+
  private:
+  bool TrustsGetInputs(const std::optional<GetExecutionConfig>& config) const {
+    return config && std::find(trusted_get_configs_.begin(), trusted_get_configs_.end(), *config) !=
+        trusted_get_configs_.end();
+  }
+
   py::object BatchGetImpl(const AccessTableHandle& access_table, const py::object& addresses,
                           const py::object& valid, const py::object& indices,
                           const py::object& offsets, const py::object& miss_count,
@@ -935,6 +1169,43 @@ class NpuPythonRuntime final {
       if (!synchronize || !selected || selected->executor != Executor::Aicpu)
         throw py::value_error("profile=True requires the AICPU backend and synchronize=True");
     }
+    const auto selected = execution ? execution : native_->default_get();
+    const bool aiv_gather_scatter = selected && selected->algorithm != GetAlgorithm::Direct &&
+        selected->transport == Transport::Urma &&
+        selected->executor == Executor::Aiv && !graph_lease && !output_lease && !active_graph_scope_;
+    if (aiv_gather_scatter && TrustsGetInputs(selected) && selected->algorithm == GetAlgorithm::Scatter) {
+      std::optional<BatchGetHostTiming> scatter_host;
+      auto* timing = BeginScatterHostTiming(scatter_host, 0);
+      const auto started = timing ? BatchGetProfileNowNs() : 0U;
+      const auto request = TrustedNpuRequest(access_table, addresses, valid, indices, offsets,
+          miss_count, output_indices, output, native_->batch_get_token_bytes(),
+          native_->batch_get_tokens_per_block(), metadata_);
+      const auto stream_begin = timing ? BatchGetProfileNowNs() : 0U;
+      if (timing) timing->tensor_views_ns = stream_begin - started;
+      const auto stream_owner = metadata_.SelectStream(stream);
+      const auto acl_stream = metadata_.StreamHandle(stream_owner);
+      if (timing) timing->stream_ns = BatchGetProfileNowNs() - stream_begin;
+      SubmitScatterBatchGet(request, acl_stream, synchronize, 0,
+          py::make_tuple(addresses, valid, indices, offsets, miss_count, output_indices, output, stream_owner), timing);
+      FinishScatterHostTiming(timing, started);
+      return py::none();
+    }
+
+    if (aiv_gather_scatter && TrustsGetInputs(selected) && selected->algorithm == GetAlgorithm::Gather) {
+      const auto request = TrustedNpuRequest(access_table, addresses, valid, indices, offsets,
+          miss_count, output_indices, output, native_->batch_get_token_bytes(),
+          native_->batch_get_tokens_per_block(), metadata_);
+      BatchGetExecutionOptions exec;
+      const auto stream_owner = metadata_.SelectStream(stream);
+      exec.stream = metadata_.StreamHandle(stream_owner);
+      exec.synchronize = synchronize;
+      exec.trusted_npu_request = true;
+      exec.config = selected;
+      SubmitTrustedGet(request, exec,
+          py::make_tuple(addresses, valid, indices, offsets, miss_count, output_indices, output, stream_owner));
+      return py::none();
+    }
+
     const auto begin = profile ? BatchGetProfileNowNs() : 0U;
     const NpuTensorLayout index_view = metadata_.View(indices, "indices");
     const NpuTensorLayout offset_view = metadata_.View(offsets, "offsets");
@@ -1011,9 +1282,13 @@ class NpuPythonRuntime final {
       if (device_status != ACL_SUCCESS) status = Status::Internal("aclrtSetDevice failed");
       else {
         BatchGetProfileScope call(get_call_trace_ ? &host.core_call_ns : nullptr);
-        status = native_->core().BatchGet(
-            request, BatchGetExecutionOptions{acl_stream, synchronize, timings.get(), execution,
-                                              graph_lease, output_lease}, get_call_trace_ ? &host : nullptr);
+        BatchGetExecutionOptions options{acl_stream, synchronize, timings.get(), execution,
+                                         graph_lease, output_lease};
+        const auto& target = execution ? execution : selected;
+        options.trusted_npu_request = graph_lease && TrustsGetInputs(target) &&
+            target->transport == Transport::Urma && target->executor == Executor::Aiv &&
+            target->algorithm == GetAlgorithm::Gather;
+        status = native_->core().BatchGet(request, options, get_call_trace_ ? &host : nullptr);
       }
     }
     const auto owner_begin = get_call_trace_ ? BatchGetProfileNowNs() : 0;
@@ -1038,6 +1313,57 @@ class NpuPythonRuntime final {
     result["native_call_us"] = (end - native_begin) / 1000.0;
     result["binding_total_us"] = (end - begin) / 1000.0;
     return result;
+  }
+
+  void SubmitTrustedGet(const BatchGetRequest& request, const BatchGetExecutionOptions& exec,
+                        const py::object& storage, BatchGetHostTiming* timing = nullptr) {
+    std::unique_lock<std::mutex> direction(get_mutex_, std::defer_lock);
+    {
+      BatchGetProfileScope timer(timing ? &timing->binding_lock_ns : nullptr);
+      py::gil_scoped_release release;
+      direction.lock();
+    }
+    if (exec.graph_lease) {
+      const auto it = graph_refs_.find(exec.graph_lease);
+      if (it == graph_refs_.end()) throw py::value_error("Get graph lease not found");
+      it->second.push_back(storage);
+      ThrowIfError(native_->core().BatchGet(request, exec));
+      return;
+    }
+    // Reserve before enqueueing work. A failed submission may still own the
+    // buffers until the dispatcher drains or closes its provider.
+    pending_get_refs_.reserve(pending_get_refs_.size() + 1);
+    Status status;
+    {
+      BatchGetProfileScope timer(timing ? &timing->core_call_ns : nullptr);
+      status = native_->core().BatchGet(request, exec, timing);
+    }
+    if (status.ok()) pending_get_refs_.clear();
+    if (!status.ok() || !exec.synchronize) pending_get_refs_.push_back(storage);
+    ThrowIfError(status);
+  }
+
+  BatchGetHostTiming* BeginScatterHostTiming(std::optional<BatchGetHostTiming>& timing,
+                                             std::uint64_t graph_lease) {
+    host_profile_ready_ = false;
+    return !graph_lease && host_profile_enabled_ ? &timing.emplace() : nullptr;
+  }
+  void FinishScatterHostTiming(BatchGetHostTiming* timing, std::uint64_t started) {
+    if (!timing || !host_profile_enabled_) return;
+    timing->total_ns = BatchGetProfileNowNs() - started;
+    host_profile_ = *timing;
+    host_profile_ready_ = true;
+  }
+  void SubmitScatterBatchGet(const BatchGetRequest& request, aclrtStream stream, bool synchronize,
+                             std::uint64_t graph_lease, const py::object& storage,
+                             BatchGetHostTiming* timing) {
+    BatchGetExecutionOptions exec;
+    exec.stream = stream;
+    exec.synchronize = synchronize;
+    exec.config = GetExecutionConfig{Transport::Urma, Executor::Aiv, GetAlgorithm::Scatter};
+    exec.trusted_npu_request = true;
+    exec.graph_lease = graph_lease;
+    SubmitTrustedGet(request, exec, storage, timing);
   }
 
  public:
@@ -1242,6 +1568,8 @@ class NpuPythonRuntime final {
     ThrowIfError(native_->Warmup(c, {capacity, native_stream}));
   }
   void Shutdown() {
+    ++generation_;
+    host_profile_enabled_ = host_profile_ready_ = false;
     Status status;
     std::unique_lock<std::mutex> get(get_mutex_, std::defer_lock), put(put_mutex_, std::defer_lock);
     std::unique_lock<std::shared_mutex> raw(raw_lifecycle_mutex_, std::defer_lock);
@@ -1295,6 +1623,10 @@ class NpuPythonRuntime final {
   }
 
  private:
+  std::uint64_t generation_{};
+  bool host_profile_enabled_{false}, host_profile_ready_{false};
+  BatchGetHostTiming host_profile_{};
+  std::vector<GetExecutionConfig> trusted_get_configs_;
   friend class PythonGetGraphResources;
   void ApplyGraphScope(const py::object&, const NpuTensorLayout&, std::size_t, aclrtStream,
                        bool, bool, std::optional<GetExecutionConfig>&, std::uint64_t&,
@@ -1693,7 +2025,7 @@ void BindNpuPythonRuntime(py::module_& module) {
       .def("check_batch_get_status", &NpuPythonRuntime::CheckBatchGetStatus,
            py::arg("stream") = py::none(), py::kw_only(), py::arg("execution") = py::none(),
            py::arg("graph_lease") = 0,
-           "Synchronize and check AICPU BatchGet results outside capture. Retains the first failed replay.")
+           "Synchronize and check a BatchGet completion or a captured Get node outside capture.")
       .def_property_readonly("initialized", &NpuPythonRuntime::Initialized)
       .def_property_readonly("device_id", &NpuPythonRuntime::DeviceId)
       .def_property_readonly("npu_eids", &NpuPythonRuntime::NpuEids)
@@ -1739,6 +2071,36 @@ void BindNpuPythonRuntime(py::module_& module) {
            "Release the supplied keys from the Runtime metadata store. keys "
            "accepts a Python key sequence or a contiguous one-dimensional "
            "CPU torch.int64 Tensor.")
+      .def("start_scatter_profile", &NpuPythonRuntime::StartScatterProfile,
+           "Enable optional AIV/CPU scatter timing; call after initialize.")
+      .def("scatter_profile", &NpuPythonRuntime::ScatterProfileSnapshot,
+           py::kw_only(), py::arg("graph_lease") = 0,
+           "Copy Scatter timing records. For a graph node, check its lease before taking the snapshot.")
+      .def("stop_scatter_profile", &NpuPythonRuntime::StopScatterProfile)
+      .def("prepare_scatter_batch_get", &NpuPythonRuntime::PrepareScatterBatchGet,
+           py::arg("device_access_table"), py::arg("indices"), py::arg("offsets"),
+           py::arg("miss_count"), py::arg("output_indices"), py::arg("output"),
+           py::arg("stream") = py::none(), py::arg("synchronize") = false,
+           py::arg("wait_stream") = false,
+           py::arg("graph_lease") = 0,
+           "Return a no-argument submit callable for fixed Tensor storage and stream. "
+           "In-place contents may change; do not resize/rebind storage or release the table. "
+           "Retains Runtime, Tensors and stream; keep callable alive until completion. "
+           "Expires on shutdown/reinitialize. "
+           "synchronize=True includes status validation. wait_stream=True waits for DMA only; "
+           "status validation stays deferred. The two options are mutually exclusive. "
+           "Pass a lease from begin_get_graph to capture one asynchronous node. "
+           "Destroy the graph before ending its leases. "
+           "Set profiling before capture.")
+      .def("start_gather_batch_get_profile",
+           &NpuPythonRuntime::StartGatherBatchGetProfile,
+           "Enable serial gather Host and per-core AIV timelines; use synchronize=True.")
+      .def("gather_batch_get_profile",
+           &NpuPythonRuntime::GatherBatchGetProfileSnapshot,
+           "Read the latest successful synchronous gather profile (Host ns, AIV cycles).")
+      .def("stop_gather_batch_get_profile",
+           &NpuPythonRuntime::StopGatherBatchGetProfile,
+           "Disable gather profiling; reading snapshots is explicit.")
       .def("start_batch_get_kernel_profile", &NpuPythonRuntime::StartBatchGetKernelProfile,
            py::arg("detailed") = false, py::kw_only(), py::arg("execution") = py::none(),
            "Enable the selected Get instance's per-core kernel timeline.")

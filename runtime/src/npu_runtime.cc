@@ -1,4 +1,5 @@
 #include "npu_runtime.h"
+#include "npu_kernel_paths.h"
 #include "npu_eid_selection.h"
 #include "execution_dispatcher.h"
 #include "session_access_operator.h"
@@ -7,7 +8,6 @@
 #endif
 #if defined(KVAF_ENABLE_NPU_PULL)
 #include "hbm_read_client.h"
-#include "npu_kernel_paths.h"
 #endif
 
 #include <acl/acl.h>
@@ -28,6 +28,7 @@
 #include "access_operator.h"
 #if defined(KVAF_ENABLE_AIV_BATCH_GET)
 #include "ubmem/access_operator.h"
+#include "gather_scatter_batch_get.h"
 #include "ubmem/device_mapping.h"
 #endif
 #include "peer_link.h"
@@ -99,6 +100,8 @@ std::vector<GetExecutionConfig> BuiltGetConfigs(TransportMode mode) {
   };
 #if defined(KVAF_ENABLE_AIV_BATCH_GET)
   add({Transport::Urma, Executor::Aiv, GetAlgorithm::Direct});
+  add({Transport::Urma, Executor::Aiv, GetAlgorithm::Gather});
+  add({Transport::Urma, Executor::Aiv, GetAlgorithm::Scatter});
 #endif
 #if defined(KVAF_ENABLE_AICPU_URMA)
   add({Transport::Urma, Executor::Aicpu, GetAlgorithm::Gather});
@@ -156,38 +159,50 @@ struct NpuRuntime::Impl {
     runtime_core = std::make_unique<RuntimeCore>(*meta_manager, *dispatcher, *allocator);
   }
 
-  ExecutionResources Resources(Transport transport, Executor executor, GetAlgorithm algorithm,
-                               bool get) const {
-    const ExecutionResources* selected = nullptr;
+  const ExecutionResources* ConfiguredResources(Transport transport, Executor executor,
+                                                GetAlgorithm algorithm, bool get) const {
     if (get) {
       for (const auto& entry : options.get_resources)
         if (entry.first == GetExecutionConfig{transport, executor, algorithm})
-          selected = &entry.second;
+          return &entry.second;
     } else {
       for (const auto& entry : options.put_resources)
-        if (entry.first == PutExecutionConfig{transport, executor}) selected = &entry.second;
+        if (entry.first == PutExecutionConfig{transport, executor}) return &entry.second;
     }
+    return nullptr;
+  }
+  ExecutionResources Resources(Transport transport, Executor executor, GetAlgorithm algorithm,
+                               bool get) const {
+    const auto* selected = ConfiguredResources(transport, executor, algorithm, get);
     auto budget = detail::ResolveExecutionResources(transport, executor, get, peer_candidates.local, selected);
+    if (get && transport == Transport::Urma && executor == Executor::Aiv && algorithm != GetAlgorithm::Direct) {
+      const bool scatter = algorithm == GetAlgorithm::Scatter;
+      if (!selected || selected->kernel_path.empty())
+        budget.kernel_path = scatter ? detail::kDefaultAivScatterKernelPath : detail::kDefaultAivGatherKernelPath;
+      budget.max_inflight_total = 0;
+      if (!scatter) budget.jettys = 2U;
+    }
     if (get && executor == Executor::Aicpu && algorithm == GetAlgorithm::Gather && !(selected && selected->jettys))
-      budget.jettys = 1;
+      budget.jettys = kDefaultAicpuGatherDataJettys;
     return budget;
   }
   void ValidateProviderResources(Transport t, Executor e, GetAlgorithm algorithm, bool get,
                                  const ExecutionResources& budget) const {
-    const ExecutionResources* explicit_resources = nullptr;
-    if (get) {
-      for (const auto& entry : options.get_resources)
-        if (entry.first == GetExecutionConfig{t, e, algorithm}) explicit_resources = &entry.second;
-    } else {
-      for (const auto& entry : options.put_resources)
-        if (entry.first == PutExecutionConfig{t, e}) explicit_resources = &entry.second;
-    }
-    if (explicit_resources) {
+    if (const auto* explicit_resources = ConfiguredResources(t, e, algorithm, get)) {
       const auto& r = *explicit_resources;
+      const bool aiv_gather_scatter = get && t == Transport::Urma && e == Executor::Aiv &&
+          algorithm != GetAlgorithm::Direct;
+      if (r.gather_sgl_size && !(aiv_gather_scatter && algorithm == GetAlgorithm::Gather))
+        throw std::invalid_argument("gather_sgl_size requires URMA AIV Gather Get");
+      if (r.trusted_get_inputs && !aiv_gather_scatter)
+        throw std::invalid_argument("trusted_get_inputs requires URMA AIV Gather or Scatter Get");
+      if (r.jettys && aiv_gather_scatter && algorithm == GetAlgorithm::Gather)
+        throw std::invalid_argument("AIV Gather uses one control and one data Jetty per core");
       if (r.jettys && (t != Transport::Urma || (e != Executor::Aiv && !(get && algorithm == GetAlgorithm::Gather))))
         throw std::invalid_argument("Jetty budget requires URMA AIV or AICPU Gather");
-      if (r.max_inflight_total && (!get || e != Executor::Aiv || t != Transport::Urma))
-        throw std::invalid_argument("in-flight limit is configurable only for URMA AIV Get");
+      if (r.max_inflight_total && (!get || e != Executor::Aiv || t != Transport::Urma ||
+                                    algorithm != GetAlgorithm::Direct))
+        throw std::invalid_argument("in-flight limit is configurable only for URMA AIV Direct Get");
       if (r.cpu_threads && (!get || algorithm != GetAlgorithm::Gather || e != Executor::Aicpu))
         throw std::invalid_argument("CPU thread budget requires AICPU Gather");
       if (!r.kernel_path.empty() && e == Executor::Aicpu)
@@ -209,7 +224,8 @@ struct NpuRuntime::Impl {
       throw std::invalid_argument("gather_read_wave_wrs must be in [1, 4096]");
     if (budget.gather_address_groups_per_post && !*budget.gather_address_groups_per_post)
       throw std::invalid_argument("gather_address_groups_per_post must be a positive integer");
-    if (!budget.cores || budget.cores > (e == Executor::Aicpu ? 8U : 48U) ||
+    const bool aicpu_scatter = get && IsAicpuScatterGet({t, e, algorithm});
+    if (!budget.cores || (!aicpu_scatter && budget.cores > (e == Executor::Aicpu ? 8U : 48U)) ||
         !budget.request_capacity ||
         (budget.request_capacity > 65536U &&
          !(get && IsWindowedGet({t, e, algorithm}))) || budget.cpu_threads > 64U ||
@@ -217,6 +233,12 @@ struct NpuRuntime::Impl {
          (!budget.jettys || budget.jettys > (get ? 64U : 2U) ||
           (get && *budget.max_inflight_total && *budget.max_inflight_total < 2U * budget.cores))))
       throw std::invalid_argument("invalid execution resource budget");
+    if (get && t == Transport::Urma && e == Executor::Aiv && algorithm != GetAlgorithm::Direct &&
+        (budget.cores > 8U || options.npu_eids.size() > 1 ||
+         GatherStagingBytes(options.batch_get_token_bytes) > UINT32_MAX ||
+         (algorithm == GetAlgorithm::Gather && budget.gather_sgl_size &&
+          (!*budget.gather_sgl_size || *budget.gather_sgl_size > 6))))
+      throw std::invalid_argument("invalid AIV Gather/Scatter resource budget");
     if (e != Executor::Aicpu) {
       if (budget.kernel_path.empty())
         throw std::invalid_argument("selected AIV provider requires its kernel path");
@@ -304,13 +326,14 @@ struct NpuRuntime::Impl {
     std::uint32_t physical_device;
     if (!detail::ResolvePhysicalDeviceId(options.device_id, &physical_device))
       throw std::invalid_argument("cannot resolve physical NPU from device " + std::to_string(options.device_id));
-    const bool automatic_cpu = !table.device_fixed && options.peer_ub_device.empty();
+    const auto& cpu_device = options.peer_ub_device;
+    const bool automatic_cpu = !table.device_fixed && cpu_device.empty();
     detail::PairEids pair;
     if (table.local && (options.npu_eids.empty() || automatic_cpu))
       pair = detail::ReadDevicePair(physical_device);
     status = detail::SelectNpuEids(physical_device, options.npu_eids, pair, &local_eids);
     if (!status.ok()) throw std::invalid_argument(status.message());
-    status = peer_link->SelectCpuFes(table, options.peer_ub_device, pair.cpu,
+    status = peer_link->SelectCpuFes(table, cpu_device, pair.cpu,
                                      local_eids.size() > 1, &cpu_fes);
     if (!status.ok()) throw std::invalid_argument(status.message());
     const auto& cpu = cpu_fes.primary;
@@ -361,6 +384,17 @@ struct NpuRuntime::Impl {
         c.batch_get_kernel_object_path = budget.kernel_path;
       } else {
         c.batch_put_kernel_object_path = budget.kernel_path;
+      }
+      if (get && algorithm != GetAlgorithm::Direct) {
+        c.aiv_gather_sgl_size = budget.gather_sgl_size.value_or(6U);
+        if (algorithm == GetAlgorithm::Scatter) {
+          // The execution session requires a positive Jetty budget. The Scatter
+          // payload pool uses zero to select its environment override or shared default.
+          const auto* configured = ConfiguredResources(transport, executor, algorithm, get);
+          if (configured) c.aiv_scatter_jettys_per_core = configured->jettys;
+        }
+        c.batch_get_token_bytes = options.batch_get_token_bytes;
+        return CreateGatherScatterBatchGet(algorithm, std::move(c));
       }
       c.enable_get = get;
       if (get) c.batch_put_kernel_object_path.clear();
@@ -727,6 +761,28 @@ bool NpuRuntime::pending_raw_addr() const {
 #else
   return false;
 #endif
+}
+
+Status NpuRuntime::SetScatterProfiling(bool enabled) {
+  return SetBatchGetKernelProfiling(enabled, false,
+      GetExecutionConfig{Transport::Urma, Executor::Aiv, GetAlgorithm::Scatter});
+}
+
+Status NpuRuntime::CopyScatterProfiles(std::vector<ScatterBatchGetCoreProfile>* out, std::uint64_t graph_lease) const {
+  if (!ddr_initialized()) return Status::NotInitialized("initialize DDR before Scatter profiling");
+  return impl_->dispatcher->CopyGetProfileDetails({Transport::Urma, Executor::Aiv, GetAlgorithm::Scatter}, true,
+      [out](const AccessOperator& op) { return op.CopyScatterProfiles(out); }, graph_lease);
+}
+
+Status NpuRuntime::SetGatherBatchGetProfiling(bool enabled) {
+  return SetBatchGetKernelProfiling(enabled, false,
+      GetExecutionConfig{Transport::Urma, Executor::Aiv, GetAlgorithm::Gather});
+}
+
+Status NpuRuntime::CopyGatherBatchGetProfile(GatherBatchGetProfile* out) const {
+  if (!ddr_initialized()) return Status::NotInitialized("initialize DDR before Gather profiling");
+  return impl_->dispatcher->CopyGetProfileDetails({Transport::Urma, Executor::Aiv, GetAlgorithm::Gather}, false,
+      [out](const AccessOperator& op) { return op.CopyGatherBatchGetProfile(out); });
 }
 
 Status NpuRuntime::AcceptLink(const LinkTarget&) {

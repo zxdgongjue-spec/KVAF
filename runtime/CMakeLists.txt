@@ -114,6 +114,8 @@ if(KVAF_ENABLE_AIV_BATCH_GET OR KVAF_ENABLE_AICPU_URMA OR KVAF_ENABLE_CPU_OFFLOA
     PUBLIC kvaf_runtime
     PRIVATE kvaf_peer_link ascendcl ${CMAKE_DL_LIBS})
   if(KVAF_ENABLE_AIV_BATCH_GET)
+    target_include_directories(kvaf_npu_runtime PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/../access_operator/providers/urma_aiv")
     target_link_libraries(kvaf_npu_runtime PRIVATE kvaf_default_access_operator
       kvaf_ubmem_operator kvaf_execute_batch_get_host)
     target_compile_definitions(kvaf_npu_runtime PRIVATE KVAF_ENABLE_AIV_BATCH_GET=1)
@@ -158,12 +160,23 @@ if(KVAF_BUILD_REMOTE_CPU_SERVICE)
     target_compile_options(kvaf_cpu_gather_executor PRIVATE "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>")
     target_sources(kvaf_cpu_runtime PRIVATE src/cpu_pull_urma.cc cpu_service/backends/urma_cpu_backend.cc cpu_service/urma/cpu_urma_discovery.cc
       cpu_service/urma/cpu_numa_scope.cc
-      cpu_service/push/cpu_push_get_transport.cc cpu_service/push/cpu_push_get_worker.cc)
+      cpu_service/push/cpu_push_get_transport.cc cpu_service/push/cpu_push_get_worker.cc
+      cpu_service/push/aiv_cpu_push_get_transport.cc cpu_service/push/aiv_cpu_push_get_worker.cc
+      cpu_service/push/cpu_push_gather_executor.cc)
     target_link_libraries(kvaf_cpu_runtime PRIVATE Threads::Threads OpenMP::OpenMP_CXX kvaf_cpu_gather_executor)
     target_compile_options(kvaf_cpu_runtime PRIVATE "$<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2;-g>")
     target_include_directories(kvaf_cpu_runtime PRIVATE "${KVAF_URMA_INCLUDE_DIR}")
     target_link_libraries(kvaf_cpu_runtime PRIVATE "${KVAF_URMA_LIBRARY}" ${CMAKE_DL_LIBS})
     target_compile_definitions(kvaf_cpu_runtime PRIVATE KVAF_CPU_HAS_URMA=1)
+    if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      add_executable(kvaf_aiv_cpu_push_worker_test
+        ../tests/aiv_cpu_push_worker_test.cc cpu_service/push/aiv_cpu_push_get_worker.cc)
+      target_include_directories(kvaf_aiv_cpu_push_worker_test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/include" "${KVAF_URMA_INCLUDE_DIR}")
+      target_link_libraries(kvaf_aiv_cpu_push_worker_test PRIVATE
+        kvaf_access_operator Threads::Threads "${KVAF_URMA_LIBRARY}")
+      add_test(NAME kvaf_aiv_cpu_push_worker_test COMMAND kvaf_aiv_cpu_push_worker_test)
+    endif()
   endif()
 endif()
 if(KVAF_BUILD_REMOTE_CPU_SERVICE)

@@ -75,6 +75,7 @@ class AclGraph final {
     ThrowIfAclError(
         aclmdlRICaptureBegin(stream_, ACL_MODEL_RI_CAPTURE_MODE_RELAXED),
         "aclmdlRICaptureBegin");
+    stream_owner_ = stream;
     capturing_ = true;
   }
 
@@ -88,10 +89,12 @@ class AclGraph final {
     capturing_ = false;
     if (error != ACL_SUCCESS) {
       stream_ = nullptr;
+      stream_owner_ = py::none();
       ThrowIfAclError(error, "aclmdlRICaptureEnd");
     }
     if (captured_graph == nullptr) {
       stream_ = nullptr;
+      stream_owner_ = py::none();
       throw std::runtime_error("aclmdlRICaptureEnd returned a null graph");
     }
     graph_ = captured_graph;
@@ -99,42 +102,54 @@ class AclGraph final {
 
   void Replay(const py::object& stream) const {
     Use use(in_use_);
-    const aclrtStream replay_stream = ReplayStream(stream);
-    ThrowIfAclError(aclmdlRIExecuteAsync(graph_, replay_stream),
+    RequireReplayable();
+    // The no-argument path uses the native capture stream directly. The caller
+    // submits/fences input producers before replay; no torch task-queue getter
+    // or Python stream conversion is needed here.
+    if (!stream.is_none() && acl_python::StreamFromPython(stream) != stream_) {
+      throw py::value_error(
+          "ACLGraph replay must use the same ACL stream as capture");
+    }
+    ThrowIfAclError(aclmdlRIExecuteAsync(graph_, stream_),
                     "aclmdlRIExecuteAsync");
   }
 
-  float ReplayTimed(const py::object& stream) {
+  float ReplayTimed() {
     Use use(in_use_);
-    const aclrtStream replay_stream = ReplayStream(stream);
-    if (!start_event_)
-      ThrowIfAclError(aclrtCreateEventWithFlag(&start_event_, ACL_EVENT_TIME_LINE),
-                      "aclrtCreateEventWithFlag start");
-    if (!end_event_)
-      ThrowIfAclError(aclrtCreateEventWithFlag(&end_event_, ACL_EVENT_TIME_LINE),
-                      "aclrtCreateEventWithFlag end");
-    ThrowIfAclError(aclrtRecordEvent(start_event_, replay_stream), "aclrtRecordEvent start");
-    ThrowIfAclError(aclmdlRIExecuteAsync(graph_, replay_stream), "aclmdlRIExecuteAsync");
-    ThrowIfAclError(aclrtRecordEvent(end_event_, replay_stream), "aclrtRecordEvent end");
-    float milliseconds = 0;
+    RequireReplayable();
+    if (start_event_ == nullptr) {
+      ThrowIfAclError(
+          aclrtCreateEventWithFlag(&start_event_, ACL_EVENT_TIME_LINE),
+          "aclrtCreateEventWithFlag start");
+    }
+    if (end_event_ == nullptr) {
+      ThrowIfAclError(
+          aclrtCreateEventWithFlag(&end_event_, ACL_EVENT_TIME_LINE),
+          "aclrtCreateEventWithFlag end");
+    }
+    timed_pending_ = true;
+    ThrowIfAclError(aclrtRecordEvent(start_event_, stream_), "aclrtRecordEvent start");
+    ThrowIfAclError(aclmdlRIExecuteAsync(graph_, stream_), "aclmdlRIExecuteAsync");
+    ThrowIfAclError(aclrtRecordEvent(end_event_, stream_), "aclrtRecordEvent end");
     {
       py::gil_scoped_release release;
       ThrowIfAclError(aclrtSynchronizeEvent(end_event_), "aclrtSynchronizeEvent");
-      ThrowIfAclError(aclrtEventElapsedTime(&milliseconds, start_event_, end_event_),
-                      "aclrtEventElapsedTime");
     }
+    timed_pending_ = false;
+    float milliseconds = 0;
+    ThrowIfAclError(aclrtEventElapsedTime(&milliseconds, start_event_, end_event_),
+                    "aclrtEventElapsedTime");
     return milliseconds;
   }
 
-  void Synchronize(const py::object& stream) const {
+  void Synchronize(const py::object& stream) {
     Use use(in_use_);
-    const aclrtStream target_stream = acl_python::StreamFromPython(stream);
-    if (capturing_ || graph_ == nullptr || target_stream != stream_) {
+    if (capturing_ || graph_ == nullptr ||
+        (!stream.is_none() && acl_python::StreamFromPython(stream) != stream_)) {
       throw py::value_error(
           "ACLGraph synchronize requires a completed graph and its capture stream");
     }
-    ThrowIfAclError(aclrtSynchronizeStream(target_stream),
-                    "aclrtSynchronizeStream");
+    SynchronizeStream();
   }
 
   void CopyHostToDeviceAsync(std::uint64_t destination,
@@ -178,12 +193,16 @@ class AclGraph final {
       throw py::value_error(
           "ACLGraph capture is active; call capture_end before reset");
     }
-    ThrowIfAclError(DestroyTimingEvents(), "aclrtDestroyEvent");
     if (graph_ != nullptr) {
-      const aclError error = aclmdlRIDestroy(graph_);
+      if (timed_pending_) {
+        SynchronizeStream();
+      }
+      DestroyTimingEvent(start_event_);
+      DestroyTimingEvent(end_event_);
+      ThrowIfAclError(aclmdlRIDestroy(graph_), "aclmdlRIDestroy");
       graph_ = nullptr;
       stream_ = nullptr;
-      ThrowIfAclError(error, "aclmdlRIDestroy");
+      stream_owner_ = py::none();
     }
   }
 
@@ -191,34 +210,54 @@ class AclGraph final {
   bool Ready() const { return graph_ != nullptr; }
 
  private:
-  // Timed replay releases the GIL while waiting; prevent concurrent graph reuse.
-  struct Use {
-    explicit Use(bool& active) : active_(active) {
-      if (active_) throw py::value_error("ACLGraph is already in use");
-      active_ = true;
+  class Use {
+   public:
+    explicit Use(bool& in_use) : in_use_(in_use) {
+      if (in_use_) {
+        throw py::value_error("ACLGraph is in use by another call");
+      }
+      in_use_ = true;
     }
-    ~Use() { active_ = false; }
-    bool& active_;
+    ~Use() { in_use_ = false; }
+
+    Use(const Use&) = delete;
+    Use& operator=(const Use&) = delete;
+
+   private:
+    bool& in_use_;
   };
 
-  aclrtStream ReplayStream(const py::object& stream) const {
-    if (capturing_ || graph_ == nullptr)
+  void RequireReplayable() const {
+    if (capturing_ || graph_ == nullptr) {
       throw py::value_error("ACLGraph has no completed capture to replay");
-    const aclrtStream target = acl_python::StreamFromPython(stream);
-    if (target != stream_)
-      throw py::value_error("ACLGraph replay must use the same ACL stream as capture");
-    return target;
+    }
+    if (timed_pending_) {
+      throw py::value_error("ACLGraph timed replay is unfinished; call synchronize first");
+    }
   }
 
-  aclError DestroyTimingEvents() {
-    const auto start = start_event_ ? aclrtDestroyEvent(start_event_) : ACL_SUCCESS;
-    const auto end = end_event_ ? aclrtDestroyEvent(end_event_) : ACL_SUCCESS;
-    start_event_ = end_event_ = nullptr;
-    return start != ACL_SUCCESS ? start : end;
+  void SynchronizeStream() {
+    ThrowIfAclError(aclrtSynchronizeStream(stream_), "aclrtSynchronizeStream");
+    timed_pending_ = false;
+  }
+
+  static void DestroyTimingEvent(aclrtEvent& event) {
+    if (event != nullptr) {
+      ThrowIfAclError(aclrtDestroyEvent(event), "aclrtDestroyEvent");
+      event = nullptr;
+    }
   }
 
   void ResetNoThrow() {
-    (void)DestroyTimingEvents();
+    if (timed_pending_) {
+      (void)aclrtSynchronizeStream(stream_);
+    }
+    if (start_event_ != nullptr) {
+      (void)aclrtDestroyEvent(start_event_);
+    }
+    if (end_event_ != nullptr) {
+      (void)aclrtDestroyEvent(end_event_);
+    }
     if (capturing_) {
       aclmdlRI ignored_graph = nullptr;
       (void)aclmdlRICaptureEnd(stream_, &ignored_graph);
@@ -236,9 +275,12 @@ class AclGraph final {
 
   aclmdlRI graph_{nullptr};
   aclrtStream stream_{nullptr};
-  aclrtEvent start_event_{nullptr}, end_event_{nullptr};
-  mutable bool in_use_{false};
+  aclrtEvent start_event_{nullptr};
+  aclrtEvent end_event_{nullptr};
+  py::object stream_owner_{py::none()};
   bool capturing_{false};
+  bool timed_pending_{false};
+  mutable bool in_use_{false};
 };
 
 }  // namespace
@@ -250,12 +292,15 @@ void BindAclGraph(py::module_& module) {
            "Begin raw ACL Runtime Graph capture on a caller-owned ACL stream.")
       .def("capture_end", &AclGraph::CaptureEnd,
            "Finish capture and retain the resulting ACL graph.")
-      .def("replay", &AclGraph::Replay, py::arg("stream"),
-           "Submit the captured ACL graph to its capture stream.")
-      .def("replay_timed", &AclGraph::ReplayTimed, py::arg("stream"),
-           "Record/replay/record/wait in one native call; return Event elapsed milliseconds.")
-      .def("synchronize", &AclGraph::Synchronize, py::arg("stream"),
-           "Wait for graph work on its capture stream.")
+      .def("replay", &AclGraph::Replay, py::arg("stream") = py::none(),
+           "Submit through aclmdlRIExecuteAsync. Omitting stream uses the retained native "
+           "capture stream; the caller must submit/fence input producers before replay. "
+           "Passing stream preserves the torch stream getter fence and identity check.")
+      .def("replay_timed", &AclGraph::ReplayTimed,
+           "Replay on the native capture stream and return device event elapsed milliseconds. "
+           "The caller must submit/fence input producers before replay.")
+      .def("synchronize", &AclGraph::Synchronize, py::arg("stream") = py::none(),
+           "Wait through aclrtSynchronizeStream on the native capture stream.")
       .def("copy_host_to_device_async", &AclGraph::CopyHostToDeviceAsync,
            py::arg("destination"), py::arg("destination_bytes"),
            py::arg("source"), py::arg("stream"),

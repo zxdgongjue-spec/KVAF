@@ -104,13 +104,21 @@ class PeerLink : public std::enable_shared_from_this<PeerLink> {
   Status PrepareGatherWindow(uint64_t region_base, uint64_t budget, uint32_t token_bytes,
                              uint32_t workers, PeerRegion* workspace, uint32_t* capacity);
   Status EnableDirectGather(uint64_t region_base) const;
-  Status EnableGatherLanes(uint64_t region_base, uint64_t control_address, uint32_t lanes) const;
+  Status EnableGatherLanes(uint64_t region_base, uint64_t control_address, uint32_t lanes,
+                           bool aiv = false) const;
   Status EnableGatherLanesWithCapabilities(uint64_t region_base, uint64_t control_address,
-                                           uint32_t lanes, uint32_t& capabilities) const;
-  Status OpenCpuPushGet(uint64_t region_base, OpenCpuPushGetRequest request,
-                        OpenCpuPushGetResponse* response) const;
+                                           uint32_t lanes, uint32_t& capabilities, bool aiv = false) const;
+  Status StopGatherLanes(uint64_t region_base) const;
+  Status OpenCpuPushMailbox(uint64_t region_base, OpenCpuPushMailboxRequest request,
+                            OpenCpuPushMailboxResponse* response, PeerRegion* mailbox);
   Status StartCpuPushGet(uint64_t region_base) const;
-  Status StopCpuPushGet(uint64_t region_base) const;
+  Status StopCpuPushGet(uint64_t region_base, uint64_t mailbox_base);
+  Status OpenAivCpuPushGet(uint64_t region_base, OpenAivCpuPushGetRequest request,
+                          OpenAivCpuPushGetResponse* response) const;
+  Status OpenAivCpuPushGet(uint64_t region_base, OpenAivCpuPushJettyRequest request,
+                          OpenAivCpuPushJettyResponse* response, bool cpu_gather = false) const;
+  Status StartAivCpuPushGet(uint64_t region_base) const;
+  Status StopAivCpuPushGet(uint64_t region_base) const;
   virtual Status CreateChannel(
       uint64_t region_base, const uint8_t local_qp_key[kQpKeyBytes],
       uint32_t local_qp_key_bytes, const uint8_t local_eid[kEidBytes],

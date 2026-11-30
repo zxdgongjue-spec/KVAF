@@ -11,7 +11,7 @@ struct UmdkAccessOperatorConfig {
   std::string batch_get_mode{"gather_read"};
   std::array<std::uint8_t, 16> local_eid{};
   bool enable_get{true};
-  std::uint32_t data_jettys{1};
+  std::uint32_t data_jettys{kDefaultAicpuGatherDataJettys};
   std::vector<std::uint32_t> gather_candidates;
   GatherChunkConfig chunks{};
   std::uint64_t gather_ddr_bytes{0}, scatter_hbm_bytes{0};

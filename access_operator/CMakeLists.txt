@@ -57,6 +57,10 @@ endif()
 
 if(KVAF_ENABLE_AIV_BATCH_GET OR KVAF_ENABLE_NPU_PULL)
   add_subdirectory(algorithms/get/direct)
+  add_subdirectory(algorithms/get/common/aiv)
+  target_sources(kvaf_execute_batch_get_host PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/providers/urma_aiv/gather_resources.cc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/providers/urma_aiv/scatter_resources.cc")
 endif()
 if(KVAF_ENABLE_NPU_PULL)
   add_subdirectory(algorithms/get/raw_addr/urma_aiv)
@@ -70,6 +74,7 @@ if(KVAF_ENABLE_AIV_BATCH_GET)
   add_library(kvaf_default_access_operator
     providers/urma_aiv/access_operator.cc
     providers/urma_aiv/execution_resources.cc
+    providers/urma_aiv/gather_scatter_batch_get.cc
   )
 
   target_include_directories(kvaf_default_access_operator
@@ -77,6 +82,9 @@ if(KVAF_ENABLE_AIV_BATCH_GET)
       ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/get/direct/urma_aiv/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/get/common/aiv/host
+      ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/get/gather/urma_aiv/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/algorithms/get/scatter/urma_aiv/include
       ${ASCEND_CANN_PACKAGE_PATH}/include
   )
 

@@ -16,7 +16,7 @@
 | 能力 | 当前实现 |
 |---|---|
 | Put | URMA AIV、URMA AICPU、UBMEM AIV；同步调用及元数据事务 |
-| Get | URMA AIV Direct、UBMEM AIV Direct、URMA AICPU Gather、URMA AICPU Scatter |
+| Get | URMA AIV Direct、UBMEM AIV Direct、URMA AICPU Gather、URMA AICPU Scatter。AIV Gather/Scatter 代码已接入，待真机验收 |
 | 执行配置 | 默认配置、逐次完整配置替换、按构建支持自动可用、首次使用校验资源预算 |
 | 资源复用 | 按 Runtime / Region / 执行配置延迟建立 provider；Put/Get 执行状态按配置驻留 |
 | 输出绑定 | URMA AIV Direct、AICPU Gather 显式保留输出注册，每个 Get 实例各一个 |
@@ -27,9 +27,19 @@
 | 恢复 | 资源重建、幂等控制协议、原次 Put 完成查询及事务恢复、失败保留资源以供重试 |
 | 诊断 | Get/Put Host 分段计时、四种 Get kernel profile、AICPU 显式结果检查 |
 
-普通访问组合为 3 种 Put × 4 种 Get。AIV Gather/Scatter 仍只预留配置和 provider 接口，
-首次请求时明确报 provider 不可用；独立 CPU Pull/HBM Pull 模块按约定暂不接入。
-图内混合算法不在本轮验收范围；Put 不进入图，也不支持跨 stream 并发回放。
+新增 AIV 路径使用 `GetExecutionConfig("urma", "aiv", "gather")` 或
+`GetExecutionConfig("urma", "aiv", "scatter")`，由 `default_get` 或单次 `execution` 选择。
+`get_resources` 为 Gather 配置 `gather_sgl_size`，范围 1–6，默认 6。
+Scatter 可用 `jettys` 指定每核 payload Jetty 数，总数上限为 32。省略时读取现有环境变量，
+均未指定时沿用 4 条共享 Jetty。两条路径均可按配置显式启用 `trusted_get_inputs`。
+Put 配置和资源分别由 `default_put`、`put_resources` 决定。
+
+| 新增路径 | Eager、容量与注册 | 图与恢复 |
+|---|---|---|
+| AIV Gather | 单 EID、1–8 核，每 lane 在一次 launch 内独立分窗，输出按 transport 注册，无显式 output lease | 多图、多节点与 eager 在同一 stream 串行，节点独立状态。Gather 图禁用 kernel profiling 和探针 |
+| AIV Scatter | 单 EID、1–8 核，每 65536 条分窗，SGL Push 和 Gather→Push 均复用 owner 的 HBM staging，无显式 output lease | 多图、多节点与 eager 在同一 stream 串行，可在多次 replay 后按租约检查最近完成结果及 profile |
+
+图存续期间，同一实例的各图和普通 Get 使用同一个 stream 串行执行，共用传输和工作区。
 
 所有请求统一通过 Dispatcher 按本次配置或默认配置选择驻留实例，不会每次重新创建
 通信资源。旧构造参数与执行模式开关已移除；初始化只建立缓存与元数据，首次使用
@@ -60,9 +70,9 @@ access_operator/
                                   传输会话、动态库、注册/导入、映射
   algorithms/
     get/direct/{urma_aiv,ubmem_aiv,common}/
-    get/gather/urma_aicpu/
-    get/scatter/urma_aicpu/
-    get/common/aicpu/
+    get/gather/{urma_aiv,urma_aicpu}/
+    get/scatter/{urma_aiv,urma_aicpu}/
+    get/common/{aiv,aicpu}/
     put/{urma_aiv,urma_aicpu,ubmem_aiv,common}/
                                   算法 Host 提交、kernel、ABI 与构建入口
 ```
@@ -304,7 +314,7 @@ runtime = kvaf.NpuRuntime(
 | `transport` | `transport_mode` 规定池的传输范围，各次配置选择具体 transport |
 | 全局核数、Jetty、in-flight 和 Get/Put kernel 路径 | 放入对应配置的 `ExecutionResources`，分别列入 `put_resources/get_resources` |
 | `enabled_put_configs/enabled_get_configs` | 无需填写，按构建能力和 transport 模式选择；首次准备时检查具体资源 |
-| `adaptive_ub_*` | 不再启动测速选路；需要固定路由时使用 `npu_eids/peer_ub_device` |
+| `adaptive_ub_*` | 已移除。首次使用按拓扑选路，可用 `npu_eids/peer_ub_device` 固定路由。 |
 
 以下片段使用已创建的 NPU Tensor、stream 和缓存内容。当前构建支持的算法自动可用，
 无需 enabled 列表；默认值只决定未传 execution 时选哪个算法，资源配置在首次使用时检查：
@@ -651,7 +661,7 @@ print("KVAF_EAGER_EXAMPLE_PASS")
 
 ## Get 图模式
 
-四种 Get 推荐通过 `runtime.graph_resources()` 自动管理一张模型图的 Get 节点。用户不需要
+原有四种 Get 推荐通过 `runtime.graph_resources()` 自动管理一张模型图的 Get 节点。用户不需要
 逐层写准备清单或向模型 forward 传入 lease；普通 `batch_get` 在准备/捕获 scope 内自动路由。
 
 ### 两个 Get 与其他算子一起捕获的完整示例
@@ -822,14 +832,15 @@ Python scope 在同一 Runtime 上不可嵌套，也不能跨线程进入/退出
 声明预算不能代替实际预热；已有图固定工作区后，再要求更大容量可能返回 Busy。
 构建图的容量顺序和模型 dummy 输入应由框架统一管理。
 
-同一 Runtime 的不同图可以有不同 stream，但当前不自动保护共享队列/工作区免于重叠。
+同一 Runtime 的不同图可以有不同 stream。AIV Gather/Scatter 同一实例的各图及 eager
+在图租约存续期间使用同一个 stream。其他路径由调用方保护共享队列/工作区免于重叠。
 可以先等待前一 stream 完成再切换；已有事件依赖也可用于建立等价的执行顺序。
 仅在 Host 上先后调用两张图的异步 replay 不代表设备上已串行。
 
 ### 诊断与失败处理
 
 正常回放只提交图和建立消费依赖。需要按节点检查时，在 capture 外、完成后使用
-`runtime.check_batch_get_status(stream, graph_lease=resources.leases[i])`（AICPU）。
+`runtime.check_batch_get_status(stream, graph_lease=resources.leases[i])`（AICPU 和 AIV Gather/Scatter）。
 profiling 则在 prepare 前对该配置 start，完成后调用
 `runtime.batch_get_kernel_profile(graph_lease=resources.leases[i])`；结束该配置全部图后 stop。
 `batch_get(profile=True)` 是 AICPU 同步调用的 Host 分段接口，不能放入 capture，也不等于
@@ -853,7 +864,7 @@ capture 检查调用配置、输出 storage/地址/大小、请求容量和节�
 索引、offset、miss_count、output_indices 的内容可变，存储地址必须保持有效。
 Python 对输出及 storage 的保活不允许调用方 resize/set_ 或回收其底层 allocation。
 
-一个图固定一个 stream，不同图可以使用不同 stream。外部原生 `graph.replay()` 保留，
+一个图固定一个 stream。不同图的 stream 规则见上文。外部原生 `graph.replay()` 保留，
 KVAF 不代理 replay、不自动记录 event 或维护跨 stream 依赖。应用负责在共享队列/工作区上
 串行执行图与普通 Get，例如先 `stream.synchronize()` 再切换到另一条 stream。图存活期间
 普通 Get/Drain 可以工作，使用自己的状态；预热只能使用已固定容量，不能扩容图依赖。
@@ -872,7 +883,7 @@ profiling 切换和 recover 的阻塞按算法实例判断；关闭 Runtime 前�
 
 AICPU Gather/Scatter 用设备侧 ticket 推进每次 replay 的通信序号。正常结束检查该节点
 最后一次 replay 状态；未 replay 的图可能报未完成，可明确 `discard_result=True` 取消。
-同步或注销失败保留租约。共享 AICPU 会话失败后，先停止回放并销毁引用该算法实例的所有图，
+同步或注销失败保留租约。AICPU 或 AIV Gather/Scatter 的共享会话失败后，先停止回放并销毁引用该算法实例的所有图，
 再逐个调用 `end_get_graph(lease, stream, discard_result=True)`。同实例尚有租约未进入
 丢弃流程时返回 Busy 并保留资源；最后一个租约关闭会话后，重试先前收到 Busy 的租约。
 结束全部图租约后调用 `recover(cfg)`，不能直接复用可能损坏的队列。discard 不跳过 DMA
@@ -890,6 +901,8 @@ URMA AIV 和 UBMEM 的结果处理差异见下表。
 | UBMEM Direct | 同步/异步 eager 和 capture 均不逐次清零 | 等待完成并清理请求，不回读或检查 Get 状态报告；ACL 提交/同步失败仍返回错误 | 同步并回读检查；discard 跳结果检查但不跳同步 |
 | AICPU Gather | 依赖设备 ticket/序号及报告；准备阶段初始化工作区 | 同步排入状态 D2H 并完成检查；异步 submit 不回拷，Drain 才执行 | 检查最新 replay 的完成和序号 |
 | AICPU Scatter | 依赖设备 ticket/序号及报告；准备阶段初始化工作区 | 同步执行 Drain；异步 submit 不回拷，Drain 才执行 | 检查最新 replay 的 worker 状态和序号 |
+| AIV Gather | 每节点准备时清零，回放按节点计数 | 图存续期间的 eager 在 Drain 检查自己的状态 | 同步检查本节点最近一次回放 |
+| AIV Scatter | 每节点准备时清零，回放按节点计数 | Drain 检查 eager 状态 | 同步检查本节点最近一次回放，Scatter profile 可用 `scatter_profile(graph_lease=lease)` 读取 |
 
 UBMEM Put 继续保留状态初始化和覆盖行数检查；Get 不提供逐次初始化哨兵检测，
 而依赖 kernel 覆盖报告。AIV/UBMEM 的显式 profile 快照在执行完成后读取并校验设备报告；
@@ -934,9 +947,9 @@ CPU 服务进程。库名和 `build-npu/bin` 产物位置保留；AICPU 构建�
 |---|---|
 | AIV Get / Put | `KvafExecuteBatchGetAivKernelV3` / `KvafExecuteBatchPutAivKernelV2` |
 | AICPU Control | 新 Host 要求 `KvafAicpuUmdkControlSessionsV5`，支持 QueueProfile |
-| AICPU Gather / Scatter | `KvafAicpuGatherReadExecutionV5` / `KvafAicpuCpuPushScatterExecutionV4` |
+| AICPU Gather / Scatter | `KvafAicpuGatherReadExecutionV5` / `KvafAicpuCpuPushScatterExecutionV6` |
 | Control 兼容入口 | 旧 Control/V3/V4 保留原 Gather 队列布局；新 Host 不静默降级 |
-| CPU 服务 | 请求级能力协商拒绝不兼容服务；`--gather-affinity` 已移除，使用当前线程调度参数 |
+| CPU 服务 | 请求级能力协商拒绝不兼容服务。`--gather-affinity` 控制 AIV Gather Read 与 AIV Gather→Push 的内部绑核 |
 
 QueueProfile 使用原结构的 4 字节 padding，不改变其余字段偏移或 Put ABI；不能据此
 混装旧设备包，因为新 Host 依赖 V5 能力。控制协议的兼容性也不替代全部组件一起更新。

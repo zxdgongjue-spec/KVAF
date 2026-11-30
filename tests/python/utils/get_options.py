@@ -7,9 +7,13 @@ import sys
 from .npu_eids import parse_npu_eids
 
 
-BACKENDS = ("aiv", "ubmem", "gather_read", "cpu_push_scatter")
-DEFAULT_PARALLELISM = {"aiv": None, "ubmem": 16, "gather_read": 6, "cpu_push_scatter": 6}
+AIV_SEQUENTIAL_BACKENDS = ("aiv_gather", "aiv_scatter")
+BACKENDS = ("aiv", "ubmem", "gather_read", "cpu_push_scatter", *AIV_SEQUENTIAL_BACKENDS)
+DEFAULT_PARALLELISM = {"aiv": None, "ubmem": 16, "gather_read": 6, "cpu_push_scatter": 6,
+                       "aiv_gather": None, "aiv_scatter": None}
+DEFAULT_GATHER_DATA_JETTYS = 1
 MAX_JETTYS_PER_CORE = 64
+MAX_SCATTER_JETTYS = 32
 MAX_INT32 = (1 << 31) - 1
 MAX_UINT64 = (1 << 64) - 1
 
@@ -123,15 +127,21 @@ def add_backend_arguments(parser, *, sweep=False):
     if sweep:
         count_options["nargs"] = "+"
     group.add_argument("--aiv-cores", **count_options,
-                       help="AIV cores per device (1..48; defaults: local URMA 2, remote URMA 4, ubmem 16)")
+                       help="AIV cores per device (Direct 1..48, Gather/Scatter 0..8; "
+                            "defaults: local URMA 2, remote URMA 4, ubmem 16)")
     group.add_argument("--aicpu-workers", **count_options,
-                       help="AICPU workers per device; gather_read/cpu_push_scatter only (1..8, default: 6)")
+                       help="AICPU workers per device (default: 6); Gather 1..8, Scatter up to device AICPU core count")
     # Preserve old commands while keeping distinct hardware concepts in help.
     group.add_argument("--workers", dest="compat_workers", **count_options, help=argparse.SUPPRESS)
     group.add_argument("--jettys-per-core", type=int, default=None,
-                       help="Jettys per AIV core; aiv only (1..64; defaults: local 2, remote 1)")
+                       help="Jettys per AIV core: aiv (1..64; local 2, remote 1) or "
+                            "aiv_scatter (1..32 total across cores; default shared pool)")
     group.add_argument("--max-inflight-total", type=int, default=None,
                        help="unconfirmed READ budget; aiv only (default: 2048; 0 uses SQ/CQ capacity)")
+    group.add_argument("--gather-sgl-size", type=int,
+                       help="AIV Gather SGL entries (1..6; runtime default 6)")
+    group.add_argument("--trusted-get-inputs", action=argparse.BooleanOptionalAction,
+                       help="use the trusted input path for aiv_gather or aiv_scatter (default off)")
     group.add_argument("--gather-ddr-bytes", type=int,
                        default=environment_int("KVAF_BATCH_GET_GATHER_DDR_BYTES", 0),
                        help="Gather extra CPU DDR budget including metadata; 0 keeps the 65536-row layout")
@@ -144,8 +154,10 @@ def add_backend_arguments(parser, *, sweep=False):
                        help="Scatter contiguous HBM budget including metadata; 0 keeps the 65536-row layout")
     group.add_argument("--npu-eids", type=parse_npu_eids,
                        default=parse_npu_eids(os.environ.get("KVAF_NPU_EIDS")),
-                       help="comma-separated NPU EIDs; AIV stripes across them, AICPU uses the first")
-    group.add_argument("--jettys-per-worker", type=int, default=1, help="data Jettys per Gather worker (1..8)")
+                       help="comma-separated NPU EIDs; AIV Direct stripes across them, "
+                            "AIV Gather/Scatter accept one, AICPU uses the first")
+    group.add_argument("--jettys-per-worker", type=int,
+                       help=f"data Jettys per Gather worker (1..8; default: {DEFAULT_GATHER_DATA_JETTYS})")
     group.add_argument("--peer-ub-device", default="", metavar="DEVICE[,DEVICE...]",
                        help="CPU UB device or ordered remote AIV/Gather Get FE list (URMA). "
                             "Automatic remote FE count: KVAF_DEFAULT_PEER_FE_COUNT (default 2).")
@@ -189,7 +201,20 @@ def resolve_backend(args, parser, *, default_backend="aiv", sweep=False):
     del args.compat_workers
     # Existing commands often passed these fixed values for every backend.
     # Keep them accepted, but reject attempts to tune an unsupported resource.
-    if args.backend != "aiv":
+    if args.backend in AIV_SEQUENTIAL_BACKENDS:
+        if args.max_inflight_total is not None:
+            parser.error("--max-inflight-total is configurable only for --backend aiv")
+        if args.backend == "aiv_gather":
+            if args.jettys_per_core not in (None, 2):
+                parser.error("--backend aiv_gather uses one control and one data Jetty per core")
+            args.jettys_per_core = None
+            if args.gather_sgl_size is None:
+                args.gather_sgl_size = environment_int("KVAF_AIV_GATHER_SGL_SIZE", None)
+        elif args.jettys_per_core is None:
+            args.jettys_per_core = environment_int("KVAF_SCATTER_JETTYS_PER_CORE", None)
+        if args.trusted_get_inputs is None:
+            args.trusted_get_inputs = environment_bool("KVAF_GATHER_TRUSTED_INPUTS")
+    elif args.backend != "aiv":
         if args.jettys_per_core not in (None, 2):
             parser.error("--jettys-per-core is configurable only for --backend aiv")
         if args.max_inflight_total not in (None, 2048):
@@ -200,6 +225,12 @@ def resolve_backend(args, parser, *, default_backend="aiv", sweep=False):
             args.jettys_per_core = environment_int("KVAF_BATCH_GET_PERF_JETTYS_PER_CORE", None)
         if args.max_inflight_total is None:
             args.max_inflight_total = environment_int("KVAF_BATCH_GET_MAX_INFLIGHT_TOTAL", 2048)
+    if args.jettys_per_worker is None:
+        args.jettys_per_worker = DEFAULT_GATHER_DATA_JETTYS if args.backend == "gather_read" else 1
+    if args.backend != "aiv_gather" and args.gather_sgl_size is not None:
+        parser.error("--gather-sgl-size requires --backend aiv_gather")
+    if args.backend not in AIV_SEQUENTIAL_BACKENDS and args.trusted_get_inputs is not None:
+        parser.error("--trusted-get-inputs and --no-trusted-get-inputs require aiv_gather or aiv_scatter")
     if args.backend != "gather_read" and args.jettys_per_worker != 1:
         parser.error("--jettys-per-worker applies to gather_read")
     if not 1 <= args.jettys_per_worker <= 8:
@@ -208,14 +239,9 @@ def resolve_backend(args, parser, *, default_backend="aiv", sweep=False):
         args.miss_count = args.request_length
 
 
-def validate_workload(args):
-    if getattr(args, "core_fe_map", None):
-        error = validate_core_fe_map(args, args.core_fe_map, args.parallelism)
-        if error:
-            return error
-    request_max = MAX_INT32
-    if not 1 <= args.request_length <= request_max:
-        return f"request-length must be in [1, {request_max}]"
+def validate_workload_shape(args):
+    if not 1 <= args.request_length <= MAX_INT32:
+        return f"request-length must be in [1, {MAX_INT32}]"
     if not 1 <= args.table_capacity <= MAX_INT32:
         return "table-capacity must be in [1, INT32_MAX]"
     if not 1 <= args.tokens_per_block <= MAX_INT32 or not 1 <= args.token_bytes <= MAX_INT32:
@@ -226,9 +252,33 @@ def validate_workload(args):
         return "configured table size must fit uint64"
     if not 0 <= args.miss_count <= args.request_length:
         return "miss-count must be between zero and request-length"
-    maximum = 8 if uses_aicpu(args) else 48
-    if args.parallelism is not None and not 1 <= args.parallelism <= maximum:
-        return f"{parallelism_field(args.backend).replace('_', '-')} must be in [1, {maximum}]"
+    return None
+
+
+def validate_parallelism(backend, count):
+    minimum = 0 if backend in AIV_SEQUENTIAL_BACKENDS else 1
+    maximum = {"aiv_gather": 8, "aiv_scatter": 8, "gather_read": 8,
+               "cpu_push_scatter": 0xFFFFFFFF}.get(backend, 48)
+    if count is not None and not minimum <= count <= maximum:
+        return f"{parallelism_field(backend).replace('_', '-')} must be in [{minimum}, {maximum}]"
+    return None
+
+
+def validate_workload(args):
+    error = validate_workload_shape(args) or validate_parallelism(args.backend, args.parallelism)
+    if error:
+        return error
+    if getattr(args, "core_fe_map", None):
+        error = validate_core_fe_map(args, args.core_fe_map, args.parallelism)
+        if error:
+            return error
+    if args.backend in AIV_SEQUENTIAL_BACKENDS:
+        if args.token_bytes > 65535:
+            return "token-bytes must be at most 65535 for AIV Gather/Scatter"
+        if len(args.npu_eids) > 1:
+            return "AIV Gather/Scatter support at most one NPU EID"
+        if args.gather_sgl_size is not None and not 1 <= args.gather_sgl_size <= 6:
+            return "gather-sgl-size must be in [1, 6]"
     if uses_aicpu(args) and args.token_bytes * args.tokens_per_block > 0xFFFFFFFF:
         return "AICPU source block bytes must fit uint32"
     for name, backend in (("gather_ddr_bytes", "gather_read"), ("scatter_hbm_bytes", "cpu_push_scatter")):
@@ -254,8 +304,12 @@ def validate_workload(args):
         if (args.backend == "aiv" and args.parallelism is not None and args.jettys_per_core is not None
                 and len(fes) > args.parallelism * args.jettys_per_core):
             return "peer-ub-device count exceeds aiv-cores * jettys-per-core"
-    if args.jettys_per_core is not None and not 1 <= args.jettys_per_core <= MAX_JETTYS_PER_CORE:
-        return "jettys-per-core must be in [1, 64]"
+    if args.jettys_per_core is not None:
+        jetty_max = MAX_SCATTER_JETTYS if args.backend == "aiv_scatter" else MAX_JETTYS_PER_CORE
+        if not 1 <= args.jettys_per_core <= jetty_max:
+            return f"jettys-per-core must be in [1, {jetty_max}]"
+        if args.backend == "aiv_scatter" and (args.parallelism or 0) * args.jettys_per_core > MAX_SCATTER_JETTYS:
+            return "aiv-cores * jettys-per-core must be at most 32 for aiv_scatter"
     if args.backend == "aiv":
         if (args.parallelism is not None and args.jettys_per_core is not None
                 and len(args.npu_eids) > args.parallelism * args.jettys_per_core):
@@ -282,10 +336,14 @@ def workload_command(args):
     if args.parallelism is not None:
         command.extend(("--" + field.replace("_", "-"), str(args.parallelism)))
     command.append("--sort-input-indices" if args.sort_input_indices else "--no-sort-input-indices")
+    if args.backend in ("aiv", "aiv_scatter") and args.jettys_per_core is not None:
+        command += ["--jettys-per-core", str(args.jettys_per_core)]
     if args.backend == "aiv":
-        if args.jettys_per_core is not None:
-            command += ["--jettys-per-core", str(args.jettys_per_core)]
         command += ["--max-inflight-total", str(args.max_inflight_total)]
+    if args.backend == "aiv_gather" and args.gather_sgl_size is not None:
+        command += ["--gather-sgl-size", str(args.gather_sgl_size)]
+    if args.backend in AIV_SEQUENTIAL_BACKENDS:
+        command.append("--trusted-get-inputs" if args.trusted_get_inputs else "--no-trusted-get-inputs")
     if args.backend == "gather_read":
         command += ["--jettys-per-worker", str(args.jettys_per_worker)]
     if args.npu_eids:
@@ -317,8 +375,13 @@ def configure_backend_help(parser, argv=None):
     if backend != "gather_read":
         hidden.add("jettys_per_worker")
     if backend != "aiv":
-        hidden.update(("jettys_per_core", "max_inflight_total", "core_fe_map", "device_core_fe_maps",
-                       "device_jettys_per_core"))
+        hidden.update(("max_inflight_total", "core_fe_map", "device_core_fe_maps"))
+    if backend not in ("aiv", "aiv_scatter"):
+        hidden.update(("jettys_per_core", "device_jettys_per_core"))
+    if backend != "aiv_gather":
+        hidden.add("gather_sgl_size")
+    if backend not in AIV_SEQUENTIAL_BACKENDS:
+        hidden.add("trusted_get_inputs")
     if backend != "gather_read":
         hidden.update(("gather_ddr_bytes", "gather_read_wave_wrs"))
     if backend != "cpu_push_scatter":

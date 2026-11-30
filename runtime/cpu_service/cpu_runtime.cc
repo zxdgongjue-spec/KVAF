@@ -25,10 +25,11 @@ bool Read(int fd, void* data, std::size_t bytes) {
   return true;
 }
 template <class Response>
-Status Reply(int fd, peer::Command command, peer::Result result) {
+Status Reply(int fd, peer::Command command, peer::Result result,
+             uint16_t version = peer::kProtocolVersion) {
   // All fixed-size CPU replies start with the same header and result.
   peer::StatusResponse status{};
-  status.header = peer::MakeHeader(command, sizeof(Response));
+  status.header = peer::MakeHeader(command, sizeof(Response), version);
   status.header.command = peer::ResponseCommand(command);
   status.result = static_cast<int>(result);
   std::array<char, sizeof(Response)> response{};
@@ -116,7 +117,8 @@ Status CpuRuntime::ServeConnection(int fd) {
     impl_->pull.Serve(fd, header);
     return Status::OK();
   }
-  if (header.magic != peer::kProtocolMagic || header.version != peer::kProtocolVersion)
+  const auto command = static_cast<peer::Command>(header.command);
+  if (header.magic != peer::kProtocolMagic || !peer::IsSupportedProtocolVersion(command, header.version))
     return Status::InvalidArgument("invalid CPU control header");
   if (header.command == execution::kCommand) {
     if (header.bytes < sizeof(header) || header.bytes > 16384)
@@ -144,7 +146,6 @@ Status CpuRuntime::ServeConnection(int fd) {
     return Status::OK();
   }
   std::lock_guard<std::recursive_mutex> lock(impl_->legacy_mutex);
-  const auto command = static_cast<peer::Command>(header.command);
   if (command == peer::Command::kAllocateUbmemRegion)
     return impl_->ubmem.ServeConnection(fd, header);
   if (command == peer::Command::kReleaseRegion) {
@@ -178,15 +179,22 @@ Status CpuRuntime::ServeConnection(int fd) {
       return Reply<peer::CandidateInfoResponse>(fd, command, peer::Result::kResourceError);
     case peer::Command::kCreateChannel:
       return Reply<peer::CreateChannelResponse>(fd, command, peer::Result::kResourceError);
+    case peer::Command::kOpenCpuPushMailbox:
+      return Reply<peer::OpenCpuPushMailboxResponse>(fd, command, peer::Result::kResourceError);
     case peer::Command::kOpenCpuPushGet:
-      return Reply<peer::OpenCpuPushGetResponse>(fd, command, peer::Result::kResourceError);
+    case peer::Command::kOpenAivCpuGatherPushGet:
+      if (header.version == peer::kAivCpuPushJettyProtocolVersion)
+        return Reply<peer::OpenAivCpuPushJettyResponse>(fd, command, peer::Result::kResourceError, header.version);
+      return Reply<peer::OpenAivCpuPushGetResponse>(fd, command, peer::Result::kResourceError, header.version);
     case peer::Command::kPrepareGatherWindow:
       return Reply<peer::PrepareGatherWindowResponse>(fd, command, peer::Result::kResourceError);
     case peer::Command::kEnableDirectGather:
     case peer::Command::kEnableGatherLanes:
+    case peer::Command::kEnableAivGatherLanes:
+    case peer::Command::kStopGatherLanes:
     case peer::Command::kStartCpuPushGet:
     case peer::Command::kStopCpuPushGet:
-      return Reply<peer::StatusResponse>(fd, command, peer::Result::kResourceError);
+      return Reply<peer::StatusResponse>(fd, command, peer::Result::kResourceError, header.version);
     default: return Reply<peer::StatusResponse>(fd, command, peer::Result::kInvalidRequest);
   }
 }

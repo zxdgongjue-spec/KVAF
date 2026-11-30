@@ -9,7 +9,7 @@ from .get_options import parallelism_field
 
 
 def run_worker(kvaf, torch, args, runtime, execution, output,
-               make_plan, submit, check_output, summarize_profile):
+               make_plan, submit, check_output, profile_snapshot, summarize_profile):
     control = args.contention_control_dir
     device = args.device_id
     stream = torch.npu.current_stream()
@@ -47,7 +47,9 @@ def run_worker(kvaf, torch, args, runtime, execution, output,
             graph.synchronize()
             batches += 1
             if args.kernel_profile:
-                profiles.append(runtime.batch_get_kernel_profile(graph_lease=leases[-1]))
+                if args.backend == "aiv_scatter":
+                    runtime.check_batch_get_status(stream, graph_lease=leases[-1])
+                profiles.append(profile_snapshot(args, runtime, graph_lease=leases[-1]))
         end = time.monotonic()
         if not batches:
             raise RuntimeError("worker missed the measurement window")
@@ -65,7 +67,7 @@ def run_worker(kvaf, torch, args, runtime, execution, output,
             "profiling_enabled": args.kernel_profile,
             "execution_mode": args.execution_mode,
         }
-        if args.backend == "aiv":
+        if args.backend in ("aiv", "aiv_scatter"):
             result["jettys_per_core"] = args.jettys_per_core
         if args.transport == "urma":
             result["peer_ub_device"] = args.peer_ub_device

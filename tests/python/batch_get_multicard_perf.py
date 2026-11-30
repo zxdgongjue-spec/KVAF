@@ -15,9 +15,9 @@ import sys
 import time
 
 from utils.get_options import (
-    add_backend_arguments, add_kernel_profile_arguments, add_workload_arguments, configure_backend_help,
-    gather_read_wave_settings, parallelism_field, parse_core_fe_map,
-    resolve_backend, validate_workload, workload_command,
+    AIV_SEQUENTIAL_BACKENDS, add_backend_arguments, add_kernel_profile_arguments, add_workload_arguments,
+    configure_backend_help, gather_read_wave_settings, parallelism_field, parse_core_fe_map,
+    resolve_backend, validate_parallelism, validate_workload, workload_command,
 )
 from utils.npu_eids import parse_npu_eids
 from utils.perf_execution import add_execution_metadata
@@ -107,7 +107,7 @@ def run_group(args, devices, directory):
             logs.append(log)
             env = dict(os.environ, DEVICE_ID=str(device),
                        KVAF_CPU_SERVICE_ADDR=peer, PYTHONUNBUFFERED="1")
-            if args.backend == "aiv" and worker.parallelism is None:
+            if args.backend in ("aiv", *AIV_SEQUENTIAL_BACKENDS) and worker.parallelism is None:
                 # The controller uses KVAF_BATCH_GET_AIV_CORES for sweeps.
                 env.pop("KVAF_BATCH_GET_PERF_AIV_CORES", None)
             env["KVAF_REMOTE_CPU_PERF_TIMEOUT"] = str(math.ceil(args.ready_timeout + args.seconds + 60))
@@ -259,7 +259,7 @@ def write_summary(directory, isolated, concurrent, config=None):
         "backend", "transport", "execution_mode", "aiv_cores", "aicpu_workers", "requests", "request_length", "miss_count", "token_bytes", "table_capacity", "tokens_per_block",
         "seconds", "graphs", "graph_calls", "graph_api", "graph_replays", "warmup", "seed", "source_access_pattern", "output_access_pattern", "sort_input_indices", "peer", "ddr_bytes_per_device", "peak_concurrent_ddr_bytes",
         "jettys_per_core", "max_inflight_total", "gather_ddr_bytes", "scatter_hbm_bytes", "gather_read_wave_wrs",
-        "jettys_per_worker", "kernel_profile", "kernel_profile_clock_mhz",
+        "jettys_per_worker", "kernel_profile", "kernel_profile_clock_mhz", "gather_sgl_size", "trusted_get_inputs",
     ) if key in config}
     if config.get("backend") == "gather_read":
         metadata.update(gather_read_wave_settings(argparse.Namespace(**config)))
@@ -310,6 +310,12 @@ def write_summary(directory, isolated, concurrent, config=None):
                     settings.append(("CPU FE 顺序", config.get("peer_ub_device") or "按服务端候选顺序"))
                 settings.extend((f"设备 {device} 各核的 FE 下标", ", ".join(map(str, mapping)))
                                 for device, mapping in config["device_core_fe_maps"].items())
+        if backend == "aiv_gather":
+            settings.append(("Gather SGL 大小", config.get("gather_sgl_size") or 6))
+        if backend == "aiv_scatter":
+            settings.append(("Jetty 数 / AIV 核", config.get("jettys_per_core") or "共享池（4 个）"))
+        if backend in AIV_SEQUENTIAL_BACKENDS:
+            settings.append(("可信 Get 输入", config.get("trusted_get_inputs", False)))
         report += ["## 测试配置", "", markdown_table(["参数", "值"], settings), ""]
         if per_device_resources:
             columns = [(name, label) for name, label in (
@@ -340,6 +346,8 @@ def write_summary(directory, isolated, concurrent, config=None):
         report += ["## 每卡 kernel profiling", "", table, "",
                    "每次正式回放采最后一个 Get。每个样本按最早 worker 开始至最晚 worker 结束计时。",
                    "主机持续带宽包含设备采样及每轮回读开销。各阶段和各核数据见对应设备日志。", ""]
+        if config.get("backend") == "aiv_scatter":
+            report += ["Scatter 的 kernel 带宽按最后一个窗口的有效字节数和设备耗时计算。", ""]
         print(f"MULTICARD_KERNEL_SUMMARY\n{table}")
     if aggregate["overlap_percent"] < 95:
         report += ["测量窗口重叠率不足 95%，需检查子进程日志后再判断带宽竞争。", ""]
@@ -423,14 +431,14 @@ def main(argv=None):
     parser.add_argument("--device-peer", action="append", type=parse_device_peer, default=[],
                         metavar="DEVICE=HOST:PORT", help="CPU service for one device; repeat for multiple devices")
     parser.add_argument("--device-aiv-cores", action="append", default=[], metavar="DEVICE=N",
-                        help="AIV core count for one aiv or ubmem device; overrides the current sweep value")
+                        help="AIV core count for one device; overrides the current sweep value")
     parser.add_argument("--device-npu-eids", action="append", default=[], metavar="DEVICE=EID[,EID...]",
                         help="override --npu-eids for one URMA device; repeat for multiple devices")
     parser.add_argument("--device-peer-ub-device", dest="device_peer_ub_devices", action="append",
                         default=[], metavar="DEVICE=NAME[,NAME...]",
                         help="ordered CPU UB device list for one URMA device")
     parser.add_argument("--device-jettys-per-core", action="append", default=[], metavar="DEVICE=N",
-                        help="Jettys per AIV core for one aiv device")
+                        help="Jettys per AIV core for one aiv or aiv_scatter device")
     parser.add_argument("--device-core-fe-map", dest="device_core_fe_maps", action="append", default=[], metavar="DEVICE=FE[,FE...]",
                         help="per-core CPU FE indices for this device (AIV Direct Get); repeat per device")
     parser.add_argument("--ready-timeout", type=float, default=600)
@@ -448,11 +456,14 @@ def main(argv=None):
         return 0
     resolve_backend(args, parser, default_backend="ubmem", sweep=True)
     field = parallelism_field(args.backend)
+    if args.kernel_profile and args.backend == "aiv_gather":
+        parser.error("AIV Gather device profiling requires single-card eager sync-call execution")
     if args.kernel_profile and field == "aiv_cores" and args.kernel_profile_clock_mhz <= 0:
         parser.error("--kernel-profile-clock-mhz must be positive")
     counts = args.parallelism
     if not counts or len(set(counts)) != len(counts):
-        parser.error(f"--{field.replace('_', '-')} requires distinct positive counts")
+        counts_help = "distinct core counts" if args.backend in AIV_SEQUENTIAL_BACKENDS else "distinct positive counts"
+        parser.error(f"--{field.replace('_', '-')} requires {counts_help}")
     if args.miss_count <= 0:
         parser.error("sustained bandwidth requires positive --miss-count")
     if args.graph_calls <= 0:
@@ -463,9 +474,9 @@ def main(argv=None):
     if args.device_npu_eids and args.transport != "urma":
         parser.error("--device-npu-eids applies only to URMA")
     if args.device_aiv_cores and field != "aiv_cores":
-        parser.error("--device-aiv-cores requires --backend aiv or ubmem")
-    if args.device_jettys_per_core and args.backend != "aiv":
-        parser.error("--device-jettys-per-core requires --backend aiv")
+        parser.error("--device-aiv-cores requires an AIV backend")
+    if args.device_jettys_per_core and args.backend not in ("aiv", "aiv_scatter"):
+        parser.error("--device-jettys-per-core requires --backend aiv or aiv_scatter")
     for dest, option, convert in (
         ("device_aiv_cores", "--device-aiv-cores", int),
         ("device_npu_eids", "--device-npu-eids", parse_npu_eids),
@@ -475,8 +486,9 @@ def main(argv=None):
     ):
         setattr(args, dest, device_overrides(getattr(args, dest), args.devices, option, convert, parser))
     for count in counts:
-        if count is not None and not 1 <= count <= (48 if field == "aiv_cores" else 8):
-            parser.error(f"invalid --{field.replace('_', '-')} sweep value: {count}")
+        error = validate_parallelism(args.backend, count)
+        if error:
+            parser.error(error)
         for device in args.devices:
             error = validate_workload(worker_options(args, device, count))
             if error:
@@ -493,6 +505,10 @@ def main(argv=None):
     config.pop("device_peer")
     config.pop("parallelism")
     config.pop("aicpu_workers" if field == "aiv_cores" else "aiv_cores")
+    if args.backend != "aiv_gather":
+        config.pop("gather_sgl_size")
+    if args.backend not in AIV_SEQUENTIAL_BACKENDS:
+        config.pop("trusted_get_inputs")
     config["requests"] = args.request_length  # Existing report consumers use this capacity field.
     config["build_dir"] = str(args.build_dir)
     config["output"] = str(directory)
@@ -518,8 +534,8 @@ def main(argv=None):
             isolated = [run_group(args, [device], case / f"isolated_{device}")[0] for device in args.devices]
             concurrent = run_group(args, args.devices, case / "concurrent")
             case_config = dict(config, **{field: count}, output=str(case))
-            if args.backend == "aiv" or args.device_aiv_cores:
-                resource_fields = ("aiv_cores", "jettys_per_core") if args.backend == "aiv" else ("aiv_cores",)
+            if args.backend in ("aiv", *AIV_SEQUENTIAL_BACKENDS) or args.device_aiv_cores:
+                resource_fields = ("aiv_cores", "jettys_per_core") if args.backend == "aiv" or args.device_jettys_per_core else ("aiv_cores",)
                 for name in resource_fields:
                     values = {result[name] for result in isolated + concurrent}
                     case_config[name] = values.pop() if len(values) == 1 else "per-device"

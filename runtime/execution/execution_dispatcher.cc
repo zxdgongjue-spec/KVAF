@@ -80,9 +80,11 @@ class PutDispatchPhase {
   std::uint64_t PutDispatchTiming::*field_;
   std::uint64_t started_;
 };
-Status LaunchGet(GetExecutionContext& context, GetLaunchTiming* timing = nullptr) {
+Status LaunchGet(GetExecutionContext& context, GetLaunchTiming* timing, GetProviderTiming* detail) {
   try {
-    return context.view().LaunchPrepared(context.invocation(), timing);
+    auto request = context.invocation();
+    request.host_timing = detail;
+    return context.view().LaunchPrepared(request, timing);
   } catch (const std::exception& e) {
     return Status::CompletionUnknown(std::string("provider Get threw after submission: ") + e.what());
   } catch (...) {
@@ -601,11 +603,16 @@ Status ExecutionDispatcher::ExecuteBatchGet(const BatchGetExecRequest& request) 
   std::shared_lock<std::shared_mutex> life(lifecycle_);
   std::lock_guard<std::mutex> lock(get_mutex_);
   const auto locked = get_trace_ ? TraceNowNs() : 0;
-  if (!ready_) return Status::NotInitialized("dispatcher is not accepting work");
+  if (!ready_)
+    return Status::NotInitialized("dispatcher is not accepting work");
   if (!request.request) return Status::InvalidArgument("missing Get request");
   GetExecutionConfig c;
   auto s = ResolveExecution(policy_, request.execution.config, &c);
   if (!s.ok()) return s;
+  const bool aiv_gather_scatter = c.transport == Transport::Urma && c.executor == Executor::Aiv &&
+                                  c.algorithm != GetAlgorithm::Direct;
+  if (request.execution.trusted_npu_request && !aiv_gather_scatter)
+    return Status::InvalidArgument("trusted Get requires an AIV Gather/Scatter provider");
   const auto resolved = get_trace_ ? TraceNowNs() : 0;
   const auto& r = *request.request;
   if (r.indices.bytes % sizeof(std::int32_t) || r.indices.bytes / sizeof(std::int32_t) > UINT32_MAX)
@@ -682,7 +689,7 @@ Status ExecutionDispatcher::ExecuteBatchGet(const BatchGetExecRequest& request) 
   if (get_trace_) row.context_ns += TraceNowNs() - phase;
   pending_get_ = instance;
   instance->last_graph_profile.clear();
-  s = LaunchGet(*instance, get_trace_ ? &row.launch : nullptr);
+  s = LaunchGet(*instance, get_trace_ ? &row.launch : nullptr, request.host_timing);
   phase = get_trace_ ? TraceNowNs() : 0;
   if (s.ok() && request.execution.synchronize) {
     instance->ClearRequest();
@@ -767,6 +774,38 @@ Status ExecutionDispatcher::FindGraphNode(GetExecutionContext* instance, std::ui
     return Status::InvalidState("Get graph has no queryable capture");
   return Status::OK();
 }
+Status ExecutionDispatcher::CheckGetProfileReadableLocked(GetExecutionContext* instance,
+                                                           bool drain_pending) {
+  if (!instance || instance->cleanup_only)
+    return Status::NotInitialized("Get instance has no readable profile");
+  if (pending_get_ == instance) {
+    return drain_pending ? DrainGetLocked()
+                         : Status::Busy("complete Get with DrainGet before reading its profile");
+  }
+  return Status::OK();
+}
+
+Status ExecutionDispatcher::CopyGetProfileDetails(
+    GetExecutionConfig config, bool drain_pending, const std::function<Status(const AccessOperator&)>& read,
+    std::uint64_t graph_lease) {
+  std::shared_lock<std::shared_mutex> life(lifecycle_);
+  std::lock_guard<std::mutex> lock(get_mutex_);
+  if (!ready_) return Status::NotInitialized("dispatcher is not accepting work");
+  GetExecutionConfig resolved;
+  auto s = ResolveExecution(policy_, config, &resolved);
+  if (!s.ok()) return s;
+  auto* instance = FindGetInstanceLocked(resolved);
+  if (graph_lease) {
+    if (!instance) return Status::NotInitialized("Get instance has no readable profile");
+    GetGraphNode* node = nullptr;
+    auto found = FindGraphNode(instance, graph_lease, &node);
+    if (!found.ok()) return found;
+    return WithGraphNode(*node, [&](GetResourceView view) { return read(*view.operation()); });
+  }
+  s = CheckGetProfileReadableLocked(instance, drain_pending);
+  return s.ok() ? read(*instance->view().operation()) : s;
+}
+
 Status ExecutionDispatcher::CopyGetProfiles(std::optional<GetExecutionConfig> config,
                                              std::vector<BatchGetKernelProfile>* profiles,
                                              std::uint64_t graph_lease) {
@@ -788,10 +827,8 @@ Status ExecutionDispatcher::CopyGetProfiles(std::optional<GetExecutionConfig> co
       return view.operation()->CopyBatchGetKernelProfiles(profiles);
     });
   }
-  if (!instance || instance->cleanup_only)
-    return Status::NotInitialized("Get instance has no readable profile");
-  if (pending_get_ == instance)
-    return Status::Busy("complete Get with DrainGet before reading its profile");
+  s = CheckGetProfileReadableLocked(instance, false);
+  if (!s.ok()) return s;
   if (!instance->last_graph_profile.empty()) {
     *profiles = instance->last_graph_profile;
     return Status::OK();

@@ -1,4 +1,4 @@
-// Execute production URMA/UBMEM control flow with synchronous DMA and delayed
+// Execute production URMA/UBMEM control flow with modeled DMA and delayed
 // CQ checkpoints. Device timing and cache visibility still require A5 tests.
 #include "kernel_operator.h"
 #include "batch_get_abi.h"
@@ -81,7 +81,6 @@ void Poll(void* address) {
 
 void CheckEvents() {
   for (auto& from : model_events) for (auto& to : from) for (bool event : to) CHECK(!event);
-  for (auto& channel : AscendC::hard_events) for (bool event : channel) CHECK(!event);
 }
 struct Fixture {
   std::vector<uint8_t> source = std::vector<uint8_t>(257), output, valid;

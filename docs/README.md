@@ -5,8 +5,8 @@
 | 文档 | 回答的问题 |
 | --- | --- |
 | [缓存访问执行框架设计](cache_transport_execution_design.md) | 支持哪些算法；资源由谁持有和共享；Put/Get 驻留、并发、Graph 与错误恢复的边界是什么。 |
-| [实现与使用](cache_transport_execution_implementation.md) | 代码如何分层；资源和调用如何流转；如何使用输入/输出绑定、四种 Get 图租约、状态检查与 profiling。 |
-| [验证步骤](cache_transport_execution_validation.md) | 如何部署、运行当前性能入口及数据预检，并按相同版本、API 路径和完成口径比较性能；说明已移除的独立测试覆盖。 |
+| [实现与使用](cache_transport_execution_implementation.md) | 代码如何分层，资源和调用如何流转，如何使用输入/输出绑定、Get 图租约、状态检查与 profiling。 |
+| [验证步骤](cache_transport_execution_validation.md) | 如何部署、运行数据预检和性能测试，以及各路径的验收范围。 |
 
 调用方从 main 升级时直接读[接口迁移与最小示例](cache_transport_execution_implementation.md#python-migration)。
 vLLM/模型框架适配见[两个 Get 与普通算子混合捕获的示例](cache_transport_execution_implementation.md#get-graph-example)
@@ -24,3 +24,4 @@ vLLM/模型框架适配见[两个 Get 与普通算子混合捕获的示例](cach
 - [AccessOperator 目录](../access_operator/README.md) 与 [Runtime 目录](../runtime/README.md)：模块索引和兼容接口示例。
 
 - [统一 Get 性能测试](batch_get_performance.md) 与 [多卡带宽测试](batch_get_multicard_performance.md)：统一入口、计时口径及 profiling 开关。
+- [AIV Gather 与 Scatter 实现与配置](aiv_gather_scatter.md)与[性能验证](aiv_gather_scatter_performance.md)覆盖 Gather Read 和两种 Scatter。
