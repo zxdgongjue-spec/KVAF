@@ -1020,53 +1020,78 @@ Status PeerLink::EnableDirectGather(uint64_t region_base) const {
 }
 
 Status PeerLink::EnableGatherLanes(uint64_t region_base, uint64_t control_address,
-                                  uint32_t lanes) const {
+                                  uint32_t lanes, bool aiv) const {
   uint32_t capabilities = 0U;
-  return EnableGatherLanesWithCapabilities(region_base, control_address, lanes, capabilities);
+  return EnableGatherLanesWithCapabilities(region_base, control_address, lanes, capabilities, aiv);
 }
 
 Status PeerLink::EnableGatherLanesWithCapabilities(uint64_t region_base, uint64_t control_address,
-                                                  uint32_t lanes, uint32_t& capabilities) const {
+                                                  uint32_t lanes, uint32_t& capabilities, bool aiv) const {
   const auto found = regions_.find(region_base);
   if (found == regions_.end()) return Status::NotFound("peer DDR region was not found");
+  const auto command = aiv ? Command::kEnableAivGatherLanes : Command::kEnableGatherLanes;
   EnableGatherLanesRequest request{};
-  request.header = MakeHeader(Command::kEnableGatherLanes, sizeof(request));
+  request.header = MakeHeader(command, sizeof(request));
   request.session_id = found->second.session_id;
   request.control_address = control_address;
   request.lanes = lanes;
   StatusResponse response{};
   std::string error;
   if (!Exchange(*this, request, &response, &error) ||
-      !IsValidResponseHeader(response.header, Command::kEnableGatherLanes, sizeof(response)) ||
+      !IsValidResponseHeader(response.header, command, sizeof(response)) ||
       !ResultOk(static_cast<Result>(response.result), &error))
     return ToStatus("peer independent gather enable failed", std::move(error));
   capabilities = response.reserved;
   return Status::OK();
 }
 
-Status PeerLink::OpenCpuPushGet(uint64_t base, OpenCpuPushGetRequest request,
-                                OpenCpuPushGetResponse* response) const {
-  const auto found = regions_.find(base);
-  if (found == regions_.end()) return Status::NotFound("peer DDR region was not found");
-  request.header = MakeHeader(Command::kOpenCpuPushGet, sizeof(request));
-  request.session_id = found->second.session_id;
+Status PeerLink::OpenCpuPushMailbox(uint64_t base, OpenCpuPushMailboxRequest request,
+                                  OpenCpuPushMailboxResponse* response, PeerRegion* mailbox) {
+  PeerRegion source;
+  auto status = LookupRegion(base, &source);
+  if (!status.ok()) return status;
+  constexpr auto command = Command::kOpenCpuPushMailbox;
+  request.header = MakeHeader(command, sizeof(request));
+  request.session_id = source.session_id;
   std::string error;
   if (!Exchange(*this, request, response, &error) ||
-      !IsValidResponseHeader(response->header, Command::kOpenCpuPushGet, sizeof(*response)) ||
+      !IsValidResponseHeader(response->header, command, sizeof(*response)) ||
       !ResultOk(static_cast<Result>(response->result), &error))
-    return ToStatus("CPU push setup failed", std::move(error));
+    return ToStatus("CPU push mailbox setup failed", std::move(error));
+  const auto& mr = response->mailbox;
+  const uint64_t mailbox_base = mr.peer_base;
+  if (mr.session_id != source.session_id || !mailbox_base || mailbox_base % 64U ||
+      !mr.peer_length || mailbox_base > UINT64_MAX - mr.peer_length ||
+      !mr.token_id || mr.token_value != source.token_value ||
+      !mr.segment_key_bytes || mr.segment_key_bytes > kSegKeyBytes ||
+      regions_.find(mailbox_base) != regions_.end())
+    return Status::Internal("peer returned an invalid CPU push mailbox");
+  PeerRegion binding{};
+  binding.session_id = source.session_id;
+  binding.epoch = source.epoch;
+  binding.region_id = source.region_id;
+  binding.base = mailbox_base;
+  binding.length = mr.peer_length;
+  binding.token_id = mr.token_id;
+  binding.token_value = mr.token_value;
+  binding.segment_key_bytes = mr.segment_key_bytes;
+  std::memcpy(binding.eid.data(), mr.peer_eid, binding.eid.size());
+  std::memcpy(binding.segment_key.data(), mr.segment_key, binding.segment_key_bytes);
+  regions_.emplace(mailbox_base, binding);
+  *mailbox = binding;
   return Status::OK();
 }
 
 namespace {
-Status PushSessionCommand(const PeerLink& address, uint64_t session, Command command) {
+Status PushSessionCommand(const PeerLink& address, uint64_t session, Command command,
+                          uint16_t version = kProtocolVersion) {
   CpuPushGetSessionRequest request{};
-  request.header = MakeHeader(command, sizeof(request));
+  request.header = MakeHeader(command, sizeof(request), version);
   request.session_id = session;
   StatusResponse response{};
   std::string error;
   if (!Exchange(address, request, &response, &error) ||
-      !IsValidResponseHeader(response.header, command, sizeof(response)) ||
+      !IsValidResponseHeader(response.header, command, sizeof(response), version) ||
       !ResultOk(static_cast<Result>(response.result), &error))
     return ToStatus("CPU push session command failed", std::move(error));
   return Status::OK();
@@ -1078,10 +1103,66 @@ Status PeerLink::StartCpuPushGet(uint64_t base) const {
   if (found == regions_.end()) return Status::NotFound("peer DDR region was not found");
   return PushSessionCommand(*this, found->second.session_id, Command::kStartCpuPushGet);
 }
-Status PeerLink::StopCpuPushGet(uint64_t base) const {
+Status PeerLink::StopCpuPushGet(uint64_t base, uint64_t mailbox_base) {
   const auto found = regions_.find(base);
   // ReleaseRegion succeeds only after the remote producer has stopped.
   if (found == regions_.end()) return Status::OK();
-  return PushSessionCommand(*this, found->second.session_id, Command::kStopCpuPushGet);
+  auto stopped = PushSessionCommand(*this, found->second.session_id, Command::kStopCpuPushGet);
+  if (stopped.ok() && mailbox_base) regions_.erase(mailbox_base);
+  return stopped;
+}
+Status PeerLink::OpenAivCpuPushGet(uint64_t base, OpenAivCpuPushGetRequest request,
+                                   OpenAivCpuPushGetResponse* response) const {
+  const auto found = regions_.find(base);
+  if (found == regions_.end()) return Status::NotFound("peer DDR region was not found");
+  constexpr auto command = Command::kOpenCpuPushGet;
+  constexpr auto version = kAivCpuPushProtocolVersion;
+  request.header = MakeHeader(command, sizeof(request), version);
+  request.session_id = found->second.session_id;
+  std::string error;
+  if (!Exchange(*this, request, response, &error) ||
+      !IsValidResponseHeader(response->header, command, sizeof(*response), version) ||
+      !ResultOk(static_cast<Result>(response->result), &error))
+    return ToStatus("AIV CPU push setup failed", std::move(error));
+  return Status::OK();
+}
+Status PeerLink::OpenAivCpuPushGet(uint64_t base, OpenAivCpuPushJettyRequest request,
+                                  OpenAivCpuPushJettyResponse* response, bool cpu_gather) const {
+  // Preserve the original V8 open path for the default, non-gather Scatter.
+  if (!cpu_gather && request.payload_jettys == cpu_push::kJettyCount)
+    return OpenAivCpuPushGet(base, request.base, &response->base);
+  const auto found = regions_.find(base);
+  if (found == regions_.end()) return Status::NotFound("peer DDR region was not found");
+  const auto command = cpu_gather ? Command::kOpenAivCpuGatherPushGet : Command::kOpenCpuPushGet;
+  const bool extended = request.payload_jettys != cpu_push::kJettyCount;
+  const auto version = extended ? kAivCpuPushJettyProtocolVersion : kAivCpuPushProtocolVersion;
+  request.base.header = MakeHeader(command, extended ? sizeof(request) : sizeof(request.base), version);
+  request.base.session_id = found->second.session_id;
+  std::string error;
+  const bool exchanged = extended ? Exchange(*this, request, response, &error)
+                                  : Exchange(*this, request.base, &response->base, &error);
+  if (!exchanged || !IsValidResponseHeader(response->base.header, command,
+          extended ? sizeof(*response) : sizeof(response->base), version) ||
+      !ResultOk(static_cast<Result>(response->base.result), &error))
+    return ToStatus(cpu_gather ? "AIV CPU gather push setup failed" : "AIV CPU push setup failed",
+                    std::move(error));
+  return Status::OK();
+}
+Status PeerLink::StartAivCpuPushGet(uint64_t base) const {
+  const auto found = regions_.find(base);
+  if (found == regions_.end()) return Status::NotFound("peer DDR region was not found");
+  return PushSessionCommand(*this, found->second.session_id, Command::kStartCpuPushGet,
+                            kAivCpuPushProtocolVersion);
+}
+Status PeerLink::StopAivCpuPushGet(uint64_t base) const {
+  const auto found = regions_.find(base);
+  if (found == regions_.end()) return Status::OK();
+  return PushSessionCommand(*this, found->second.session_id, Command::kStopCpuPushGet,
+                            kAivCpuPushProtocolVersion);
+}
+Status PeerLink::StopGatherLanes(uint64_t base) const {
+  const auto found = regions_.find(base);
+  if (found == regions_.end()) return Status::OK();
+  return PushSessionCommand(*this, found->second.session_id, Command::kStopGatherLanes);
 }
 }  // namespace kvaf::peer

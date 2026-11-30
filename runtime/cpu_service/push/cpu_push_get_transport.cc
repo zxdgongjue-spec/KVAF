@@ -1,4 +1,5 @@
 #include "cpu_service/push/cpu_push_get_transport.h"
+#include "cpu_service/push/cpu_push_mailbox.h"
 #include "urma_device_abi.h"
 #include "batch_get_profile.h"
 
@@ -35,13 +36,13 @@ Transport::~Transport() {
 }
 
 Status Transport::Initialize(urma_context_t* context, urma_target_seg_t* source,
-                             const peer::OpenCpuPushGetRequest& setup, urma::GetTpList query,
+                             const peer::OpenCpuPushMailboxRequest& setup, urma::GetTpList query,
                              urma::ImportJettyEx import, std::uint32_t psn,
-                             peer::OpenCpuPushGetResponse* response, std::uint64_t canonical_base) {
+                             peer::OpenCpuPushMailboxResponse* response, std::uint64_t canonical_base) {
   if (context_ || !context || !source || !query || !import || !response || !psn ||
       !setup.npu_tp || !setup.npu_psn || !setup.token_value ||
       setup.segment_bytes != sizeof(urma_seg_t) || !setup.source_bytes ||
-      !MakeLayout(setup.token_bytes, setup.workers, &layout_, setup.window_capacity) ||
+      !MakeLayout(setup.token_bytes, setup.workers, &layout_, setup.window_capacity, setup.payload_jettys) ||
       setup.hbm_base % 64 || setup.hbm_bytes < layout_.bytes ||
       setup.hbm_base > UINT64_MAX - setup.hbm_bytes)
     return Status::InvalidArgument("invalid CPU push setup");
@@ -53,7 +54,14 @@ Status Transport::Initialize(urma_context_t* context, urma_target_seg_t* source,
   workers_ = setup.workers;
   token_bytes_ = setup.token_bytes;
   window_capacity_ = setup.window_capacity;
-  max_chunks_ = window_capacity_ / kChunkRows + (window_capacity_ % kChunkRows != 0U);
+  jetty_count_ = setup.payload_jettys;
+  tracker_ = Tracker(jetty_count_, kJettyDepth);
+  const auto rows_per_group = RowsPerCacheGroup(token_bytes_);
+  const auto groups = (window_capacity_ + rows_per_group - 1U) / rows_per_group;
+  const auto active_workers = std::min(groups, workers_);
+  // Any smaller prefix fits within this maximum per-worker chunk count.
+  const auto max_worker_rows = ((groups + active_workers - 1U) / active_workers) * rows_per_group;
+  max_chunks_ = (max_worker_rows + kChunkRows - 1U) / kChunkRows;
   Stage("query_device");
   urma::UbDeviceAttributes attr{};
   if (urma_query_device(context->dev, reinterpret_cast<urma_device_attr_t*>(&attr)))
@@ -79,7 +87,7 @@ Status Transport::Initialize(urma_context_t* context, urma_target_seg_t* source,
   if (!remote_) return Error("import HBM segment");
   void* buffer = nullptr;
   // Each in-flight ready WRITE has its own immutable registered source word.
-  const auto marker_bytes = std::uint64_t{workers_} * max_chunks_ * kJettyCount * sizeof(std::uint64_t);
+  const auto marker_bytes = std::uint64_t{active_workers} * max_chunks_ * jetty_count_ * sizeof(std::uint64_t);
   const auto bytes = (layout_.staging + marker_bytes + 4095) & ~std::uint64_t{4095};
   Stage("allocate_control");
   if (posix_memalign(&buffer, 4096, bytes)) return Error("allocate control buffer");
@@ -93,21 +101,31 @@ Status Transport::Initialize(urma_context_t* context, urma_target_seg_t* source,
   cfg.len = bytes;
   cfg.token_id = control_token_;
   cfg.token_value.token = setup.token_value;
-  // This pinned buffer receives local READ results and supplies local WRITE
-  // payloads. Use the probe's direct-host registration, not remote DDR flags.
+  // Like AIV Scatter, the registered mailbox receives the ordered request
+  // WRITEs and supplies immutable local Ready/Done words.
   cfg.flag.bs.token_policy = URMA_TOKEN_PLAIN_TEXT;
-  cfg.flag.bs.access = 1U;  // LOCAL_WRITE in the deployed public UMDK ABI.
+  cfg.flag.bs.access = (1U << 1U) | (1U << 2U);
   cfg.flag.bs.non_pin = 0;
   cfg.flag.bs.token_id_valid = 1;
   Stage("register_control");
   control_ = urma_register_seg(context_, &cfg);
   if (!control_) return Error("register control buffer");
+  static_assert(sizeof(urma_seg_t) <= peer::kSegKeyBytes);
+  auto& mailbox = response->mailbox;
+  mailbox.session_id = setup.session_id;
+  mailbox.peer_base = control_->seg.ubva.va;
+  mailbox.peer_length = control_->seg.len;
+  mailbox.token_id = control_token_->token_id;
+  mailbox.token_value = setup.token_value;
+  mailbox.segment_key_bytes = sizeof(urma_seg_t);
+  std::memcpy(mailbox.peer_eid, control_->seg.ubva.eid.raw, sizeof(mailbox.peer_eid));
+  std::memcpy(mailbox.segment_key, &control_->seg, sizeof(urma_seg_t));
   std::uint64_t cpu_tp = 0;
   Stage("query_ctp");
   if (!urma::QueryTp(query, context_, setup.eid, &cpu_tp)) return Error("query CTP");
   response->cpu_tp = cpu_tp;
   response->cpu_psn = psn;
-  for (std::uint32_t q = 0; q < kJettyCount; ++q) {
+  for (std::uint32_t q = 0; q < jetty_count_; ++q) {
     if (setup.channels[q].bytes != 28 && setup.channels[q].bytes != 32)
       return Error("invalid NPU Jetty key");
     auto& queue = queues_[q];
@@ -116,10 +134,6 @@ Status Transport::Initialize(urma_context_t* context, urma_target_seg_t* source,
     const auto* error = urma::CreateQueues(urma::NativeApi{}, context_, setup.token_value,
         {16384, kJettyDepth, max_sge_, false, true}, c.local_jfc, c.local_jfr, c.local_jetty);
     if (error) return Error(error);
-    // Control READs use one SGE. Data and done use reusable prepared chains.
-    queue.local.reserve(1);
-    queue.remote.reserve(1);
-    queue.wrs.reserve(1);
     Stage("import_jetty", q);
     c.remote_jetty = urma::ImportJetty(import, context_, setup.channels[q].key,
         setup.token_value, cpu_tp, setup.npu_tp, psn, setup.npu_psn);
@@ -135,112 +149,29 @@ Status Transport::Initialize(urma_context_t* context, urma_target_seg_t* source,
                         sizeof(Completion), control_, nullptr});
   AppendPrepared(done, 0, hbm_base_ + layout_.done, sizeof(Completion), 1, true);
   SealPrepared(done_);
-  Stage("ready");
+  Stage("ready_mailbox");
   return Status::OK();
 }
 
-void Transport::ResetRequests(Queue& q) { q.local.clear(); q.remote.clear(); q.wrs.clear(); }
-void Transport::Add(Queue& q, urma_opcode_t opcode, std::uint64_t remote,
-                    std::uint32_t bytes, std::uint32_t first, std::uint32_t sges) {
-  q.remote.push_back({remote, bytes, remote_, nullptr});
-  urma_jfs_wr_t wr{};
-  wr.opcode = opcode;
-  wr.flag.bs.comp_order = 1;
-  wr.flag.bs.place_order = URMA_RELAX_ORDER;
-  wr.tjetty = q.channel.remote_jetty;
-  wr.user_ctx = ++q.sequence;
-  if (opcode == URMA_OPC_WRITE) {
-    wr.rw.src = {reinterpret_cast<urma_sge_t*>(q.local.data() + first), sges};
-    wr.rw.dst = {reinterpret_cast<urma_sge_t*>(&q.remote.back()), 1};
-  } else {
-    wr.rw.src = {reinterpret_cast<urma_sge_t*>(&q.remote.back()), 1};
-    wr.rw.dst = {reinterpret_cast<urma_sge_t*>(q.local.data() + first), sges};
-  }
-  q.wrs.push_back(wr);
+std::uint64_t Transport::MailboxSequence() {
+  return LoadMailboxSequence(memory_ + layout_.notify, profile_.enabled);
 }
-Status Transport::Post(Queue& q) {
-  if (q.poisoned || q.pending || q.wrs.empty()) return Error("queue unavailable");
-  auto& tail = q.wrs.back();
-  tail.flag.bs.complete_enable = 1;
-  tail.flag.bs.place_order = URMA_STRONG_ORDER;
-  q.pending = tail.user_ctx;
-  for (std::size_t first = 0; first < q.wrs.size(); first += 32) {
-    const auto end = std::min(first + 32, q.wrs.size());
-    for (auto i = first; i < end; ++i) q.wrs[i].next = i + 1 < end ? &q.wrs[i + 1] : nullptr;
-    urma_jfs_wr_t* bad = nullptr;
-    if (urma_post_jetty_send_wr(q.channel.local_jetty, &q.wrs[first], &bad)) {
-      q.poisoned = true;
-      return Error("post WRITE/READ chain");
-    }
-  }
-  return Status::OK();
-}
-Status Transport::Wait(Queue& q) {
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kTimeoutMs);
-  std::uint32_t polls = 0;
-  while (q.pending) {
-    urma_cr_t crs[8]{};
-    const auto count = urma_poll_jfc(q.channel.local_jfc, 8, crs);
-    if (count < 0) { q.poisoned = true; return Error("poll CQ"); }
-    for (int i = 0; i < count; ++i) {
-      if (crs[i].status != URMA_CR_SUCCESS || crs[i].user_ctx != q.pending) {
-        q.poisoned = true; return Error("CQ status/context mismatch");
-      }
-      q.pending = 0;
-    }
-    if ((++polls & 31) == 0 && std::chrono::steady_clock::now() >= deadline) {
-      q.poisoned = true; return Error("CQ timeout; resources retained");
-    }
-  }
-  return Status::OK();
-}
-
-Status Transport::Transfer(bool write, std::uint64_t offset, std::uint64_t bytes) {
-  auto& q = queues_[0];
-  if (q.poisoned || q.pending || offset > layout_.staging || bytes > layout_.staging - offset)
-    return Error("invalid control transfer");
-  while (bytes) {
-    ResetRequests(q);
-    const auto length = static_cast<std::uint32_t>(std::min<std::uint64_t>(bytes, max_bytes_));
-    q.local.push_back({reinterpret_cast<std::uint64_t>(memory_ + offset), length, control_, nullptr});
-    Add(q, write ? URMA_OPC_WRITE : URMA_OPC_READ, hbm_base_ + offset, length, 0, 1);
-    auto result = Post(q);
-    if (result.ok()) result = Wait(q);
-    if (!result.ok()) return result;
-    offset += length;
-    bytes -= length;
-  }
-  return Status::OK();
-}
-Status Transport::ReadRequest(std::uint64_t* sequence) {
-  auto result = Transfer(false, layout_.notify, sizeof(Word));
-  if (result.ok()) {
-    const auto notify = reinterpret_cast<const Word*>(memory_ + layout_.notify)->value;
-    *sequence = notify & ~kProfileNotify;
-    profile_.enabled = (notify & kProfileNotify) != 0;
-  }
-  return result;
-}
-Status Transport::ReadDescriptor(std::uint64_t sequence) {
+Status Transport::ValidateRequest(std::uint64_t sequence) {
   if (profile_.enabled) {
     profile_ = {};
     profile_.enabled = true;
   }
-  Status result;
-  {
-    BatchGetProfileScope timer(profile_.enabled ? &profile_.header_read_ns : nullptr);
-    result = Transfer(false, layout_.request, sizeof(Request));
-  }
-  if (!result.ok()) return result;
   const auto& r = request();
-  if (r.magic != kMagic || r.sequence != sequence || !sequence || sequence > UINT32_MAX ||
-      r.count > window_capacity_ || r.token_bytes != token_bytes_ || r.workers != workers_)
-    return Status::InvalidArgument("CPU push request header mismatch");
-  BatchGetProfileScope timer(profile_.enabled ? &profile_.address_read_ns : nullptr);
-  auto read = Transfer(false, layout_.descriptor, r.count * sizeof(std::uint64_t));
-  if (!read.ok()) return read;
+  const auto header = ValidateMailboxHeader(r, sequence, window_capacity_, token_bytes_, workers_, false);
+  if (!header.ok()) return header;
+  const bool split = (r.reserved & kHeadStart) != 0;
+  return ValidateSources({0, split ? kChunkRows : r.count});
+}
+
+Status Transport::ValidateSources(Range range) {
+  BatchGetProfileScope timer(profile_.enabled ? &profile_.address_validate_ns : nullptr);
   const auto* addresses = reinterpret_cast<const std::uint64_t*>(memory_ + layout_.descriptor);
-  for (std::uint32_t i = 0; i < r.count; ++i)
+  for (auto i = range.begin; i < range.end; ++i)
     if (!SourceRange(source_base_, source_bytes_, addresses[i], token_bytes_))
       return Status::InvalidArgument("CPU push source outside cache region");
   return Status::OK();
@@ -261,7 +192,7 @@ void Transport::AppendPrepared(PreparedQueue& q, std::uint32_t queue,
   q.wrs.push_back(wr);
 }
 void Transport::SealPrepared(PreparedWrite& plan) {
-  for (std::uint32_t index = 0; index < kJettyCount; ++index) {
+  for (std::uint32_t index = 0; index < jetty_count_; ++index) {
     auto& q = plan.queues[index];
     if (q.wrs.empty()) continue;
     std::uint32_t local = 0, payloads = 0;
@@ -283,76 +214,86 @@ void Transport::SealPrepared(PreparedWrite& plan) {
     q.posts.back().end_sge = local;
     q.wrs.back().flag.bs.complete_enable = 1;
     q.wrs.back().flag.bs.place_order = URMA_STRONG_ORDER;
-    plan.fences[plan.fence_count++] = {index, q.wrs.size(), 0};
+    // Reserve against the same conservative SGE capacity used to split waves.
+    plan.fences[plan.fence_count++] = {index, q.local.size(), 0};
   }
 }
-Status Transport::PrepareWrites(std::uint32_t count) {
+Status Transport::PrepareWrites(std::uint32_t count, std::uint32_t head) {
   if (!tracker_.Empty()) return Error("prepare while WRITE is in flight");
-  if (prepared_count_ == count) {
+  if (prepared_count_ == count && prepared_head_ == head) {
     profile_.plan_reused = true;
     return Status::OK();
   }
-  std::array<std::vector<PreparedQueue>, kJettyCount> shards;
-  const bool unsplit = std::uint64_t{max_sge_} * token_bytes_ <= max_bytes_;
-  for (std::uint32_t queue = 0; queue < kJettyCount; ++queue) {
-    auto& waves = shards[queue];
-    waves.emplace_back();
-    ForEachPipelineChunk(count, token_bytes_, workers_,
-      [&](std::uint32_t worker, std::uint32_t chunk, Range range) {
-        const auto shard = JettyRange(range, queue);
-        auto row = shard.begin;
-        const auto end = shard.end;
-        std::uint32_t offset = 0;
-        while (row < end) {
-          // The probe budgets source SGEs as well as WRs against SQ depth.
-          // Continue large requests in another drained wave without narrowing
-          // BatchGet's existing maximum request/token sizes.
-          if (waves.back().local.size() + max_sge_ > kJettyDepth) waves.emplace_back();
-          auto& q = waves.back();
-          const auto first_local = static_cast<std::uint32_t>(q.local.size());
-          const auto first_row = row;
-          const auto destination = hbm_base_ + layout_.staging + std::uint64_t{row} * token_bytes_ + offset;
-          std::uint32_t bytes = 0, sges = 0;
-          while (row < end && sges < max_sge_ && bytes < max_bytes_) {
-            const auto length = std::min(token_bytes_ - offset, max_bytes_ - bytes);
-            if (!unsplit)
-              q.sources.push_back({static_cast<std::uint32_t>(q.local.size()), row, offset});
-            q.local.push_back({0, length, source_, nullptr});
-            ++sges; bytes += length; offset += length;
-            if (offset == token_bytes_) { ++row; offset = 0; }
-          }
-          if (unsplit) {
-            // Walk the contiguous descriptor entries directly for whole-token SGEs.
-            if (!q.source_runs.empty() &&
-                q.source_runs.back().local + q.source_runs.back().count == first_local &&
-                q.source_runs.back().row + q.source_runs.back().count == first_row)
-              q.source_runs.back().count += sges;
-            else
-              q.source_runs.push_back({first_local, first_row, sges});
-          }
-          AppendPrepared(q, queue, destination, bytes, sges);
-        }
-        if (waves.back().local.size() == kJettyDepth) waves.emplace_back();
-        auto& q = waves.back();
-        auto* marker = reinterpret_cast<std::uint64_t*>(memory_ + layout_.staging) +
-            (worker * max_chunks_ + chunk) * kJettyCount + queue;
-        q.markers.push_back({marker, chunk + 1, static_cast<std::uint32_t>(q.local.size())});
-        q.local.push_back({reinterpret_cast<std::uint64_t>(marker), 8, control_, nullptr});
-        AppendPrepared(q, queue, hbm_base_ + layout_.ready + worker * sizeof(Ready) + queue * 8,
-                       8, 1, true);
-      });
-  }
-  std::size_t waves = 0;
-  for (const auto& shard : shards) waves = std::max(waves, shard.size());
   prepared_.clear();
-  for (std::size_t w = 0; w < waves; ++w) {
-    auto plan = std::make_unique<PreparedWrite>();
-    for (std::uint32_t q = 0; q < kJettyCount; ++q)
-      if (w < shards[q].size()) plan->queues[q] = std::move(shards[q][w]);
-    SealPrepared(*plan);
-    if (plan->fence_count) prepared_.push_back(std::move(plan));
-  }
+  const auto build = [&](Range stage, bool suffix) {
+    std::array<std::vector<PreparedQueue>, kMaxJettyCount> shards;
+    const bool unsplit = std::uint64_t{max_sge_} * token_bytes_ <= max_bytes_;
+    for (std::uint32_t queue = 0; queue < jetty_count_; ++queue) {
+      auto& waves = shards[queue];
+      waves.emplace_back();
+      ForEachPipelineChunk(count, token_bytes_, workers_,
+        [&](std::uint32_t worker, std::uint32_t chunk, Range range) {
+          const auto shard = JettyRange(range, queue, jetty_count_);
+          auto row = std::max(shard.begin, stage.begin);
+          const auto end = std::min(shard.end, stage.end);
+          // Preserve the legacy empty markers for the unsplit plan.
+          if (head && row >= end) return;
+          std::uint32_t offset = 0;
+          while (row < end) {
+            // The probe budgets source SGEs as well as WRs against SQ depth.
+            // Continue large requests in another drained wave without narrowing
+            // BatchGet's existing maximum request/token sizes.
+            if (waves.back().local.size() + max_sge_ > kJettyDepth) waves.emplace_back();
+            auto& q = waves.back();
+            const auto first_local = static_cast<std::uint32_t>(q.local.size());
+            const auto first_row = row;
+            const auto destination = hbm_base_ + layout_.staging + std::uint64_t{row} * token_bytes_ + offset;
+            std::uint32_t bytes = 0, sges = 0;
+            while (row < end && sges < max_sge_ && bytes < max_bytes_) {
+              const auto length = std::min(token_bytes_ - offset, max_bytes_ - bytes);
+              if (!unsplit)
+                q.sources.push_back({static_cast<std::uint32_t>(q.local.size()), row, offset});
+              q.local.push_back({0, length, source_, nullptr});
+              ++sges; bytes += length; offset += length;
+              if (offset == token_bytes_) { ++row; offset = 0; }
+            }
+            if (unsplit) {
+              // Walk the contiguous descriptor entries directly for whole-token SGEs.
+              if (!q.source_runs.empty() &&
+                  q.source_runs.back().local + q.source_runs.back().count == first_local &&
+                  q.source_runs.back().row + q.source_runs.back().count == first_row)
+                q.source_runs.back().count += sges;
+              else
+                q.source_runs.push_back({first_local, first_row, sges});
+            }
+            AppendPrepared(q, queue, destination, bytes, sges);
+          }
+          if (end < shard.end) return;
+          if (waves.back().local.size() == kJettyDepth) waves.emplace_back();
+          auto& q = waves.back();
+          auto* marker = reinterpret_cast<std::uint64_t*>(memory_ + layout_.staging) +
+              (std::uint64_t{worker} * max_chunks_ + chunk) * jetty_count_ + queue;
+          q.markers.push_back({marker, chunk + 1, static_cast<std::uint32_t>(q.local.size())});
+          q.local.push_back({reinterpret_cast<std::uint64_t>(marker), 8, control_, nullptr});
+          AppendPrepared(q, queue, hbm_base_ + layout_.ready + worker * ReadyStride(jetty_count_) + queue * 8,
+                         8, 1, true);
+        });
+    }
+    std::size_t waves = 0;
+    for (const auto& shard : shards) waves = std::max(waves, shard.size());
+    for (std::size_t w = 0; w < waves; ++w) {
+      auto plan = std::make_unique<PreparedWrite>();
+      plan->suffix = suffix;
+      for (std::uint32_t q = 0; q < jetty_count_; ++q)
+        if (w < shards[q].size()) plan->queues[q] = std::move(shards[q][w]);
+      SealPrepared(*plan);
+      if (plan->fence_count) prepared_.push_back(std::move(plan));
+    }
+  };
+  if (head) build({0, head}, false);
+  build({head, count}, head != 0);
   prepared_count_ = count;
+  prepared_head_ = head;
   return Status::OK();
 }
 void Transport::RefreshPrepared(PreparedQueue& q, const PreparedQueue::Post& post) {
@@ -379,12 +320,19 @@ void Transport::RefreshPrepared(PreparedQueue& q, const PreparedQueue::Post& pos
     *marker->value = Progress(request().sequence, marker->progress);
 
 }
-Status Transport::BeginPrepared(PreparedWrite& plan, std::uint64_t id) {
-  for (const auto& q : queues_)
-    if (q.poisoned || q.pending) return Error("queue unavailable");
+Status Transport::BeginPrepared(PreparedWrite& plan, std::uint64_t id,
+                                Profile* drain_for_credits, bool allow_drain) {
+  for (std::uint32_t q = 0; q < jetty_count_; ++q)
+    if (queues_[q].poisoned) return Error("queue unavailable");
   bool submitted = false;
   auto status = tracker_.TryBegin(id, plan.handle, plan.fences.data(), plan.fence_count, &submitted);
   if (!status.ok()) return status;
+  if (!submitted && allow_drain) {
+    status = DrainPrepared(drain_for_credits);
+    if (!status.ok()) return status;
+    status = tracker_.TryBegin(id, plan.handle, plan.fences.data(), plan.fence_count, &submitted);
+    if (!status.ok()) return status;
+  }
   if (!submitted) return Error("drained queue has insufficient credits");
   for (std::size_t i = 0; i < plan.fence_count; ++i) {
     const auto& fence = plan.fences[i];
@@ -394,10 +342,11 @@ Status Transport::BeginPrepared(PreparedWrite& plan, std::uint64_t id) {
 }
 Status Transport::PostPrepared(PreparedWrite& plan, bool refresh_sources, Profile* profile) {
   std::size_t posts = 0;
-  for (const auto& q : plan.queues) posts = std::max(posts, q.posts.size());
+  for (std::uint32_t q = 0; q < jetty_count_; ++q)
+    posts = std::max(posts, plan.queues[q].posts.size());
   // Give every Jetty a doorbell before preparing the next slice of any Jetty.
   for (std::size_t batch = 0; batch < posts; ++batch) {
-    for (std::uint32_t queue = 0; queue < kJettyCount; ++queue) {
+    for (std::uint32_t queue = 0; queue < jetty_count_; ++queue) {
       auto& q = plan.queues[queue];
       if (batch >= q.posts.size()) continue;
       const auto& post = q.posts[batch];
@@ -423,7 +372,7 @@ Status Transport::PollPrepared(std::uint64_t id, Profile* profile) {
   for (;;) {
     std::array<urma_cr_t, 8> crs;
     std::size_t count = 0;
-    auto status = cpu_urma_detail::SweepAsyncCqs(kJettyCount, next_poll_queue_, 8, 1, &count,
+    auto status = cpu_urma_detail::SweepAsyncCqs(jetty_count_, next_poll_queue_, 8, 1, &count,
         [&](std::size_t q) { return tracker_.Pending(q); },
         [&](std::size_t q, std::size_t limit, std::size_t* polled) -> Status {
           const auto n = urma_poll_jfc(queues_[q].channel.local_jfc, static_cast<int>(limit), crs.data());
@@ -440,11 +389,11 @@ Status Transport::PollPrepared(std::uint64_t id, Profile* profile) {
           std::uint64_t completed = 0;
           auto status = tracker_.Complete(q, cr.user_ctx, &completed);
           if (!status.ok()) { queues_[q].poisoned = true; return status; }
-          if (completed && completed != id) return Error("unexpected prepared completion");
+          if (completed && id && completed != id) return Error("unexpected prepared completion");
           *finished = completed != 0;
           return Status::OK();
         });
-    next_poll_queue_ = (next_poll_queue_ + 1) % kJettyCount;
+    next_poll_queue_ = (next_poll_queue_ + 1) % jetty_count_;
     if (!status.ok()) return status;
     if (count) return Status::OK();
     if ((++polls & 31) == 0 && std::chrono::steady_clock::now() >= deadline) {
@@ -453,16 +402,57 @@ Status Transport::PollPrepared(std::uint64_t id, Profile* profile) {
     }
   }
 }
-Status Transport::WriteBatch() {
+Status Transport::WaitSuffix(const std::atomic<bool>* stop) {
+  const auto* marker = memory_ + kSuffixNotifyOffset;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kTimeoutMs);
+  for (std::uint32_t polls = 0;; ++polls) {
+    const auto sequence = LoadMailboxWord(marker);
+    if (sequence == request().sequence) return Status::OK();
+    if (sequence > request().sequence) return Error("future descriptor suffix sequence");
+    if ((polls & 255U) == 0U &&
+        ((stop && stop->load(std::memory_order_acquire)) || std::chrono::steady_clock::now() >= deadline))
+      return Error("descriptor suffix wait cancelled or timed out");
+  }
+}
+
+Status Transport::DrainPrepared(Profile* profile) {
+  if (tracker_.Empty()) return Status::OK();
+  const auto begin = profile ? BatchGetProfileNowNs() : 0;
+  while (!tracker_.Empty()) {
+    auto status = PollPrepared(0, profile);
+    if (!status.ok()) return status;
+  }
+  if (profile) {
+    profile->last_cqe_ns = BatchGetProfileNowNs();
+    profile->cq_wait_ns += profile->last_cqe_ns - begin;
+  }
+  return Status::OK();
+}
+
+Status Transport::WriteBatch(const std::atomic<bool>* stop) {
   BatchGetProfileScope timer(profile_.enabled ? &profile_.write_ns : nullptr);
-  auto status = PrepareWrites(request().count);
+  auto* profile = profile_.enabled ? &profile_ : nullptr;
+  const auto count = request().count;
+  const auto head = request().reserved & kHeadStart ? kChunkRows : 0U;
+  auto status = PrepareWrites(count, head);
   if (!status.ok()) return status;
-  // Match the ordered-WRITE probe: short submissions to all four queues from
-  // their owner, then poll their tails together. Avoid waking an OpenMP team
-  // and crossing several team barriers for each short request.
+  bool suffix_ready = false;
+  // Try the suffix against available credits before draining the head.
   for (std::size_t w = 0; w < prepared_.size(); ++w) {
     auto& plan = *prepared_[w];
-    status = BeginPrepared(plan, w + 1);
+    if (plan.suffix && !suffix_ready) {
+      {
+        BatchGetProfileScope timer(profile ? &profile->suffix_ns : nullptr);
+        status = WaitSuffix(stop);
+        if (status.ok()) status = ValidateSources({head, count});
+      }
+      if (!status.ok()) {
+        const auto drained = DrainPrepared(profile);
+        return drained.ok() ? status : drained;
+      }
+      suffix_ready = true;
+    }
+    status = BeginPrepared(plan, w + 1, profile, plan.suffix);
     if (!status.ok()) return status;
     if (profile_.enabled) {
       profile_.cpu_threads = 1;
@@ -472,19 +462,17 @@ Status Transport::WriteBatch() {
         profile_.data_wrs += q.wrs.size() - q.markers.size();
       }
     }
-    status = PostPrepared(plan, true, profile_.enabled ? &profile_ : nullptr);
+    status = PostPrepared(plan, true, profile);
     if (!status.ok()) return status;
-    const auto posted = profile_.enabled ? BatchGetProfileNowNs() : 0;
-    status = PollPrepared(w + 1, profile_.enabled ? &profile_ : nullptr);
-    if (profile_.enabled) {
-      profile_.last_cqe_ns = BatchGetProfileNowNs();
-      profile_.cq_wait_ns += profile_.last_cqe_ns - posted;
-    }
+    const bool keep_head = !plan.suffix && w + 1 < prepared_.size() && prepared_[w + 1]->suffix;
+    if (keep_head) continue;
+    status = DrainPrepared(profile);
     if (!status.ok()) return status;
   }
   return status;
 }
 Status Transport::Complete(std::uint64_t sequence, Result result) {
+  if (!tracker_.Empty()) return Error("completion while payload is in flight");
   BatchGetProfileScope timer(profile_.enabled ? &profile_.done_ns : nullptr);
   auto* done = reinterpret_cast<Completion*>(memory_ + layout_.done);
   *done = {Progress(sequence, static_cast<std::uint32_t>(result)), {}};
@@ -503,16 +491,16 @@ void Transport::PrintProfile() const {
 #endif
   const auto& p = profile_;
   const auto& r = request();
-  const auto build_ns = p.write_ns - p.post_ns - p.cq_wait_ns;
+  const auto build_ns = p.write_ns - p.post_ns - p.cq_wait_ns - p.suffix_ns;
   const auto submit_ns = p.first_post_ns ? p.last_cqe_ns - p.first_post_ns : 0;
   std::fprintf(stderr,
       "CPU_PUSH_PROFILE sequence=%" PRIu64 " workers=%u rows=%u bytes=%" PRIu64
-      " header_read_us=%.1f address_read_us=%.1f build_us=%.1f post_us=%.1f cq_wait_us=%.1f"
-      " write_us=%.1f submit_to_cqe_us=%.1f done_us=%.1f"
+      " address_validate_us=%.1f build_us=%.1f post_us=%.1f cq_wait_us=%.1f"
+      " write_us=%.1f submit_to_cqe_us=%.1f done_us=%.1f suffix_wait_validate_us=%.1f"
       " data_wrs=%u ready_wrs=%u post_calls=%u waves=%u tail_cqes=%u cpu_threads=%u plan_reused=%u optimized=%u\n",
       r.sequence, r.workers, r.count, std::uint64_t{r.count} * token_bytes_,
-      p.header_read_ns / 1000.0, p.address_read_ns / 1000.0, build_ns / 1000.0, p.post_ns / 1000.0,
-      p.cq_wait_ns / 1000.0, p.write_ns / 1000.0, submit_ns / 1000.0, p.done_ns / 1000.0,
+      p.address_validate_ns / 1000.0, build_ns / 1000.0, p.post_ns / 1000.0,
+      p.cq_wait_ns / 1000.0, p.write_ns / 1000.0, submit_ns / 1000.0, p.done_ns / 1000.0, p.suffix_ns / 1000.0,
       p.data_wrs, p.ready_wrs, p.post_calls, p.waves, p.tail_cqes, p.cpu_threads,
       unsigned(p.plan_reused), optimized);
 }
@@ -526,7 +514,6 @@ Status Transport::Shutdown() {
       if (urma_delete_jetty(c.local_jetty)) return Error("delete Jetty; DMA resources retained");
       c.local_jetty = nullptr;
     }
-    q.pending = 0;
     if (c.remote_jetty) {
       if (urma_unimport_jetty(c.remote_jetty)) return Error("unimport Jetty");
       c.remote_jetty = nullptr;
@@ -543,12 +530,12 @@ Status Transport::Shutdown() {
   if (remote_) { if (urma_unimport_seg(remote_)) return Error("unimport HBM"); remote_ = nullptr; }
   if (control_) { if (urma_unregister_seg(control_)) return Error("unregister controls"); control_ = nullptr; }
   if (control_token_) { if (urma_free_token_id(control_token_)) return Error("free token"); control_token_ = nullptr; }
-  tracker_ = Tracker(kJettyCount, kJettyDepth);
+  tracker_ = Tracker(jetty_count_, kJettyDepth);
   prepared_.clear();
   done_ = {};
   prepared_count_ = UINT32_MAX;
   next_poll_queue_ = 0;
-  for (auto& q : queues_) { ResetRequests(q); q.poisoned = false; q.sequence = 0; }
+  for (auto& q : queues_) q.poisoned = false;
   std::free(memory_); memory_ = nullptr;
   context_ = nullptr;
   return Status::OK();

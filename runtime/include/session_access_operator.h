@@ -55,6 +55,14 @@ class SessionAccessOperator final : public AccessOperator {
     return op ? op->SetBatchGetKernelProfiling(enabled, detailed)
               : Status::NotInitialized("session not initialized");
   }
+  Status CopyScatterProfiles(std::vector<ScatterBatchGetCoreProfile>* out) const override {
+    auto* op = resources_->operation();
+    return op ? op->CopyScatterProfiles(out) : Status::NotInitialized("session not initialized");
+  }
+  Status CopyGatherBatchGetProfile(GatherBatchGetProfile* out) const override {
+    auto* op = resources_->operation();
+    return op ? op->CopyGatherBatchGetProfile(out) : Status::NotInitialized("session not initialized");
+  }
   Status CopyBatchGetKernelProfiles(std::vector<BatchGetKernelProfile>* profiles) const override {
     auto* op = resources_->operation();
     return op ? op->CopyBatchGetKernelProfiles(profiles)

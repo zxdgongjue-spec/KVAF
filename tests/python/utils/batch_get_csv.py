@@ -47,7 +47,7 @@ class BatchGetCsv:
         self.config.update(
             jettys_per_worker=args.jettys_per_worker if args.backend == "gather_read" else None,
             payload_bytes_per_call=args.miss_count * args.token_bytes,
-            jettys_per_core=args.jettys_per_core if args.backend == "aiv" else None,
+            jettys_per_core=args.jettys_per_core if args.backend in ("aiv", "aiv_scatter") else None,
             max_inflight_total=args.max_inflight_total if args.backend == "aiv" else None,
             gather_ddr_bytes=getattr(args, "gather_ddr_bytes", 0),
             scatter_hbm_bytes=getattr(args, "scatter_hbm_bytes", 0),

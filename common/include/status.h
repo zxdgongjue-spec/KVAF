@@ -19,6 +19,8 @@ enum class StatusCode {
   kCompletionUnknown,
   // Source compatibility for Pull; wire states remain protocol-specific.
   kInDoubt = kCompletionUnknown,
+  // Local device execution/ACL failure: changing the peer EID is not a retry.
+  kDeviceError,
 };
 
 class Status {
@@ -73,6 +75,10 @@ class Status {
 
   static Status InDoubt(std::string message) {
     return CompletionUnknown(std::move(message));
+  }
+
+  static Status DeviceError(std::string message) {
+    return Error(StatusCode::kDeviceError, std::move(message));
   }
 
   bool ok() const { return code_ == StatusCode::kOk; }

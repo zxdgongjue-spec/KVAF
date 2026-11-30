@@ -27,6 +27,10 @@ def main() -> int:
             or not hasattr(kvaf.NpuRuntime, "start_batch_get_kernel_profile")
             or not hasattr(kvaf.NpuRuntime, "batch_get_kernel_profile")
             or not hasattr(kvaf.NpuRuntime, "stop_batch_get_kernel_profile")
+            or not hasattr(kvaf.NpuRuntime, "prepare_scatter_batch_get")
+            or not hasattr(kvaf.NpuRuntime, "start_scatter_profile")
+            or not hasattr(kvaf.NpuRuntime, "scatter_profile")
+            or not hasattr(kvaf.NpuRuntime, "stop_scatter_profile")
         ):
             raise RuntimeError(
                 "KVAF NPU binding does not export NpuRuntime, DeviceAccessTable, "

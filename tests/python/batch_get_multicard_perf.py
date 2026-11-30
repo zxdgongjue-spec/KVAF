@@ -15,7 +15,8 @@ import sys
 import time
 
 from utils.get_options import (
-    add_backend_arguments, add_workload_arguments, configure_backend_help, gather_read_wave_settings, parallelism_field,
+    AIV_SEQUENTIAL_BACKENDS, add_backend_arguments, add_workload_arguments, configure_backend_help,
+    gather_read_wave_settings, parallelism_field,
     resolve_backend, validate_workload, workload_command,
 )
 from utils.perf_execution import add_execution_metadata
@@ -43,7 +44,7 @@ def run_group(args, devices, directory):
             logs.append(log)
             env = dict(os.environ, DEVICE_ID=str(device),
                        KVAF_CPU_SERVICE_ADDR=args.peer, PYTHONUNBUFFERED="1")
-            if args.backend == "aiv" and args.parallelism is None:
+            if args.backend in ("aiv", *AIV_SEQUENTIAL_BACKENDS) and args.parallelism is None:
                 # The controller uses KVAF_BATCH_GET_AIV_CORES for sweeps.
                 env.pop("KVAF_BATCH_GET_PERF_AIV_CORES", None)
             env["KVAF_REMOTE_CPU_PERF_TIMEOUT"] = str(math.ceil(args.ready_timeout + args.seconds + 60))
@@ -216,6 +217,12 @@ def write_summary(directory, isolated, concurrent, config=None):
                 ("Jetty 数 / AIV 核", "jettys_per_core"),
                 ("未完成 READ 上限 / 卡", "max_inflight_total"),
             ) if key in config]
+        if backend == "aiv_gather":
+            settings.append(("Gather SGL 大小", config.get("gather_sgl_size") or 6))
+        if backend == "aiv_scatter":
+            settings.append(("Jetty 数 / AIV 核", config.get("jettys_per_core") or "共享池（4 个）"))
+        if backend in AIV_SEQUENTIAL_BACKENDS:
+            settings.append(("可信 Get 输入", config.get("trusted_get_inputs", False)))
         report += ["## 测试配置", "", markdown_table(["参数", "值"], settings), ""]
     device_rows = [
         (r["device"], f"{r['isolated_GBps']:.3f}", f"{r['concurrent_GBps']:.3f}",
@@ -315,7 +322,8 @@ def main(argv=None):
     field = parallelism_field(args.backend)
     counts = args.parallelism
     if not counts or len(set(counts)) != len(counts):
-        parser.error(f"--{field.replace('_', '-')} requires distinct positive counts")
+        counts_help = "distinct core counts" if args.backend in AIV_SEQUENTIAL_BACKENDS else "distinct positive counts"
+        parser.error(f"--{field.replace('_', '-')} requires {counts_help}")
     for count in counts:
         args.parallelism = count
         error = validate_workload(args)
@@ -338,6 +346,10 @@ def main(argv=None):
     config.pop("summarize")
     config.pop("parallelism")
     config.pop("aicpu_workers" if field == "aiv_cores" else "aiv_cores")
+    if args.backend != "aiv_gather":
+        config.pop("gather_sgl_size")
+    if args.backend not in AIV_SEQUENTIAL_BACKENDS:
+        config.pop("trusted_get_inputs")
     config["requests"] = args.request_length  # Existing report consumers use this capacity field.
     config["build_dir"] = str(args.build_dir)
     config["output"] = str(directory)
@@ -363,8 +375,9 @@ def main(argv=None):
             isolated = [run_group(args, [device], case / f"isolated_{device}")[0] for device in args.devices]
             concurrent = run_group(args, args.devices, case / "concurrent")
             case_config = dict(config, **{field: count}, output=str(case))
-            if args.backend == "aiv":
-                for name in ("aiv_cores", "jettys_per_core"):
+            if args.backend in ("aiv", *AIV_SEQUENTIAL_BACKENDS):
+                fields = ("aiv_cores", "jettys_per_core") if args.backend == "aiv" else ("aiv_cores",)
+                for name in fields:
                     values = {result[name] for result in isolated + concurrent}
                     case_config[name] = values.pop() if len(values) == 1 else "per-device"
                 (case / "config.json").write_text(json.dumps(case_config, indent=2) + "\n")

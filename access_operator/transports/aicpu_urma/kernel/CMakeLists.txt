@@ -28,9 +28,9 @@ set(cpu_push_libraries "${KVAF_AICPU_SECUREC_LIBRARY}")
 set(cpu_push_dependencies "${KVAF_AICPU_SECUREC_LIBRARY}" "${KVAF_AICPU_SECUREC_INCLUDE_DIR}/securec.h")
 set(cpu_push_commands COMMAND "${CMAKE_COMMAND}" -E copy_if_different
     "${KVAF_AICPU_SECUREC_LIBRARY}" "${kernel_dir}/${securec_library_name}")
-set(KVAF_AICPU_CPU_PUSH_ENTRY [=[  "KvafAicpuCpuPushScatterExecutionV4": {
+set(KVAF_AICPU_CPU_PUSH_ENTRY [=[  "KvafAicpuCpuPushScatterExecutionV6": {
     "opInfo": {
-      "functionName": "KvafAicpuCpuPushScatterExecutionV4",
+      "functionName": "KvafAicpuCpuPushScatterExecutionV6",
       "kernelSo": "libkvaf_aicpu_urma.so",
       "opKernelLib": "AICPUKernel"
     }
@@ -59,6 +59,7 @@ set(device_headers "${CMAKE_CURRENT_SOURCE_DIR}/transport_internal.h"
   "${CMAKE_SOURCE_DIR}/access_operator/include/aicpu_urma/cache.h"
   "${CMAKE_SOURCE_DIR}/common/include/urma_transport.h"
   "${CMAKE_SOURCE_DIR}/runtime/include/cpu_gather.h"
+  "${CMAKE_SOURCE_DIR}/common/include/gather_prefix_layout.h"
   "${CMAKE_SOURCE_DIR}/common/include/gather_span.h"
   "${CMAKE_SOURCE_DIR}/common/include/gather_workspace.h"
   "${CMAKE_SOURCE_DIR}/common/include/gather_pull_plan.h"

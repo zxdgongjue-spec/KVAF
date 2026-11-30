@@ -6,7 +6,7 @@ dimension. The request-array length, AccessTable capacity, block layout and
 exact ``miss_count`` are independent inputs. BatchPut is used only to populate
 the remote table before measurement and is never included in the timing.
 Select implementations with --backend and eager/graph with --execution.
-Single-card runs report end-to-end and kernel time/bandwidth.
+Single-card runs report end-to-end time/bandwidth and kernel metrics when supported.
 --kernel-profile adds stage and per-worker diagnostics.
 Eager timing covers asynchronous submit plus drain (default) or one synchronous call.
 
@@ -44,12 +44,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from utils.backend import detect_torch_backend
 from utils.batch_get_csv import BatchGetCsv
-from utils.batch_get_workload import token_pattern
+from utils.batch_get_workload import generate_request_plan, sort_request_plan_prefix, token_pattern
 from utils.dsa_keys import build_dsa_keys
 from utils.get_graph import (GraphInputs, captured_get, captured_get_nodes,
-                             captured_get_resources, validate_graph_inputs)
+                             captured_get_resources, validate_aiv_gather_scatter_graphs, validate_graph_inputs)
 from utils.get_options import (
-    MAX_JETTYS_PER_CORE, add_backend_arguments, add_workload_arguments, configure_backend_help,
+    AIV_SEQUENTIAL_BACKENDS, MAX_JETTYS_PER_CORE, add_backend_arguments, add_workload_arguments, configure_backend_help,
     environment_int, resolve_backend, uses_aicpu, validate_workload, gather_read_wave_settings,
 )
 from utils.perf_execution import BenchmarkExecution, add_execution_metadata
@@ -59,14 +59,14 @@ from utils.statistics import percentile
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         allow_abbrev=False,
-        description="Measure four Get backends with the same workload and eager/graph timing.",
+        description="Measure six Get backends with the same workload and eager/graph timing.",
     )
     add_workload_arguments(parser)
     add_backend_arguments(parser)
     parser.add_argument("--iterations", type=int,
                         default=environment_int("KVAF_BATCH_GET_PERF_ITERATIONS", 100))
     parser.add_argument("--kernel-profile", action="store_true",
-                        help="add stage/worker details, including UBMEM address/MTE/drain timings; kernel bandwidth is always reported")
+                        help="add stage/worker details, including UBMEM address/MTE/drain timings")
     parser.add_argument("--output-dir", type=Path, help="directory for summary.csv and, with --kernel-profile, "
                         "profile.csv and the gather_read worker_timeline.csv, kernel_breakdown.csv "
                         "(default: reports/batch-get/<timestamp>-<backend>-d<device>)")
@@ -86,7 +86,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--graph-replays", type=int, default=5,
                         help="correctness replays with changing inputs before graph timing")
     parser.add_argument("--multi-graph-check", action="store_true",
-                        help="validate node reports, automatic scopes and caller-serialized graph/eager reuse on two streams")
+                        help="validate graph node reports and graph/eager reuse (one stream for AIV Gather/Scatter)")
     parser.add_argument("--run", action="store_true", default=os.environ.get("KVAF_RUN_NPU_TESTS") == "1",
                         help="enable a hardware run; selecting --backend also enables it")
     parser.add_argument("--get-timing", choices=("async-drain", "sync-call"), default="async-drain",
@@ -98,6 +98,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     configure_backend_help(parser, argv)
     args = parser.parse_args(argv)
     resolve_backend(args, parser)
+    if args.backend in AIV_SEQUENTIAL_BACKENDS and args.graph_api == "torch":
+        parser.error(f"{args.backend} requires --graph-api acl")
+    if args.backend == "cpu_push_scatter" and (args.execution != "eager" or args.contention_control_dir is not None):
+        if args.graph_api == "torch":
+            parser.error("AICPU Scatter graph execution requires --graph-api acl")
+        args.graph_api = "acl"
     return args
 
 
@@ -113,7 +119,10 @@ def validate_args(args: argparse.Namespace) -> str | None:
         return "multi-graph-check requires graph or both execution and a positive miss-count"
     if args.iterations <= 0:
         return "iterations must be positive"
-    if args.contention_control_dir is None and not uses_aicpu(args) and args.kernel_profile_clock_mhz <= 0:
+    if args.backend == "aiv_gather" and args.kernel_profile and (
+            args.execution != "eager" or args.get_timing != "sync-call"):
+        return "AIV Gather device profiling requires --execution eager --get-timing sync-call"
+    if profile_methods(args) and not uses_aicpu(args) and args.kernel_profile_clock_mhz <= 0:
         return "kernel-profile-clock-mhz must be positive"
     if args.contention_control_dir is not None:
         if args.output_dir is not None:
@@ -136,12 +145,44 @@ def runtime_options(args):
     )
 
 
+def profile_methods(args):
+    """Return the start, snapshot and stop methods for this run."""
+    if args.contention_control_dir is not None:
+        return ()
+    if args.backend == "aiv_gather":
+        if args.execution == "graph" or args.get_timing != "sync-call":
+            return ()
+        name = "gather_batch_get_profile"
+    elif args.backend == "aiv_scatter":
+        name = "scatter_profile"
+    else:
+        name = "batch_get_kernel_profile"
+    return f"start_{name}", name, f"stop_{name}"
+
+
+def profile_snapshot(args, runtime, graph_lease=0):
+    if args.backend == "aiv_gather":
+        return dict(runtime.gather_batch_get_profile())
+    if args.backend == "aiv_scatter":
+        return list(runtime.scatter_profile(graph_lease=graph_lease))
+    if graph_lease:
+        return list(runtime.batch_get_kernel_profile(graph_lease=graph_lease))
+    return list(runtime.batch_get_kernel_profile())
+
+
+def check_get_status(args, runtime, stream, lease=0):
+    if uses_aicpu(args) or (lease and args.backend in AIV_SEQUENTIAL_BACKENDS):
+        runtime.check_batch_get_status(stream, graph_lease=lease)
+
+
 def device_profile_ms(profiles, clock_mhz):
     if not profiles:
         raise AssertionError("missing BatchGet device timestamps")
     nanoseconds = "device_start_ns" in profiles[0]
     begin, end = (("device_start_ns", "device_finish_ns") if nanoseconds else
                   ("kernel_start_cycle", "kernel_finish_cycle"))
+    if not nanoseconds and begin not in profiles[0]:
+        begin, end = "start_cycle", "finish_cycle"
     starts, finishes = [], []
     for p in profiles:
         if ("device_start_ns" in p) != nanoseconds:
@@ -264,27 +305,103 @@ def print_gather_kernel_breakdown(execution, profiles, report):
         report.breakdown_rows.extend(rows)
 
 
-def print_measurements(args, execution, samples, profiles, report=None):
+def print_aiv_sequential_profile(args, execution, samples, stages, counters, details, host_samples=()):
+    clock = args.kernel_profile_clock_mhz
+    labels = dict(backend=args.backend, execution=execution)
+    print(f"BATCH_GET_PROFILE_CONTRACT {format_fields(labels)} "
+          "aggregation=per_sample_core_max stages_overlap=1 profiling_overhead_included=1")
+    core_samples = [[stages(core) for core in sample] for sample in samples]
+    for stage in core_samples[0][0]:
+        cycles = [max(core[stage] for core in sample) for sample in core_samples]
+        metrics = kernel_stage_metrics([c / clock / 1000 for c in cycles], cycles, 6)
+        print_profile_row("BATCH_GET_PROFILE", dict(labels, stage=stage), metrics, details, "stage", stage)
+    for index in range(args.parallelism):
+        records = [sample[index] for sample in samples]
+        metrics = {f"{stage}_us_mean": f"{statistics.mean(s[index][stage] for s in core_samples) / clock:.6f}"
+                   for stage in core_samples[0][index]}
+        metrics.update({f"{key}_mean": f"{statistics.mean(r[key] for r in records if key in r):.3f}"
+                        for key in counters if any(key in r for r in records)})
+        print_profile_row("BATCH_GET_PROFILE_CORE", dict(labels, core=records[0]["core"]),
+                          metrics, details, "core", records[0]["core"])
+    if host_samples:
+        for field in host_samples[0]:
+            values = [sample[field] / 1000 for sample in host_samples]
+            metrics = dict(mean_us=f"{statistics.mean(values):.6f}",
+                           p50_us=f"{percentile(values, .5):.6f}", p99_us=f"{percentile(values, .99):.6f}")
+            stage = field.removesuffix("_ns")
+            print_profile_row("BATCH_GET_PROFILE_HOST", dict(labels, stage=stage),
+                              metrics, details, "host", stage)
+
+
+def print_aiv_gather_profile(args, execution, profiles, details=None):
+    def stages(core):
+        return dict(
+            total=core["kernel_finish_cycle"] - core["kernel_start_cycle"],
+            input=core["input_done_cycle"] - core["kernel_start_cycle"],
+            descriptor=core["descriptor_done_cycle"] - core["input_done_cycle"],
+            notify=core["notify_done_cycle"] - core["input_done_cycle"],
+            ack=core["ack_done_cycle"] - core["notify_done_cycle"],
+            read=core["read_done_cycle"] - core["notify_done_cycle"],
+            ready_wait=core["ready_wait_cycles"],
+            read_build=core["read_build_cycles"], data_cq_wait=core["data_cq_wait_cycles"],
+        )
+
+    print_aiv_sequential_profile(args, execution, [p["cores"] for p in profiles], stages,
+                                 ("requests", "data_wrs", "data_wqebbs", "data_doorbells",
+                                  "ack_queries", "ready_queries", "window_count"),
+                                 details, [p["host"] for p in profiles])
+
+
+def print_aiv_scatter_profile(args, execution, profiles, details=None):
+    def stages(core):
+        notify = core["notify_cycle"]
+        return dict(
+            total=core["finish_cycle"] - core["start_cycle"],
+            input=core["inputs_ready_cycle"] - core["start_cycle"],
+            notify=notify - core["inputs_ready_cycle"] if notify else 0,
+            notify_to_done=core["done_cycle"] - notify if notify else 0,
+            scatter=core["scatter_cycles"], ready_wait=core["ready_wait_cycles"],
+        )
+
+    cpu_fields = ("cpu_header_ns", "cpu_descriptor_ns", "cpu_comm_ns",
+                  "cpu_write_ns", "cpu_post_ns", "cpu_cq_wait_ns")
+    cpu_samples = [{key: sample[0][key] for key in cpu_fields} for sample in profiles]
+    print_aiv_sequential_profile(args, execution, profiles, stages,
+                                 ("requests", "bytes", "scatter_chunks", "window_count"), details, cpu_samples)
+
+
+def print_measurements(args, execution, samples, profiles, report=None, *, e2e_timing_source="host_perf_counter"):
     """Keep end-to-end and operator wall time distinct; count payload once."""
-    scopes = [("end_to_end", samples, "npu_event" if execution == "graph" else "host_perf_counter")]
-    if len(profiles) != len(samples) or any(len(p) != args.parallelism for p in profiles):
-        raise AssertionError("BatchGet profile sample/worker count mismatch")
-    scopes.append(("kernel", [device_profile_ms(p, args.kernel_profile_clock_mhz) for p in profiles],
-                   "device_ns" if uses_aicpu(args) else "device_cycles"))
     payload = args.miss_count * args.token_bytes
+    scopes = [("end_to_end", samples, e2e_timing_source, payload)]
+    windowed = False
+    if profiles is not None:
+        cores = [p["cores"] for p in profiles] if args.backend == "aiv_gather" else profiles
+        if len(cores) != len(samples) or any(len(p) != args.parallelism for p in cores):
+            raise AssertionError("BatchGet profile sample/worker count mismatch")
+        kernel_payload = payload
+        if args.backend in AIV_SEQUENTIAL_BACKENDS:
+            windowed = any(p.get("window_count", 1) > 1 for sample in cores for p in sample)
+            if windowed:
+                kernel_payload = sum(p["requests"] for p in cores[0]) * args.token_bytes
+        scopes.append(("kernel", [device_profile_ms(p, args.kernel_profile_clock_mhz) for p in cores],
+                       "device_ns" if uses_aicpu(args) else "device_cycles", kernel_payload))
     measurements = {}
     timing = args.get_timing if execution == "eager" else "graph-replay-wait"
-    for scope, durations, source in scopes:
+    for scope, durations, source, scope_payload in scopes:
         mean = statistics.mean(durations)
         if mean <= 0:
             raise AssertionError("nonpositive BatchGet timing")
         p50, p90, p99 = (percentile(durations, q) for q in (.5, .9, .99))
         metrics = dict(mean_us=f"{mean * 1000:.6f}", p50_us=f"{p50 * 1000:.6f}",
                        p90_us=f"{p90 * 1000:.6f}", p99_us=f"{p99 * 1000:.6f}",
-                       mean_GBps=f"{payload / mean / 1e6:.6f}", p50_GBps=f"{payload / p50 / 1e6:.6f}",
-                       p99_GBps=f"{payload / p99 / 1e6:.6f}", mean_GiBps=f"{payload / (mean / 1000) / 1024**3:.6f}")
+                       mean_GBps=f"{scope_payload / mean / 1e6:.6f}", p50_GBps=f"{scope_payload / p50 / 1e6:.6f}",
+                       p99_GBps=f"{scope_payload / p99 / 1e6:.6f}",
+                       mean_GiBps=f"{scope_payload / (mean / 1000) / 1024**3:.6f}")
         measurements["e2e" if scope == "end_to_end" else scope] = metrics
         cleanup_excluded = scope == "kernel" or execution == "graph"
+        window_info = (f"profile_scope=last_window profiled_payload_bytes={scope_payload} "
+                       if scope == "kernel" and windowed else "")
         print(
             f"BATCH_GET_RESULT backend={args.backend} execution={execution} "
             f"execution_mode={args.execution_mode} scope={scope} "
@@ -293,15 +410,20 @@ def print_measurements(args, execution, samples, profiles, report=None):
             f"request_length={args.request_length} miss_count={args.miss_count} "
             f"token_bytes={args.token_bytes} payload_bytes_per_call={payload} workers={args.parallelism} "
             f"{format_fields(metrics)} "
-            f"timing_source={source} profiling_enabled=1 detail_output_enabled={int(args.kernel_profile)} "
+            f"{window_info}timing_source={source} profiling_enabled={int(profiles is not None)} "
+            f"detail_output_enabled={int(args.kernel_profile and profiles is not None)} "
             "input_updates_and_validation_excluded=1 profile_readback_excluded=1",
             flush=True,
         )
     if report is not None:
         report.add_summary(execution, measurements)
-    if args.kernel_profile:
+    if args.kernel_profile and profiles is not None:
         details = [] if report is not None and report.profile_path is not None else None
-        if uses_aicpu(args):
+        if args.backend == "aiv_gather":
+            print_aiv_gather_profile(args, execution, profiles, details)
+        elif args.backend == "aiv_scatter":
+            print_aiv_scatter_profile(args, execution, profiles, details)
+        elif uses_aicpu(args):
             print_aicpu_details(args, execution, profiles, details)
             if args.backend == "gather_read":
                 print_gather_kernel_breakdown(execution, profiles, report)
@@ -468,21 +590,20 @@ def check_multiple_graphs(args, runtime, torch, kvaf, make_plan, device_table,
 
 def run_graph_benchmark(args, runtime, torch, kvaf, make_plan, device_table,
                          miss_count, output, check_output, execution=None, report=None):
-    execution = execution or BenchmarkExecution(
-        kvaf, transport=args.transport,
-        executor="aicpu" if uses_aicpu(args) else "aiv",
-        algorithm={"gather_read": "gather", "cpu_push_scatter": "scatter"}.get(args.backend, "direct"),
-        get_capacity=args.request_length,
-        gather_data_jettys=args.jettys_per_worker,
-        gather_ddr_bytes=getattr(args, "gather_ddr_bytes", 0), scatter_hbm_bytes=getattr(args, "scatter_hbm_bytes", 0),
-        gather_read_wave_wrs=getattr(args, "gather_read_wave_wrs", None),
-    )
+    execution = execution or benchmark_execution(args, kvaf)
     stream = torch.npu.current_stream()
     if args.multi_graph_check:
-        check_multiple_graphs(args, runtime, torch, kvaf, make_plan, device_table,
-                              miss_count, output, check_output, execution, stream)
-        check_graph_resource_scopes(args, runtime, torch, kvaf, make_plan, device_table,
-                                    miss_count, output, check_output, execution, stream)
+        if args.backend in AIV_SEQUENTIAL_BACKENDS:
+            plan = make_plan()
+            validate_aiv_gather_scatter_graphs(
+                runtime, torch, kvaf, execution.get_config, stream, device_table,
+                plan, output, args.miss_count,
+                lambda result, count: check_output(plan, count, result=result), guard=0)
+        else:
+            check_multiple_graphs(args, runtime, torch, kvaf, make_plan, device_table,
+                                  miss_count, output, check_output, execution, stream)
+            check_graph_resource_scopes(args, runtime, torch, kvaf, make_plan, device_table,
+                                        miss_count, output, check_output, execution, stream)
     inputs = GraphInputs(make_plan, miss_count, output, stream)
 
     def submit(options):
@@ -490,8 +611,7 @@ def run_graph_benchmark(args, runtime, torch, kvaf, make_plan, device_table,
                           inputs.fixed[2], output, stream=stream, **options)
 
     def check(plan, count, lease=0):
-        if uses_aicpu(args):
-            runtime.check_batch_get_status(stream, graph_lease=lease)
+        check_get_status(args, runtime, stream, lease)
         check_output(plan, count)
 
     inputs.prepare(args.miss_count)
@@ -505,7 +625,9 @@ def run_graph_benchmark(args, runtime, torch, kvaf, make_plan, device_table,
         validate_graph_inputs(graph, inputs, check_captured, args.miss_count, args.graph_replays)
         if args.graph_api == "acl":
             timed_replay = graph.replay_timed
+            timing_source = "acl_event_native"
         else:
+            timing_source = "torch_npu_event"
             start_event = torch.npu.Event(enable_timing=True)
             end_event = torch.npu.Event(enable_timing=True)
 
@@ -521,14 +643,16 @@ def run_graph_benchmark(args, runtime, torch, kvaf, make_plan, device_table,
             inputs.prepare(args.miss_count)
             timed_replay()
             check_captured(inputs.fixed, args.miss_count)
-        durations, profiles = [], []
+        durations = []
+        profiles = None if args.backend == "aiv_gather" else []
         for iteration in range(args.iterations):
             inputs.prepare(args.miss_count)
             durations.append(timed_replay())
             check_captured(inputs.fixed, args.miss_count)
-            profiles.append(list(runtime.batch_get_kernel_profile(graph_lease=graph.leases[0])))
+            if profiles is not None:
+                profiles.append(profile_snapshot(args, runtime, graph.leases[0]))
         graph.validated = True
-        print_measurements(args, "graph", durations, profiles, report)
+        print_measurements(args, "graph", durations, profiles, report, e2e_timing_source=timing_source)
         print(f"BATCH_GET_GRAPH_PASS backend={args.backend} api={args.graph_api} "
               "mutable_inputs=1 partial_and_empty_prefixes=1 verification=every_replay_full_output", flush=True)
 
@@ -597,38 +721,6 @@ def check_graph_resource_scopes(args, runtime, torch, kvaf, make_plan, device_ta
     print(f"BATCH_GET_GRAPH_RESOURCES_PASS backend={args.backend} api={args.graph_api} "
           "automatic_nodes=1 streams=2 caller_serialized=1 shared_output=1 "
           "graph_eager_interleave=1 survivor_replayed=1", flush=True)
-
-
-def sort_request_plan_prefix(
-    torch: object,
-    address_table: object,
-    indices: object,
-    offsets: object,
-    output_indices: object,
-    active_count: int,
-) -> tuple[object, object, object]:
-    """Sort active requests by resolved table entry and offset."""
-    if active_count <= 1:
-        return indices, offsets, output_indices
-
-    active_indices = indices[:active_count]
-    active_offsets = offsets[:active_count]
-    active_output_indices = output_indices[:active_count]
-    entry_addresses = address_table.index_select(
-        0, active_indices.to(torch.int64)
-    )
-    # Every valid table entry owns one non-overlapping, fixed-size block, so
-    # sorting the resolved remote byte address is equivalent to sorting first
-    # by the actual slot ID and then by the offset inside that slot.
-    sort_keys = entry_addresses + active_offsets.to(torch.int64)
-    _, permutation = torch.sort(sort_keys)
-    sorted_indices = active_indices.index_select(0, permutation)
-    sorted_offsets = active_offsets.index_select(0, permutation)
-    sorted_output_indices = active_output_indices.index_select(0, permutation)
-    indices[:active_count].copy_(sorted_indices)
-    offsets[:active_count].copy_(sorted_offsets)
-    output_indices[:active_count].copy_(sorted_output_indices)
-    return indices, offsets, output_indices
 
 
 def print_samples(
@@ -894,6 +986,24 @@ def print_kernel_profile(
                           metrics, details, "core", core)
 
 
+def resolve_kernel_paths(args):
+    direct_kernel = "kvaf_execute_batch_get_kernels.o"
+    get_kernel = {
+        "aiv_gather": "kvaf_gather_batch_get_kernels.o",
+        "aiv_scatter": "kvaf_scatter_batch_get_kernels.o",
+    }.get(args.backend, direct_kernel)
+    put_kernel = "kvaf_execute_batch_put_kernels.o"
+    if args.build_dir is not None:
+        return args.build_dir / "bin" / get_kernel, args.build_dir / "bin" / put_kernel
+    bin_dir = Path(__file__).resolve().parents[2] / "build-npu/bin"
+    kernel = Path(os.environ.get(
+        "KVAF_BATCH_GET_KERNEL", os.environ.get("KVAF_AIV_BATCH_GET_KERNEL", str(bin_dir / get_kernel))))
+    if args.backend in AIV_SEQUENTIAL_BACKENDS and kernel.name in (
+            direct_kernel, "kvaf_sequential_batch_get_kernels.o"):
+        kernel = kernel.with_name(get_kernel)
+    return kernel, Path(os.environ.get("KVAF_BATCH_PUT_KERNEL", str(kernel.with_name(put_kernel))))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     error = validate_args(args)
@@ -920,10 +1030,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "FAIL: rebuild KVAF with the selected NPU backend and Python bindings."
         )
         return 2
-    if args.contention_control_dir is None and not all(
-        hasattr(kvaf.NpuRuntime, method)
-        for method in ("start_batch_get_kernel_profile", "stop_batch_get_kernel_profile", "batch_get_kernel_profile")
-    ):
+    if not all(hasattr(kvaf.NpuRuntime, method) for method in profile_methods(args)):
         print(
             "FAIL: the loaded KVAF binding does not expose BatchGet kernel profiling",
             file=sys.stderr,
@@ -933,25 +1040,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("SKIP: select --backend or pass --run on the A5/CANN target")
         return 0
 
-    build_dir = args.build_dir or Path(__file__).resolve().parents[2] / "build-npu"
-    kernel = (build_dir / "bin/kvaf_execute_batch_get_kernels.o" if args.build_dir is not None else Path(
-        os.environ.get(
-            "KVAF_BATCH_GET_KERNEL",
-            os.environ.get("KVAF_AIV_BATCH_GET_KERNEL", str(build_dir / "bin/kvaf_execute_batch_get_kernels.o")),
-        )
-    ))
+    kernel, batch_put_kernel = resolve_kernel_paths(args)
     if not uses_aicpu(args) and not kernel.is_file():
         print(
             "FAIL: KVAF_BATCH_GET_KERNEL must name the built kernel object",
             file=sys.stderr,
         )
         return 2
-    batch_put_kernel = (build_dir / "bin/kvaf_execute_batch_put_kernels.o" if args.build_dir is not None else Path(
-        os.environ.get(
-            "KVAF_BATCH_PUT_KERNEL",
-            str(kernel.with_name("kvaf_execute_batch_put_kernels.o")),
-        )
-    ))
     if not uses_aicpu(args) and not batch_put_kernel.is_file():
         print(
             "FAIL: KVAF_BATCH_PUT_KERNEL must name the built BatchPut kernel object",
@@ -984,6 +1079,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     return result
 
 
+def benchmark_execution(args, kvaf, kernel="", batch_put_kernel=""):
+    return BenchmarkExecution(
+        kvaf, transport=args.transport,
+        executor="aicpu" if uses_aicpu(args) else "aiv",
+        algorithm={"gather_read": "gather", "cpu_push_scatter": "scatter",
+                   "aiv_gather": "gather", "aiv_scatter": "scatter"}.get(args.backend, "direct"),
+        put_capacity=min(args.populate_chunk_entries, args.table_capacity),
+        get_capacity=args.request_length, get_cores=args.parallelism or 0, get_jettys=args.jettys_per_core or 0,
+        put_cores=0 if args.backend in ("aiv", *AIV_SEQUENTIAL_BACKENDS) else args.parallelism,
+        gather_data_jettys=args.jettys_per_worker,
+        get_kernel="" if uses_aicpu(args) else str(kernel),
+        put_kernel="" if uses_aicpu(args) else str(batch_put_kernel),
+        max_inflight_total=args.max_inflight_total,
+        gather_ddr_bytes=getattr(args, "gather_ddr_bytes", 0), scatter_hbm_bytes=getattr(args, "scatter_hbm_bytes", 0),
+        gather_read_wave_wrs=getattr(args, "gather_read_wave_wrs", None),
+        gather_sgl_size=args.gather_sgl_size, trusted_get_inputs=args.trusted_get_inputs,
+    )
+
+
 def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, report=None):
     device_id = args.device_id
     request_length = args.request_length
@@ -999,20 +1113,7 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
     torch.manual_seed(args.seed)
     device = f"npu:{device_id}"
 
-    execution = BenchmarkExecution(
-        kvaf, transport=args.transport,
-        executor="aicpu" if uses_aicpu(args) else "aiv",
-        algorithm={"gather_read": "gather", "cpu_push_scatter": "scatter"}.get(args.backend, "direct"),
-        put_capacity=min(args.populate_chunk_entries, table_capacity),
-        get_capacity=request_length, get_cores=args.parallelism or 0, get_jettys=args.jettys_per_core or 0,
-        put_cores=0 if args.backend == "aiv" else args.parallelism,
-        gather_data_jettys=args.jettys_per_worker,
-        get_kernel="" if uses_aicpu(args) else str(kernel),
-        put_kernel="" if uses_aicpu(args) else str(batch_put_kernel),
-        max_inflight_total=args.max_inflight_total,
-        gather_ddr_bytes=getattr(args, "gather_ddr_bytes", 0), scatter_hbm_bytes=getattr(args, "scatter_hbm_bytes", 0),
-        gather_read_wave_wrs=getattr(args, "gather_read_wave_wrs", None),
-    )
+    execution = benchmark_execution(args, kvaf, kernel, batch_put_kernel)
     runtime = kvaf.NpuRuntime(
         **runtime_options(args),
         **execution.runtime_kwargs)
@@ -1020,25 +1121,41 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
     table = None
     device_table = None
     kernel_profile_started = False
+    methods = profile_methods(args)
+
+    def stop_profile():
+        nonlocal kernel_profile_started
+        getattr(runtime, methods[2])()
+        kernel_profile_started = False
+        print("BATCH_GET_KERNEL_PROFILE_DISABLED")
+
     try:
         print("BATCH_GET_PERF_PHASE_BEGIN phase=initialize", flush=True)
         runtime.initialize(ddr_bytes, block_bytes)
         print("BATCH_GET_PERF_PHASE_DONE phase=initialize", flush=True)
-        if args.backend == "aiv":
+        if args.backend in ("aiv", *AIV_SEQUENTIAL_BACKENDS):
             resources = runtime.get_execution_resources(execution.get_config)
             args.parallelism = args.aiv_cores = resources.cores
-            args.jettys_per_core = resources.jettys
+            # Scatter reports the configured payload Jettys separately from the session budget.
+            if args.backend == "aiv":
+                args.jettys_per_core = resources.jettys
             error = validate_workload(args)
             if error:
                 raise ValueError(error)
             if report is not None:
-                report.config.update(aiv_cores=resources.cores, jettys_per_core=resources.jettys)
+                report.config["aiv_cores"] = resources.cores
+                if args.backend == "aiv":
+                    report.config["jettys_per_core"] = resources.jettys
         timing = {
             "sync-call": "synchronous_batch_get",
             "async-drain": "async_submit_to_drain",
         }[args.get_timing]
         gather_links = (f"jettys_per_worker={args.jettys_per_worker} control_jettys_per_worker=1 "
                         ) if args.backend == "gather_read" else ""
+        if args.backend == "aiv_gather":
+            gather_links = f"gather_sgl_size={args.gather_sgl_size or 6} "
+        if args.backend in AIV_SEQUENTIAL_BACKENDS:
+            gather_links += f"trusted_get_inputs={int(args.trusted_get_inputs)} "
         print(
             "BATCH_GET_PERF_CONFIG "
             f"execution_mode={args.execution_mode} "
@@ -1166,54 +1283,9 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
         # exact same remote working set as contiguous.
         contiguous_source_token_ids = request_ids % total_tokens
 
-        def create_request_plan() -> tuple[object, object, object]:
-            if args.source_access_pattern == "random":
-                # Preserve the established benchmark's full-table random source
-                # distribution as the default behavior.
-                indices = torch.randint(
-                    0,
-                    table_capacity,
-                    (request_length,),
-                    dtype=torch.int32,
-                    device=device,
-                )
-                token_slots = torch.randint(
-                    0,
-                    tokens_per_block,
-                    (request_length,),
-                    dtype=torch.int32,
-                    device=device,
-                )
-            else:
-                source_token_ids = contiguous_source_token_ids
-                if args.source_access_pattern == "shuffled-contiguous":
-                    source_token_ids = contiguous_source_token_ids.clone()
-                    active_permutation = torch.randperm(
-                        miss_count_value, device=device
-                    )
-                    source_token_ids[:miss_count_value].copy_(
-                        contiguous_source_token_ids[:miss_count_value].index_select(
-                            0, active_permutation
-                        )
-                    )
-                indices = (source_token_ids // tokens_per_block).to(torch.int32)
-                token_slots = (source_token_ids % tokens_per_block).to(torch.int32)
-            offsets = token_slots * token_bytes
-            output_indices = (
-                request_ids.to(torch.int32)
-                if args.output_access_pattern == "contiguous"
-                else torch.randperm(request_length, device=device).to(torch.int32)
-            )
-            if args.sort_input_indices:
-                indices, offsets, output_indices = sort_request_plan_prefix(
-                    torch,
-                    device_table.addresses,
-                    indices,
-                    offsets,
-                    output_indices,
-                    miss_count_value,
-                )
-            return indices, offsets, output_indices
+        def create_request_plan():
+            return generate_request_plan(torch, args, device, request_ids, device_table.addresses,
+                                         contiguous_source_token_ids)
 
         def check_output(plan, count, full=True, *, result=output):
             if not count:
@@ -1241,20 +1313,25 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
                                   stream=stream, **options)
 
             def check(plan, lease):
-                if uses_aicpu(args):
-                    runtime.check_batch_get_status(torch.npu.current_stream(), graph_lease=lease)
+                check_get_status(args, runtime, torch.npu.current_stream(), lease)
                 check_output(plan, args.miss_count, full=False)
 
             run_worker(kvaf, torch, args, runtime, execution, output,
                        create_request_plan, submit, check)
             return 0
 
-        runtime.start_batch_get_kernel_profile(detailed=args.kernel_profile and args.backend == "ubmem")
-        kernel_profile_started = True
-        print("BATCH_GET_KERNEL_PROFILE_ENABLED units=" + ("ns" if uses_aicpu(args) else "cycles"))
+        if methods:
+            if args.backend in AIV_SEQUENTIAL_BACKENDS:
+                getattr(runtime, methods[0])()
+            else:
+                runtime.start_batch_get_kernel_profile(detailed=args.kernel_profile and args.backend == "ubmem")
+            kernel_profile_started = True
+            print("BATCH_GET_KERNEL_PROFILE_ENABLED units=" + ("ns" if uses_aicpu(args) else "cycles"))
 
+        kernel_contract = ("kernel=first_worker_entry_to_last_worker_exit kernel_includes_cpu_and_network_waits=1 "
+                           if methods else "")
         print("BATCH_GET_TIMING_CONTRACT end_to_end=call_to_device_completion "
-              "kernel=first_worker_entry_to_last_worker_exit kernel_includes_cpu_and_network_waits=1 "
+              f"{kernel_contract}"
               f"profile_overhead_included={int(kernel_profile_started)} detail_output_enabled={int(args.kernel_profile)} "
               f"eager_get_timing={args.get_timing} "
               "bandwidth=useful_payload_once")
@@ -1293,7 +1370,7 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
         submit_samples: list[float] = []
         synchronize_samples: list[float] = []
         batch_get_samples: list[float] = []
-        kernel_profile_samples: list[list[dict[str, object]]] = []
+        kernel_profile_samples = [] if kernel_profile_started else None
         for _ in range(args.iterations):
             indices, offsets, output_indices = create_request_plan()
             output.zero_()
@@ -1323,7 +1400,8 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
             if uses_aicpu(args):
                 runtime.check_batch_get_status(torch.npu.current_stream())
             check_output((indices, offsets, output_indices), miss_count_value)
-            kernel_profile_samples.append(list(runtime.batch_get_kernel_profile()))
+            if kernel_profile_samples is not None:
+                kernel_profile_samples.append(profile_snapshot(args, runtime))
 
         if args.get_timing != "sync-call":
             print_samples(
@@ -1355,12 +1433,12 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
         )
         print_measurements(args, "eager", batch_get_samples, kernel_profile_samples, report)
         if args.execution == "both":
+            if args.backend == "aiv_gather" and kernel_profile_started:
+                stop_profile()
             run_graph_benchmark(args, runtime, torch, kvaf, create_request_plan,
                                 device_table, miss_count, output, check_output, execution, report)
         if kernel_profile_started:
-            runtime.stop_batch_get_kernel_profile()
-            print("BATCH_GET_KERNEL_PROFILE_DISABLED")
-        kernel_profile_started = False
+            stop_profile()
         print("BATCH_GET_PERF_PHASE_DONE phase=batch_get")
         execution.release_output(runtime)
         return 0
@@ -1375,7 +1453,7 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
         print("BATCH_GET_PERF_PHASE_BEGIN phase=shutdown")
         if kernel_profile_started and runtime.initialized:
             try:
-                runtime.stop_batch_get_kernel_profile()
+                getattr(runtime, methods[2])()
             except Exception as error:
                 print(
                     "BATCH_GET_KERNEL_PROFILE_DISABLE_ERROR "

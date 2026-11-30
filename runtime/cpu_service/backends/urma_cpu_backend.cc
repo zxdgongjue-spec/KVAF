@@ -3,6 +3,7 @@
 #include "memory/cpu_ddr_registration.h"
 #include "memory/cpu_shared_registration.h"
 #include "cpu_service/urma/cpu_urma_channel.h"
+#include "batch_get_profile.h"
 #include "urma_transport.h"
 #include "peer_protocol.h"
 #include "cpu_service/urma/cpu_urma_discovery.h"
@@ -11,6 +12,7 @@
 #include "cpu_gather_executor.h"
 #include "gather_workspace.h"
 #include "cpu_service/push/cpu_push_get_worker.h"
+#include "cpu_service/push/aiv_cpu_push_get_worker.h"
 #include "cpu_pull_urma.h"
 
 #include <dlfcn.h>
@@ -38,6 +40,7 @@
 #include <string>
 #include <stdexcept>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -445,13 +448,25 @@ class CpuGatherWorker {
                   std::size_t threads, std::size_t min_bytes,
                   CpuGatherMode mode, uint64_t control_address = 0U,
                   void* workspace_memory = nullptr, uint64_t workspace_base = 0U,
-                  uint64_t workspace_bytes = 0U)
+                  uint64_t workspace_bytes = 0U, uint64_t session_id = 0U,
+                  uint32_t lane = 0U, bool affinity = false, std::size_t cpu_offset = 0U,
+                  peer::GatherReadMode read_mode = peer::GatherReadMode::kAicpu)
       : memory_(static_cast<std::uint8_t*>(workspace_memory ? workspace_memory : memory)),
         base_(workspace_memory ? workspace_base : base),
         bytes_(workspace_memory ? workspace_bytes : bytes),
         control_(reinterpret_cast<peer::GatherControl*>(memory_ +
             (control_address ? control_address - base_ : peer::GatherControlOffset(bytes_)))),
-        executor_(memory, base, threads, min_bytes, ToGatherWaitMode(mode), memory_, base_), mode_(mode) {
+        executor_(memory, base, threads, min_bytes, ToGatherWaitMode(mode), memory_, base_,
+                  affinity, cpu_offset, read_mode), mode_(mode),
+        session_id_(session_id), lane_(lane),
+        max_spans_(read_mode == peer::GatherReadMode::kAiv ? peer::kMaxGatherSpans : UINT32_MAX) {
+    const char* profile = std::getenv("KVAF_GATHER_PROFILE");
+    profile_enabled_ = profile && std::strcmp(profile, "1") == 0;
+    if (profile_enabled_) {
+      executor_.EnableProfiling();
+      profile_samples_.resize(512U);
+      for (auto& sample : profile_samples_) sample.threads.resize(executor_.MaxThreads());
+    }
     std::memset(control_, 0, sizeof(*control_));
     peer::GatherBarrier();
     worker_ = std::thread(&CpuGatherWorker::Run, this);
@@ -459,13 +474,74 @@ class CpuGatherWorker {
   ~CpuGatherWorker() {
     stop_.store(true, std::memory_order_release);
     worker_.join();
+    DumpProfiles();
   }
  private:
+  struct ProfileSample {
+    uint64_t sequence{}, observed_ns{}, done_ns{}, notify_poll_window_ns{};
+    uint64_t start_ack_ns{}, prepare_ns{}, copy_ns{}, ack_ns{};
+    std::size_t active_threads{};
+    peer::GatherDescriptorHeader header{};
+    peer::CpuGatherCopyProfile copy{};
+    std::vector<peer::CpuGatherThreadProfile> threads;
+    bool valid{}, notify_poll_window_valid{};
+  };
+
+  void DumpProfiles() const {
+    if (!profile_enabled_) return;
+    Log("CPU_GATHER_PROFILE_BUFFER session=%" PRIu64 " lane=%u samples=%zu capacity=%zu"
+        " dropped=%zu\n", session_id_, lane_, profile_count_, profile_samples_.size(),
+        profile_dropped_);
+    for (std::size_t index = 0U; index < profile_count_; ++index) {
+      const auto& sample = profile_samples_[index];
+      const auto& copy = sample.copy;
+      Log("CPU_GATHER_PROFILE session=%" PRIu64 " lane=%u sequence=%" PRIu64
+          " rows=%u bytes=%u active_threads=%zu prepare_ns=%" PRIu64
+          " copy_ns=%" PRIu64 " ack_ns=%" PRIu64 " total_ns=%" PRIu64
+          " observed_ns=%" PRIu64 " done_ns=%" PRIu64
+          " start_ack_ns=%" PRIu64 " notify_poll_window_ns=%" PRIu64
+          " notify_poll_window_valid=%u dispatch_to_copy_ns=%" PRIu64
+          " join_wait_ns=%" PRIu64 " result=%s\n",
+          session_id_, lane_, sample.sequence, sample.header.span_count, sample.header.total_bytes,
+          sample.active_threads, sample.prepare_ns, sample.copy_ns, sample.ack_ns,
+          sample.done_ns - sample.observed_ns, sample.observed_ns, sample.done_ns,
+          sample.start_ack_ns, sample.notify_poll_window_ns,
+          sample.notify_poll_window_valid ? 1U : 0U,
+          sample.valid ? copy.begin_ns - copy.publish_ns : 0U,
+          sample.valid ? copy.done_ns - copy.coordinator_done_ns : 0U,
+          sample.valid ? "ok" : "error");
+      for (std::size_t worker = 0U; worker < sample.active_threads; ++worker) {
+        const auto& thread = sample.threads[worker];
+        Log("CPU_GATHER_THREAD_PROFILE session=%" PRIu64 " lane=%u sequence=%" PRIu64
+            " worker=%zu tid=%" PRIu64 " cpu=%d wait_path=%u bytes=%" PRIu64
+            " ready_ns=%" PRIu64 " start_ns=%" PRIu64 " done_ns=%" PRIu64
+            " ready_delay_ns=%" PRIu64 " start_delay_ns=%" PRIu64
+            " copy_ns=%" PRIu64 " barrier_ns=%" PRIu64 " work_ns=%" PRIu64
+            " thread_cpu_ns=%" PRIu64 " cpu_time_valid=%u progress_publications=%" PRIu64 "\n",
+            session_id_, lane_, sample.sequence, worker, thread.tid, thread.cpu,
+            thread.wait_path ? 1U : 0U, thread.bytes, thread.ready_ns, thread.start_ns, thread.done_ns,
+            thread.ready_ns - copy.publish_ns, thread.start_ns - copy.begin_ns,
+            thread.copy_done_ns - thread.start_ns, thread.done_ns - thread.copy_done_ns,
+            thread.done_ns - thread.start_ns, thread.thread_cpu_ns,
+            thread.cpu_time_valid ? 1U : 0U, thread.progress_publications);
+      }
+    }
+  }
+
   void Run() {
+    executor_.BindWorker(0U);
     std::uint64_t last = 0U;
+    uint64_t last_idle_poll_ns = 0U;
+    uint32_t poll_count = 0U;
     while (!stop_.load(std::memory_order_acquire)) {
+      // One timestamped idle poll in 256, rather than a clock read on every
+      // spin. The resulting window bounds local visibility-to-observation;
+      // it cannot measure the remote publish-to-visibility delay.
+      const auto poll_start = profile_enabled_ && (poll_count++ & 255U) == 0U
+          ? BatchGetProfileNowNs() : 0U;
       const auto sequence = __atomic_load_n(&control_->notify, __ATOMIC_ACQUIRE);
       if (!sequence || sequence == last || (sequence & peer::kGatherErrorBit)) {
+        if (poll_start != 0U) last_idle_poll_ns = poll_start;
         if (mode_ == CpuGatherMode::kPassive)
           std::this_thread::sleep_for(std::chrono::microseconds(20));
         else
@@ -473,22 +549,74 @@ class CpuGatherWorker {
         continue;
       }
       last = sequence;
+      const auto service_start = profile_enabled_ ? BatchGetProfileNowNs() : 0U;
+      const auto notify_poll_window = last_idle_poll_ns != 0U
+          ? service_start - last_idle_poll_ns : 0U;
+      const bool notify_poll_window_valid = last_idle_poll_ns != 0U;
+      last_idle_poll_ns = 0U;
+      poll_count = 0U;
       __atomic_store_n(&control_->ack, peer::GatherStartedAck(sequence), __ATOMIC_RELEASE);
       peer::GatherBarrier();
+      const auto start_ack_end = profile_enabled_ ? BatchGetProfileNowNs() : 0U;
       const auto address = __atomic_load_n(&control_->command, __ATOMIC_ACQUIRE);
       bool valid = false;
+      std::size_t active_threads = 0U;
+      uint64_t prepare_ns = 0U, copy_ns = 0U;
+      peer::GatherDescriptorHeader profile_header{};
       try {
-        valid = executor_.PrepareDirect(bytes_, address, sequence, UINT32_MAX, control_, &stop_) != 0U
-                && executor_.Copy();
+        {
+          BatchGetProfileScope timer(profile_enabled_ ? &prepare_ns : nullptr);
+          active_threads = executor_.PrepareDirect(bytes_, address, sequence, max_spans_,
+                                                   control_, &stop_);
+        }
+        valid = active_threads != 0U;
+        if (valid) {
+          // PrepareDirect validated the address/header; the caller retains this
+          // descriptor until the final ACK. Never dereference an invalid request
+          // just to obtain profile metadata.
+          if (profile_enabled_)
+            std::memcpy(&profile_header, memory_ + (address - base_), sizeof(profile_header));
+          BatchGetProfileScope timer(profile_enabled_ ? &copy_ns : nullptr);
+          valid = executor_.Copy();
+        }
       } catch (const std::exception& error) {
         Log("[KVAF_CPU] GatherRead failed: %s\n", error.what());
         valid = false;
       }
+      const auto ack_start = profile_enabled_ ? BatchGetProfileNowNs() : 0U;
       peer::GatherDescriptorHeader* header = nullptr;
-      if (valid || (address % 64U == 0U && peer::GatherRange(base_, peer::GatherControlOffset(bytes_),
-                                                            address, sizeof(*header))))
+      if (valid || (address % 64U == 0U &&
+          peer::GatherRange(base_, peer::GatherControlOffset(bytes_), address,
+                            sizeof(*header)))) {
         header = reinterpret_cast<peer::GatherDescriptorHeader*>(memory_ + (address - base_));
+      }
       peer::FinishGatherCopy(*control_, sequence, valid, header);
+      if (profile_enabled_) {
+        const auto service_end = BatchGetProfileNowNs();
+        // Preallocated, bounded storage: logging here could delay observation
+        // of the next notify. Flush only when this lane is stopped/released.
+        if (profile_count_ < profile_samples_.size()) {
+          auto& sample = profile_samples_[profile_count_++];
+          sample.sequence = sequence;
+          sample.observed_ns = service_start;
+          sample.done_ns = service_end;
+          sample.notify_poll_window_ns = notify_poll_window;
+          sample.notify_poll_window_valid = notify_poll_window_valid;
+          sample.start_ack_ns = start_ack_end - service_start;
+          sample.prepare_ns = prepare_ns;
+          sample.copy_ns = copy_ns;
+          sample.ack_ns = service_end - ack_start;
+          sample.header = profile_header;
+          sample.valid = valid;
+          sample.active_threads = valid ? active_threads : 0U;
+          if (valid) {
+            sample.copy = executor_.CopyProfile();
+            std::copy_n(executor_.ThreadProfiles().begin(), active_threads, sample.threads.begin());
+          }
+        } else {
+          ++profile_dropped_;
+        }
+      }
     }
   }
   std::uint8_t* memory_;
@@ -496,6 +624,11 @@ class CpuGatherWorker {
   peer::GatherControl* control_;
   peer::CpuGatherExecutor executor_;
   CpuGatherMode mode_;
+  uint64_t session_id_;
+  uint32_t lane_, max_spans_;
+  bool profile_enabled_{false};
+  std::vector<ProfileSample> profile_samples_;
+  std::size_t profile_count_{}, profile_dropped_{};
   std::atomic<bool> stop_{false};
   std::thread worker_;
 };
@@ -531,19 +664,22 @@ struct Region {
   std::unique_ptr<CpuGatherWorker> gather;
   std::vector<std::unique_ptr<CpuGatherWorker>> gather_lanes;
   std::unique_ptr<cpu_push::Worker> push;
+  std::unique_ptr<cpu_push::aiv::Worker> aiv_push;
+
+  bool HasPush() const { return push || aiv_push; }
 };
 
 class CpuService {
  public:
   CpuService(UrmaResourcePool* resource_pool, std::size_t gather_threads,
-             std::size_t min_bytes_per_thread,
+             std::size_t min_bytes_per_thread, bool gather_affinity,
              CpuGatherMode gather_mode,
              CpuMemoryPageMode memory_page_mode,
              bool device_filter_applied, uint64_t& next_session,
              std::shared_ptr<SharedUrmaMemory> shared_memory = {})
       : resource_pool_(resource_pool), shared_memory_(std::move(shared_memory)), gather_threads_(gather_threads),
         min_bytes_per_thread_(min_bytes_per_thread),
-        gather_mode_(gather_mode),
+        gather_affinity_(gather_affinity), gather_mode_(gather_mode),
         memory_page_mode_(memory_page_mode), device_filter_applied_(device_filter_applied), next_region_id_(next_session) {}
   ~CpuService() { ReleaseAll(); }
 
@@ -662,7 +798,7 @@ class CpuService {
     if (!response || bytes < 128U || bytes % 64U ||
         bytes > std::numeric_limits<std::size_t>::max())
       return Result::kInvalidRequest;
-    if (region.push) return Result::kInvalidRequest;
+    if (region.HasPush()) return Result::kInvalidRequest;
     if (!region.gather_workspace) {
       // Never move a running legacy worker's descriptor/control addresses.
       if (region.gather || !region.gather_lanes.empty()) return Result::kResourceError;
@@ -870,7 +1006,9 @@ class CpuService {
     if (found == regions_.end()) {
       return Result::kNotFound;
     }
-    if (StopCpuPushGet(id) != Result::kOk) return Result::kResourceError;
+    if (StopGatherLanes(id) != Result::kOk ||
+        StopPush(found->second->push) != Result::kOk ||
+        StopPush(found->second->aiv_push) != Result::kOk) return Result::kResourceError;
     Log("[KVAF_CPU] REGION_RELEASE session=%" PRIu64 " channels=%zu\n", id,
         found->second->channels.size());
     if (!ReleaseRegion(found->second.get())) return Result::kResourceError;
@@ -886,7 +1024,7 @@ class CpuService {
     const auto found = regions_.find(session_id);
     if (found == regions_.end()) return Result::kNotFound;
     Region& region = *found->second;
-    if (region.push || region.gather != nullptr || !region.gather_lanes.empty()) return Result::kResourceError;
+    if (region.HasPush() || region.gather != nullptr || !region.gather_lanes.empty()) return Result::kResourceError;
     try {
       const auto* workspace = region.gather_workspace.get();
       if (workspace && !workspace->base) return Result::kResourceError;
@@ -894,7 +1032,7 @@ class CpuService {
           region.memory, region.base, region.bytes, gather_threads_,
           min_bytes_per_thread_, gather_mode_, 0U,
           workspace ? workspace->memory : nullptr, workspace ? workspace->base : 0U,
-          workspace ? workspace->bytes : 0U);
+          workspace ? workspace->bytes : 0U, session_id);
     } catch (const std::exception& error) {
       Log("[KVAF_CPU] GATHER_DIRECT_ENABLE_FAILED reason=%s\n", error.what());
       return Result::kResourceError;
@@ -902,7 +1040,8 @@ class CpuService {
     return Result::kOk;
   }
 
-  Result EnableGatherLanes(uint64_t session_id, uint64_t control_address, uint32_t lanes) {
+  Result EnableGatherLanes(uint64_t session_id, uint64_t control_address, uint32_t lanes,
+                           bool aiv) {
     const auto found = regions_.find(session_id);
     if (found == regions_.end()) return Result::kNotFound;
     auto& region = *found->second;
@@ -914,15 +1053,19 @@ class CpuService {
         !peer::GatherRange(workspace_base, peer::GatherControlOffset(workspace_bytes), control_address,
                            lanes * sizeof(peer::GatherControl)))
       return Result::kInvalidRequest;
-    if (region.push || region.gather || !region.gather_lanes.empty()) return Result::kResourceError;
+    if (region.HasPush() || region.gather || !region.gather_lanes.empty()) return Result::kResourceError;
     std::vector<std::unique_ptr<CpuGatherWorker>> created;
+    std::size_t cpu_offset = 0U;
     try {
       for (uint32_t lane = 0; lane < lanes; ++lane) {
         const auto budget = gather_threads_ / lanes + (lane < gather_threads_ % lanes ? 1U : 0U);
         created.push_back(std::make_unique<CpuGatherWorker>(
             region.memory, region.base, region.bytes, budget, min_bytes_per_thread_,
             gather_mode_, control_address + lane * sizeof(peer::GatherControl),
-            workspace ? workspace->memory : nullptr, workspace_base, workspace_bytes));
+            workspace ? workspace->memory : nullptr, workspace_base, workspace_bytes,
+            session_id, lane, aiv && gather_affinity_, cpu_offset,
+            aiv ? peer::GatherReadMode::kAiv : peer::GatherReadMode::kAicpu));
+        cpu_offset += budget;
       }
     } catch (const std::exception& error) {
       Log("[KVAF_CPU] GATHER_LANE_SETUP_FAILED reason=%s\n", error.what());
@@ -932,43 +1075,82 @@ class CpuService {
     return Result::kOk;
   }
 
-  Result OpenCpuPushGet(const peer::OpenCpuPushGetRequest& request,
-                        peer::OpenCpuPushGetResponse* response) {
-    const std::uint64_t session_id = request.session_id;
-    const auto found = regions_.find(session_id);
+  Result StopGatherLanes(uint64_t session) {
+    const auto found = regions_.find(session);
+    if (found != regions_.end()) found->second->gather_lanes.clear();
+    return Result::kOk;
+  }
+
+  template <class Transport, class Worker, class Request, class Response>
+  Result OpenCpuPushGet(const Request& request, Response* response,
+                        std::unique_ptr<Worker> Region::*slot) {
+    constexpr bool aiv = std::is_same_v<Transport, cpu_push::aiv::Transport>;
+    const auto& setup = [&]() -> const auto& {
+      if constexpr (aiv) return request.base;
+      else return request;
+    }();
+    const auto found = regions_.find(setup.session_id);
     if (found == regions_.end()) return Result::kNotFound;
     auto& region = *found->second;
-    if (region.push || region.gather || !region.gather_lanes.empty()) return Result::kResourceError;
-    if (!request.source_bytes || request.source_bytes > region.bytes)
+    if (region.HasPush() || region.gather || !region.gather_lanes.empty()) return Result::kResourceError;
+    if (!setup.source_bytes || setup.source_bytes > region.bytes)
       return Result::kInvalidRequest;
     Log("[KVAF_CPU] CPU_PUSH_OPEN session=%llu workers=%u token_bytes=%u hbm_bytes=%llu\n",
-        static_cast<unsigned long long>(request.session_id), request.workers, request.token_bytes,
-        static_cast<unsigned long long>(request.hbm_bytes));
-    auto transport = std::make_unique<cpu_push::Transport>();
-    const auto status = transport->Initialize(
-        region.resources->context(), region.registration->segment(), request, region.resources->tp_query(),
-        region.resources->jetty_import(), NextPsn(), response, region.base);
+        static_cast<unsigned long long>(setup.session_id), setup.workers, setup.token_bytes,
+        static_cast<unsigned long long>(setup.hbm_bytes));
+    auto transport = std::make_unique<Transport>();
+    if constexpr (aiv) {
+      if (setup.header.command == static_cast<uint16_t>(Command::kOpenAivCpuGatherPushGet)) {
+        const auto status = transport->ConfigureGather(region.memory, region.base, gather_threads_,
+            min_bytes_per_thread_, gather_affinity_, ToGatherWaitMode(gather_mode_));
+        if (!status.ok()) {
+          Log("[KVAF_CPU] CPU_PUSH_OPEN_FAILED reason=%s\n", status.message().c_str());
+          return Result::kResourceError;
+        }
+      }
+    } else if (setup.token_value != region.registration->token_value()) {
+      return Result::kInvalidRequest;
+    }
+    const auto status = transport->Initialize(region.resources->context(), region.registration->segment(),
+        request, region.resources->tp_query(), region.resources->jetty_import(),
+        NextPsn(), response, region.base);
     if (!status.ok()) {
       Log("[KVAF_CPU] CPU_PUSH_OPEN_FAILED reason=%s\n", status.message().c_str());
       const auto stopped = transport->Shutdown();
       if (!stopped.ok()) {
         // Retain the failed setup in the region so STOP can retry teardown.
-        region.push = std::make_unique<cpu_push::Worker>(std::move(transport));
+        region.*slot = std::make_unique<Worker>(std::move(transport));
       }
       return Result::kResourceError;
     }
-    region.push = std::make_unique<cpu_push::Worker>(std::move(transport));
+    region.*slot = std::make_unique<Worker>(std::move(transport));
     return Result::kOk;
   }
-  Result StartCpuPushGet(uint64_t session) {
+  Result StartCpuPushGet(uint64_t session, bool aiv) {
     const auto found = regions_.find(session);
-    if (found == regions_.end() || !found->second->push) return Result::kNotFound;
-    return found->second->push->Start().ok() ? Result::kOk : Result::kResourceError;
+    if (found == regions_.end()) return Result::kNotFound;
+    auto& region = *found->second;
+    if (aiv ? !region.aiv_push : !region.push) return Result::kNotFound;
+    const auto status = aiv ? region.aiv_push->Start() : region.push->Start();
+    return status.ok() ? Result::kOk : Result::kResourceError;
   }
-  Result StopCpuPushGet(uint64_t session) {
+  Result StopCpuPushGet(uint64_t session, bool aiv) {
     const auto found = regions_.find(session);
     if (found == regions_.end()) return Result::kOk;
-    auto& push = found->second->push;
+    return aiv ? StopPush(found->second->aiv_push) : StopPush(found->second->push);
+  }
+  Status StopAllPush() {
+    for (auto& entry : regions_)
+      if (StopGatherLanes(entry.first) != Result::kOk ||
+          StopPush(entry.second->push) != Result::kOk ||
+          StopPush(entry.second->aiv_push) != Result::kOk)
+        return Status::Internal("CPU DMA queues still live; runtime resources retained");
+    return Status::OK();
+  }
+
+ private:
+  template <class Worker>
+  Result StopPush(std::unique_ptr<Worker>& push) {
     if (!push) return Result::kOk;
     const auto status = push->Stop();
     if (!status.ok()) {
@@ -978,14 +1160,6 @@ class CpuService {
     push.reset();
     return Result::kOk;
   }
-  Status StopAllPush() {
-    for (auto& entry : regions_)
-      if (StopCpuPushGet(entry.first) != Result::kOk)
-        return Status::Internal("CPU push queues still live; runtime resources retained");
-    return Status::OK();
-  }
-
- private:
   bool AllocateMemory(void*& memory, std::size_t bytes, std::size_t& mapped_bytes) {
     // A previous prefault failure may have left an unregistered mapping.
     if (memory && !ReleaseMemory(memory, mapped_bytes)) return false;
@@ -1090,13 +1264,9 @@ class CpuService {
 
   bool ReleaseRegion(Region* region) {
     if (region == nullptr) return true;
-    if (region->push) {
-      if (!region->push->Stop().ok()) {
-        // The process must keep source DDR registered until all DMA stops.
-        Log("[KVAF_CPU] CPU_PUSH_RELEASE_FAILED source region retained\n");
-        return false;
-      }
-      region->push.reset();
+    if (StopPush(region->push) != Result::kOk || StopPush(region->aiv_push) != Result::kOk) {
+      Log("[KVAF_CPU] CPU_PUSH_RELEASE_FAILED source region retained\n");
+      return false;
     }
     region->gather.reset();
     region->gather_lanes.clear();
@@ -1144,6 +1314,7 @@ class CpuService {
   std::shared_ptr<SharedUrmaMemory> shared_memory_;
   std::size_t gather_threads_{1U};
   std::size_t min_bytes_per_thread_{256U * 1024U};
+  bool gather_affinity_{true};
   CpuGatherMode gather_mode_{CpuGatherMode::kAdaptive};
   CpuMemoryPageMode memory_page_mode_{CpuMemoryPageMode::kTransparentHugePage};
   bool device_filter_applied_{false};
@@ -1172,9 +1343,10 @@ bool WriteAll(MemoryIo* io, const void* data, std::size_t bytes) {
 }
 
 template <class IO>
-void SendStatus(IO fd, Command command, Result result, uint32_t capabilities = 0U) {
+void SendStatus(IO fd, Command command, Result result,
+                uint16_t version = peer::kProtocolVersion, uint32_t capabilities = 0U) {
   StatusResponse response{};
-  response.header = MakeHeader(command, sizeof(response));
+  response.header = MakeHeader(command, sizeof(response), version);
   response.header.command = ResponseCommand(command);
   response.result = static_cast<int32_t>(result);
   if (result == Result::kOk) response.reserved = capabilities;
@@ -1321,7 +1493,8 @@ void HandleClient(IO fd, CpuService* service, const MessageHeader& header) {
       SendStatus(fd, command, service->EnableDirectGather(request.session_id));
       return;
     }
-    case Command::kEnableGatherLanes: {
+    case Command::kEnableGatherLanes:
+    case Command::kEnableAivGatherLanes: {
       EnableGatherLanesRequest request{};
       request.header = header;
       if (!IsValidHeader(header, command, sizeof(request)) ||
@@ -1330,38 +1503,65 @@ void HandleClient(IO fd, CpuService* service, const MessageHeader& header) {
         SendStatus(fd, command, Result::kInvalidRequest);
         return;
       }
-      SendStatus(fd, command,
-                 service->EnableGatherLanes(request.session_id, request.control_address, request.lanes),
-                 peer::kGatherLanesPullGroups | peer::kGatherLanesChunkedPullGroups);
+      const bool aiv = command == Command::kEnableAivGatherLanes;
+      const auto result = service->EnableGatherLanes(request.session_id, request.control_address,
+                                                      request.lanes, aiv);
+      SendStatus(fd, command, result, header.version, peer::kGatherLanesChunkedPullGroups |
+                 (aiv ? 0U : peer::kGatherLanesPullGroups));
       return;
     }
 
-    case Command::kOpenCpuPushGet: {
-      peer::OpenCpuPushGetRequest request{};
+    case Command::kOpenCpuPushMailbox: {
+      peer::OpenCpuPushMailboxRequest request{};
       request.header = header;
-      if (!IsValidHeader(header, command, sizeof(request)) ||
-          !ReadAll(fd, reinterpret_cast<uint8_t*>(&request) + sizeof(header), sizeof(request) - sizeof(header))) {
-        SendStatus(fd, command, Result::kInvalidRequest);
-        return;
-      }
-      peer::OpenCpuPushGetResponse response{};
+      const bool valid = IsValidHeader(header, command, sizeof(request)) &&
+          ReadAll(fd, reinterpret_cast<uint8_t*>(&request) + sizeof(header), sizeof(request) - sizeof(header));
+      peer::OpenCpuPushMailboxResponse response{};
       response.header = MakeHeader(command, sizeof(response));
       response.header.command = ResponseCommand(command);
-      response.result = static_cast<int32_t>(service->OpenCpuPushGet(request, &response));
+      response.result = static_cast<int32_t>(valid ?
+          service->OpenCpuPushGet<cpu_push::Transport>(request, &response, &Region::push) :
+          Result::kInvalidRequest);
       (void)WriteAll(fd, &response, sizeof(response));
       return;
     }
+    case Command::kOpenCpuPushGet:
+    case Command::kOpenAivCpuGatherPushGet: {
+      const bool extended = header.version == peer::kAivCpuPushJettyProtocolVersion;
+      peer::OpenAivCpuPushJettyRequest request{};
+      request.base.header = header;
+      const auto request_bytes = extended ? sizeof(request) : sizeof(request.base);
+      const bool valid = IsValidHeader(header, command, request_bytes, header.version) &&
+          ReadAll(fd, reinterpret_cast<uint8_t*>(&request) + sizeof(header), request_bytes - sizeof(header));
+      if (!extended) request.payload_jettys = cpu_push::kJettyCount;
+      peer::OpenAivCpuPushJettyResponse response{};
+      const auto response_bytes = extended ? sizeof(response) : sizeof(response.base);
+      response.base.header = MakeHeader(command, response_bytes, header.version);
+      response.base.header.command = ResponseCommand(command);
+      response.base.result = static_cast<int32_t>(valid ?
+          service->OpenCpuPushGet<cpu_push::aiv::Transport>(request, &response, &Region::aiv_push) :
+          Result::kInvalidRequest);
+      (void)WriteAll(fd, &response, response_bytes);
+      return;
+    }
     case Command::kStartCpuPushGet:
-    case Command::kStopCpuPushGet: {
+    case Command::kStopCpuPushGet:
+    case Command::kStopGatherLanes: {
       peer::CpuPushGetSessionRequest request{};
       request.header = header;
-      if (!IsValidHeader(header, command, sizeof(request)) ||
+      if (!IsValidHeader(header, command, sizeof(request), header.version) ||
           !ReadAll(fd, reinterpret_cast<uint8_t*>(&request) + sizeof(header), sizeof(request) - sizeof(header))) {
-        SendStatus(fd, command, Result::kInvalidRequest);
+        SendStatus(fd, command, Result::kInvalidRequest, header.version);
         return;
       }
+      if (command == Command::kStopGatherLanes) {
+        SendStatus(fd, command, service->StopGatherLanes(request.session_id));
+        return;
+      }
+      const bool aiv = header.version == peer::kAivCpuPushProtocolVersion;
       SendStatus(fd, command, command == Command::kStartCpuPushGet
-          ? service->StartCpuPushGet(request.session_id) : service->StopCpuPushGet(request.session_id));
+          ? service->StartCpuPushGet(request.session_id, aiv)
+          : service->StopCpuPushGet(request.session_id, aiv), header.version);
       return;
     }
 
@@ -1434,7 +1634,7 @@ Status UrmaCpuBackend::Initialize(const CpuRuntimeOptions& options, uint64_t& ne
       ? 256U * 1024U : 64U * 1024U;
   impl->service = std::make_unique<CpuService>(
       resources, gather_threads, min_bytes_per_thread,
-      options.gather_mode,
+      options.gather_affinity, options.gather_mode,
       options.memory_page_mode, !options.ub_device.empty(), next_session, std::move(shared_memory));
   impl_ = std::move(impl);
   return Status::OK();
@@ -1467,17 +1667,22 @@ Status UrmaCpuBackend::Call(const std::vector<std::uint8_t>& input,
     case Command::kCreateChannel:
     case Command::kEnableDirectGather:
     case Command::kEnableGatherLanes:
+    case Command::kEnableAivGatherLanes:
     case Command::kPrepareGatherRoute:
     case Command::kPrepareGatherWorkspace:
     case Command::kPrepareGatherWindow:
+    case Command::kOpenCpuPushMailbox:
     case Command::kOpenCpuPushGet:
+    case Command::kOpenAivCpuGatherPushGet:
+    case Command::kStopGatherLanes:
     case Command::kStartCpuPushGet:
     case Command::kStopCpuPushGet:
       break;
     default:
       return Status::InvalidArgument("command is not an execution session operation");
   }
-  if (!IsValidHeader(header, command, input.size()))
+  if (!peer::IsSupportedProtocolVersion(command, header.version) ||
+      !IsValidHeader(header, command, input.size(), header.version))
     return Status::InvalidArgument("invalid inner header");
   output->clear();
   MemoryIo io{input, *output};

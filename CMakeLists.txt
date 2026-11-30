@@ -64,3 +64,7 @@ if(KVAF_BUILD_PYTHON)
   find_package(pybind11 CONFIG REQUIRED)
   add_subdirectory(bindings)
 endif()
+
+if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_subdirectory(tests)
+endif()
