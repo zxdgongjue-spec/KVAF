@@ -56,6 +56,8 @@ def run_group(args, devices, directory):
                 "--contention-result", str(directory / f"device_{device}.json"),
                 "--contention-graph-calls", str(args.graph_calls),
             ]
+            if args.kernel_profile:
+                command.append("--kernel-profile")
             process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT,
                                        start_new_session=True)
             children.append((device, process, log_path))
@@ -173,7 +175,7 @@ def write_summary(directory, isolated, concurrent, config=None):
         "backend", "transport", "execution_mode", "aiv_cores", "aicpu_workers", "requests", "request_length", "miss_count", "token_bytes", "table_capacity", "tokens_per_block",
         "seconds", "graphs", "graph_calls", "graph_api", "graph_replays", "warmup", "seed", "source_access_pattern", "output_access_pattern", "sort_input_indices", "peer", "ddr_bytes_per_device", "peak_concurrent_ddr_bytes",
         "jettys_per_core", "max_inflight_total", "gather_ddr_bytes", "scatter_hbm_bytes", "gather_read_wave_wrs",
-        "jettys_per_worker",
+        "jettys_per_worker", "kernel_profile",
     ) if key in config}
     if config.get("backend") == "gather_read":
         metadata.update(gather_read_wave_settings(argparse.Namespace(**config)))
@@ -205,6 +207,7 @@ def write_summary(directory, isolated, concurrent, config=None):
             ("每阶段测量时长", f"{config['seconds']:g} s"),
             ("每卡 Graph 数 / 每轮回放次数", config.get("graphs", 1)),
             ("每张 Graph 的 BatchGet 次数", config["graph_calls"]),
+            ("设备 profiling", "开启，采集每卡最后一轮回放" if config.get("kernel_profile") else "关闭"),
             ("预热", f"{config['warmup']} 轮，每轮回放全部图后同步一次"),
             ("访问模式 / 随机种子", f"source={config.get('source_access_pattern', 'random')} output={config.get('output_access_pattern', 'contiguous')} sort={config.get('sort_input_indices', False)} seed={config['seed']}"),
             ("CPU service", config["peer"]),
@@ -303,6 +306,8 @@ def main(argv=None):
     parser.add_argument("--devices", nargs="+", type=int, default=list(range(8)))
     parser.add_argument("--seconds", type=float, default=10, help="measurement window per phase")
     parser.add_argument("--graph-calls", type=int, default=256, help="Get calls in each device's ACL graph (default: 256)")
+    parser.add_argument("--kernel-profile", action="store_true",
+                        help="report per-device kernel stages from the last graph replay of each phase")
     add_execution_metadata(parser)
     parser.add_argument("--peer", default=os.environ.get("KVAF_CPU_SERVICE_ADDR", "127.0.0.1:28888"))
     parser.add_argument("--ready-timeout", type=float, default=600)
@@ -319,6 +324,8 @@ def main(argv=None):
             return 1
         return 0
     resolve_backend(args, parser, default_backend="ubmem", sweep=True)
+    if args.kernel_profile and args.backend == "aiv_gather":
+        parser.error("--kernel-profile is unavailable for aiv_gather in ACL Graph mode")
     field = parallelism_field(args.backend)
     counts = args.parallelism
     if not counts or len(set(counts)) != len(counts):
@@ -361,7 +368,8 @@ def main(argv=None):
           f"devices={args.devices} {field}={counts} graph_api=acl graph_calls={args.graph_calls} "
           f"ddr_bytes_per_device={config['ddr_bytes_per_device']} "
           f"peak_concurrent_ddr_bytes={config['peak_concurrent_ddr_bytes']} "
-          "timing=sustained_graph_replay_to_completion profiling_enabled=0 units=decimal_GBps", flush=True)
+          "timing=sustained_graph_replay_to_completion "
+          f"profiling_enabled={int(args.kernel_profile)} units=decimal_GBps", flush=True)
     print(f"MULTICARD_RESULTS path={directory}", flush=True)
     try:
         for count in counts:

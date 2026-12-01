@@ -1,6 +1,6 @@
 """All Get paths accept large batches; workspace windows and Put remain bounded."""
 import argparse
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import csv
 from io import StringIO
 import json
@@ -14,6 +14,7 @@ from unittest.mock import Mock, call, patch
 import batch_get_multicard_perf as multicard
 import test_npu_batch_get_perf as perf
 
+from utils import multicard as multicard_worker
 from utils.get_options import (
     add_backend_arguments, add_workload_arguments, gather_read_wave_settings,
     resolve_backend, validate_workload, workload_command,
@@ -294,6 +295,92 @@ class AivSequentialOptions(unittest.TestCase):
             self.assertEqual(row["backend"], "aiv_scatter")
             self.assertEqual(row["jettys_per_core"], "3")
             self.assertEqual(row["max_inflight_total"], "")
+
+    def test_multicard_forwards_opt_in_profiling_to_all_workers(self):
+        for enabled in (False, True):
+            def launch(command, *, env, **_):
+                device = int(env["DEVICE_ID"])
+                args = perf.parse_args(command[2:])
+                self.assertEqual(args.kernel_profile, enabled)
+                self.assertIsNone(perf.validate_args(args))
+                self.assertEqual(bool(perf.profile_methods(args)), enabled)
+                args.contention_result.write_text(json.dumps(dict(
+                    device=device, verified=True, bandwidth_GBps=1, payload_bytes=10**9, start=1.0, end=2.0,
+                )))
+                (args.contention_control_dir / f"ready_{device}").touch()
+                return Mock(returncode=0, **{"poll.return_value": 0})
+
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "report"
+                options = ["build-npu", "--backend", "gather_read", "--devices", "6", "7", "--output", str(output)]
+                if enabled:
+                    options.append("--kernel-profile")
+                with patch.object(multicard.subprocess, "Popen", side_effect=launch) as popen, redirect_stdout(StringIO()):
+                    self.assertEqual(multicard.main(options), 0)
+                self.assertEqual([c.kwargs["env"]["DEVICE_ID"] for c in popen.call_args_list], ["6", "7", "6", "7"])
+                self.assertEqual(json.loads((output / "config.json").read_text())["kernel_profile"], enabled)
+
+        with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+            multicard.main(["build-npu", "--backend", "aiv_gather", "--kernel-profile"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("unavailable for aiv_gather in ACL Graph mode", stderr.getvalue())
+
+    def test_multicard_gather_profiles_are_read_after_timing_with_live_leases(self):
+        graph = Mock(validated=False)
+        leases = [51, 52]
+        lease_scope = []
+
+        @contextmanager
+        def captured(*_):
+            lease_scope.extend(leases)
+            try:
+                yield graph, leases
+            finally:
+                lease_scope.clear()
+
+        clock = Mock(side_effect=[1.0, 1.0, 1.0, 3.0, 3.0])
+        stages = dict.fromkeys((name + "_us" for name in perf.GATHER_OUTER + perf.GATHER_READ), 0.0)
+        stages.update(descriptor_cache_us=0.0, scatter_us=0.0, ready_queries=0, post_calls=0)
+
+        def snapshot(*, graph_lease):
+            self.assertIn(graph_lease, lease_scope)
+            self.assertEqual(clock.call_count, 5)
+            self.assertEqual(graph.replay.call_count, 2)  # One validation and one timed replay.
+            return [dict(device_start_ns=10, device_finish_ns=1010, stages=stages)]
+
+        with tempfile.TemporaryDirectory() as directory:
+            control = Path(directory)
+            result_path = control / "device_6.json"
+            args = perf.parse_args(["--backend", "gather_read", "--kernel-profile", "--device-id", "6",
+                                    "--aicpu-workers", "1", "--warmup", "0", "--contention-graph-calls", "2",
+                                    "--contention-control-dir", directory, "--contention-result", str(result_path)])
+            (control / "start.json").write_text(json.dumps(dict(start=1.0, stop=2.0)))
+            runtime = Mock()
+            runtime.batch_get_kernel_profile.side_effect = snapshot
+            torch = SimpleNamespace(npu=SimpleNamespace(current_stream=Mock()))
+
+            def write_profiles(leases):
+                return perf.write_multicard_profiles(args, runtime, leases)
+
+            with (patch.object(multicard_worker, "captured_get_nodes", side_effect=captured),
+                  patch.object(multicard_worker, "time", SimpleNamespace(monotonic=clock)),
+                  redirect_stdout(StringIO())):
+                multicard_worker.run_worker(object(), torch, args, runtime, Mock(get_kwargs={}), object(),
+                                            Mock(), Mock(), Mock(), write_profiles=write_profiles)
+            self.assertEqual(runtime.batch_get_kernel_profile.call_args_list,
+                             [call(graph_lease=51), call(graph_lease=52)])
+            result = json.loads(result_path.read_text())
+            self.assertTrue(result["profiling_enabled"])
+            self.assertEqual(result["profile_scope"], "last_graph_replay")
+            self.assertEqual(result["profiled_graph_calls"], 2)
+            self.assertEqual(result["calls"], 2)
+            self.assertEqual(result["end"] - result["start"], 2)
+            profile_dir = control / result["profile_dir"]
+            self.assertEqual({p.name for p in profile_dir.iterdir()},
+                             {"profile.csv", "kernel_breakdown.csv", "worker_timeline.csv"})
+            with (profile_dir / "worker_timeline.csv").open(newline="") as source:
+                self.assertEqual([(row["sample"], row["worker"]) for row in csv.DictReader(source)],
+                                 [("1", "0"), ("2", "0")])
 
     def test_profile_modes_and_eager_status(self):
         gather = ["--backend", "aiv_gather"]

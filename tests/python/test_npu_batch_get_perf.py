@@ -119,9 +119,11 @@ def validate_args(args: argparse.Namespace) -> str | None:
         return "multi-graph-check requires graph or both execution and a positive miss-count"
     if args.iterations <= 0:
         return "iterations must be positive"
-    if args.backend == "aiv_gather" and args.kernel_profile and (
-            args.execution != "eager" or args.get_timing != "sync-call"):
-        return "AIV Gather device profiling requires --execution eager --get-timing sync-call"
+    if args.backend == "aiv_gather" and args.kernel_profile:
+        if args.contention_control_dir is not None:
+            return "--kernel-profile is unavailable for aiv_gather in ACL Graph mode"
+        if args.execution != "eager" or args.get_timing != "sync-call":
+            return "AIV Gather device profiling requires --execution eager --get-timing sync-call"
     if profile_methods(args) and not uses_aicpu(args) and args.kernel_profile_clock_mhz <= 0:
         return "kernel-profile-clock-mhz must be positive"
     if args.contention_control_dir is not None:
@@ -133,8 +135,6 @@ def validate_args(args: argparse.Namespace) -> str | None:
             return "contention worker uses its own graph execution; omit --execution"
         if args.contention_result is None or args.miss_count <= 0:
             return "contention mode requires a result path and positive miss-count"
-        if args.kernel_profile:
-            return "contention mode measures sustained graph throughput without device profiling"
     return None
 
 
@@ -147,7 +147,7 @@ def runtime_options(args):
 
 def profile_methods(args):
     """Return the start, snapshot and stop methods for this run."""
-    if args.contention_control_dir is not None:
+    if args.contention_control_dir is not None and (not args.kernel_profile or args.backend == "aiv_gather"):
         return ()
     if args.backend == "aiv_gather":
         if args.execution == "graph" or args.get_timing != "sync-call":
@@ -418,29 +418,45 @@ def print_measurements(args, execution, samples, profiles, report=None, *, e2e_t
     if report is not None:
         report.add_summary(execution, measurements)
     if args.kernel_profile and profiles is not None:
-        details = [] if report is not None and report.profile_path is not None else None
-        if args.backend == "aiv_gather":
-            print_aiv_gather_profile(args, execution, profiles, details)
-        elif args.backend == "aiv_scatter":
-            print_aiv_scatter_profile(args, execution, profiles, details)
-        elif uses_aicpu(args):
-            print_aicpu_details(args, execution, profiles, details)
-            if args.backend == "gather_read":
-                print_gather_kernel_breakdown(execution, profiles, report)
-                rows = gather_worker_timeline(execution, profiles)
-                last_counts = [0] * args.parallelism
-                for row in rows:
-                    last_counts[row["worker"]] += row["last"]
-                counts = " ".join(f"worker_{w}={count}" for w, count in enumerate(last_counts))
-                print(f"BATCH_GET_LAST_FINISH execution={execution} samples={len(profiles)} {counts}")
-                if report is not None:
-                    report.timeline_rows.extend(rows)
-        else:
-            print_kernel_profile(profiles, args.warmup, args.kernel_profile_clock_mhz, args.parallelism,
-                                 args.jettys_per_core, args.request_length, args.miss_count,
-                                 args.token_bytes, args.transport, details)
-        if details is not None:
-            report.add_profile(execution, details)
+        print_profile_details(args, execution, profiles, report)
+
+
+def print_profile_details(args, execution, profiles, report):
+    details = [] if report is not None and report.profile_path is not None else None
+    if args.backend == "aiv_gather":
+        print_aiv_gather_profile(args, execution, profiles, details)
+    elif args.backend == "aiv_scatter":
+        print_aiv_scatter_profile(args, execution, profiles, details)
+    elif uses_aicpu(args):
+        print_aicpu_details(args, execution, profiles, details)
+        if args.backend == "gather_read":
+            print_gather_kernel_breakdown(execution, profiles, report)
+            rows = gather_worker_timeline(execution, profiles)
+            last_counts = [0] * args.parallelism
+            for row in rows:
+                last_counts[row["worker"]] += row["last"]
+            counts = " ".join(f"worker_{w}={count}" for w, count in enumerate(last_counts))
+            print(f"BATCH_GET_LAST_FINISH execution={execution} samples={len(profiles)} {counts}")
+            if report is not None:
+                report.timeline_rows.extend(rows)
+    else:
+        print_kernel_profile(profiles, args.warmup, args.kernel_profile_clock_mhz, args.parallelism,
+                             args.jettys_per_core, args.request_length, args.miss_count,
+                             args.token_bytes, args.transport, details)
+    if details is not None:
+        report.add_profile(execution, details)
+
+
+def write_multicard_profiles(args, runtime, leases):
+    profiles = [profile_snapshot(args, runtime, lease) for lease in leases]
+    if any(len(sample) != args.parallelism for sample in profiles):
+        raise AssertionError("BatchGet profile sample/worker count mismatch")
+    directory = args.contention_control_dir / f"device_{args.device_id}_profile"
+    report = BatchGetCsv(args, directory=directory)
+    print(f"MULTICARD_PROFILE device={args.device_id} scope=last_graph_replay graph_calls={len(leases)}")
+    print_profile_details(args, "graph", profiles, report)
+    report.write_profiles()
+    return directory.name
 
 
 def gather_worker_timeline(execution, profiles):
@@ -1305,6 +1321,14 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
             if not valid:
                 raise AssertionError(f"BatchGet output mismatch: backend={args.backend}, miss_count={count}")
 
+        if methods:
+            if args.backend in AIV_SEQUENTIAL_BACKENDS:
+                getattr(runtime, methods[0])()
+            else:
+                runtime.start_batch_get_kernel_profile(detailed=args.kernel_profile and args.backend == "ubmem")
+            kernel_profile_started = True
+            print("BATCH_GET_KERNEL_PROFILE_ENABLED units=" + ("ns" if uses_aicpu(args) else "cycles"))
+
         if args.contention_control_dir is not None:
             from utils.multicard import run_worker
 
@@ -1316,17 +1340,12 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
                 check_get_status(args, runtime, torch.npu.current_stream(), lease)
                 check_output(plan, args.miss_count, full=False)
 
-            run_worker(kvaf, torch, args, runtime, execution, output,
-                       create_request_plan, submit, check)
-            return 0
+            def write_profiles(leases):
+                return write_multicard_profiles(args, runtime, leases)
 
-        if methods:
-            if args.backend in AIV_SEQUENTIAL_BACKENDS:
-                getattr(runtime, methods[0])()
-            else:
-                runtime.start_batch_get_kernel_profile(detailed=args.kernel_profile and args.backend == "ubmem")
-            kernel_profile_started = True
-            print("BATCH_GET_KERNEL_PROFILE_ENABLED units=" + ("ns" if uses_aicpu(args) else "cycles"))
+            run_worker(kvaf, torch, args, runtime, execution, output, create_request_plan, submit, check,
+                       write_profiles=write_profiles if kernel_profile_started else None)
+            return 0
 
         kernel_contract = ("kernel=first_worker_entry_to_last_worker_exit kernel_includes_cpu_and_network_waits=1 "
                            if methods else "")

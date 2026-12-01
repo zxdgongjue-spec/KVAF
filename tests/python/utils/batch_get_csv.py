@@ -29,8 +29,9 @@ def write_csv(path, fields, rows):
 
 
 class BatchGetCsv:
-    def __init__(self, args):
-        directory = args.output_dir
+    def __init__(self, args, *, directory=None):
+        if directory is None:
+            directory = args.output_dir
         if directory is None:
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
             directory = Path("reports/batch-get") / f"{stamp}-{args.backend}-d{args.device_id}"
@@ -67,6 +68,9 @@ class BatchGetCsv:
 
     def write(self):
         write_csv(self.summary_path, SUMMARY_FIELDS, self.summary_rows)
+        self.write_profiles()
+
+    def write_profiles(self):
         if self.profile_path is not None:
             write_csv(self.profile_path, PROFILE_FIELDS, self.profile_rows)
         if self.timeline_rows:

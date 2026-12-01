@@ -9,7 +9,7 @@ from .get_options import parallelism_field
 
 
 def run_worker(kvaf, torch, args, runtime, execution, output,
-               make_plan, submit, check_output):
+               make_plan, submit, check_output, *, write_profiles=None):
     control = args.contention_control_dir
     device = args.device_id
     stream = torch.npu.current_stream()
@@ -59,10 +59,13 @@ def run_worker(kvaf, torch, args, runtime, execution, output,
             "graph_calls": len(plans), "graphs": 1, "batches": batches, "verified": True,
             "request_length": args.request_length, "miss_count": args.miss_count,
             parallelism_field(args.backend): args.parallelism,
-            "profiling_enabled": False,
+            "profiling_enabled": write_profiles is not None,
             "execution_mode": args.execution_mode,
         }
         if args.backend == "aiv":
             result["jettys_per_core"] = args.jettys_per_core
+        if write_profiles is not None:
+            result.update(profile_scope="last_graph_replay", profiled_graph_calls=len(leases),
+                          profile_dir=write_profiles(leases))
     args.contention_result.write_text(json.dumps(result, indent=2) + "\n")
     print("MULTICARD_RESULT " + " ".join(f"{k}={v}" for k, v in result.items()), flush=True)

@@ -77,7 +77,7 @@ BASH
 | 入口 | 测量方式 | profiling |
 |---|---|---|
 | `run_remote_cpu_batch_get_perf.sh` | eager/graph 逐次采样，输出延迟分位数和带宽 | 默认采集算子时间；`--kernel-profile` 增加分段明细 |
-| `run_remote_cpu_batch_get_multicard_perf.sh` | 持续回放一张 ACL 图，每次回放同步一次，按时间窗口计算独立/并发吞吐 | 关闭设备 profiling，不在循环内回读 profile |
+| `run_remote_cpu_batch_get_multicard_perf.sh` | 持续回放一张 ACL 图，每次回放同步一次，按时间窗口计算独立/并发吞吐 | 默认关闭设备 profiling；`--kernel-profile` 为每卡导出最后一轮回放的明细 |
 
 多卡控制器调用单卡入口的持续回放 worker；两者复用负载准备、建表和数据校验。
 公共参数/校验在 `tests/python/utils/get_options.py`，图输入更新、捕获与租约释放在
@@ -87,6 +87,16 @@ BASH
 单卡入口支持动态输入校验；多卡入口固定各节点的请求，校验在测量窗口外。
 单卡和多卡均默认使用 ACL Graph。单卡的其他后端可通过 `--graph-api torch` 切换图接口，AICPU Scatter 固定使用 ACL Graph。
 持续吞吐包含回放、等待及循环控制成本，与单卡 `scope=kernel` 的带宽口径不同。
+
+在 A 端运行 Gather 对比时，在上述多卡命令末尾加 `--kernel-profile`，即可采集独跑
+和并发阶段的 AICPU 分段时间。每个阶段的 `device_<id>_profile/` 会生成
+`profile.csv`（分段统计和各 worker 均值）、`kernel_breakdown.csv`（每个 Get 最晚完成
+worker 的分段耗时）和 `worker_timeline.csv`（每个 Get 内各 worker 的起止时间）。
+`sample` 从 1 开始，对应各卡最后一轮回放中的图节点序号；并发卡的最后一轮可能在不同时间执行。
+
+profile 回读和文件写入在测量窗口外。开启设备打点后的吞吐包含打点开销，测原始吞吐时省略
+`--kernel-profile`。该参数由 A 端脚本处理，与 K 端 CPU service 的 profiling 设置独立。
+`aiv_gather` 的设备 profiling 仅支持单卡同步 eager 测试。
 
 ## 查看帮助和结果
 
