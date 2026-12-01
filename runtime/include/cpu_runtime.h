@@ -29,6 +29,7 @@ struct CpuRuntimeOptions {
   CpuMemoryPageMode memory_page_mode{CpuMemoryPageMode::kTransparentHugePage};
   std::string hal_library{"libascend_hal.so"};
   bool gather_affinity{true};
+  bool align_capacity{true};
 };
 
 // CPU endpoint Runtime. Allocation requests select URMA or UBmem per session;

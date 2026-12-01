@@ -1,4 +1,6 @@
 #pragma once
+#include <cstddef>
+
 #include "cpu_runtime.h"
 #include "peer_protocol.h"
 #include "peer_link.h"
@@ -11,7 +13,7 @@ class CpuUrmaDiscovery;
 class CpuUrmaMemoryPool {
  public:
   CpuUrmaMemoryPool(const CpuRuntimeOptions&, std::shared_ptr<CpuUrmaDiscovery> pull_discovery,
-                    void* memory, std::uint64_t bytes,
+                    void* memory, std::uint64_t bytes, std::size_t mapped_bytes,
                     std::uint64_t epoch, std::uint64_t allocation_request);
   ~CpuUrmaMemoryPool();
   Status Close();
