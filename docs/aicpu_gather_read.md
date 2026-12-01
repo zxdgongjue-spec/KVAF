@@ -26,7 +26,7 @@ export PYTHONPATH="$PWD/build-npu/python${PYTHONPATH:+:$PYTHONPATH}"
 
 | 配置 | 默认值 | 覆盖方式 |
 | --- | --- | --- |
-| CPU Gather 线程总预算 | **12** | 服务参数 `--gather-threads N` |
+| CPU Gather 线程总预算 | **6** | 服务参数 `--gather-threads N` |
 | AICPU Get worker 数 | **6** | `ExecutionResources(cores=N)`；压测参数 `--aicpu-workers N` |
 | 每 worker 数据 Jetty 数 | 1，另有 1 条控制链 | `ExecutionResources(jettys=N)` 或压测参数 `--jettys-per-worker N`，范围 1–8 |
 | 每次发送的地址块数 | **3** | `ExecutionResources(gather_address_groups_per_post=N)` 或 `KVAF_GATHER_ADDRESS_GROUPS_PER_POST=N` |

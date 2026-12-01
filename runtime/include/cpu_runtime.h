@@ -24,11 +24,10 @@ struct CpuRuntimeOptions {
   std::string ub_device;
   bool has_eid_index{false};
   std::uint32_t eid_index{0};
-  std::uint32_t gather_threads{12U};
+  std::uint32_t gather_threads{6U};
   CpuGatherMode gather_mode{CpuGatherMode::kActive};
   CpuMemoryPageMode memory_page_mode{CpuMemoryPageMode::kTransparentHugePage};
   std::string hal_library{"libascend_hal.so"};
-  bool gather_affinity{true};
   bool align_capacity{true};
 };
 

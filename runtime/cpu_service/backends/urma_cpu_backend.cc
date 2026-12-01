@@ -457,7 +457,7 @@ class CpuGatherWorker {
                   CpuGatherMode mode, uint64_t control_address = 0U,
                   void* workspace_memory = nullptr, uint64_t workspace_base = 0U,
                   uint64_t workspace_bytes = 0U, uint64_t session_id = 0U,
-                  uint32_t lane = 0U, bool affinity = false, std::size_t cpu_offset = 0U,
+                  uint32_t lane = 0U,
                   peer::GatherReadMode read_mode = peer::GatherReadMode::kAicpu)
       : memory_(static_cast<std::uint8_t*>(workspace_memory ? workspace_memory : memory)),
         base_(workspace_memory ? workspace_base : base),
@@ -465,7 +465,7 @@ class CpuGatherWorker {
         control_(reinterpret_cast<peer::GatherControl*>(memory_ +
             (control_address ? control_address - base_ : peer::GatherControlOffset(bytes_)))),
         executor_(memory, base, threads, min_bytes, ToGatherWaitMode(mode), memory_, base_,
-                  affinity, cpu_offset, read_mode), mode_(mode),
+                  read_mode), mode_(mode),
         session_id_(session_id), lane_(lane),
         max_spans_(read_mode == peer::GatherReadMode::kAiv ? peer::kMaxGatherSpans : UINT32_MAX) {
     const char* profile = std::getenv("KVAF_GATHER_PROFILE");
@@ -537,7 +537,6 @@ class CpuGatherWorker {
   }
 
   void Run() {
-    executor_.BindWorker(0U);
     std::uint64_t last = 0U;
     uint64_t last_idle_poll_ns = 0U;
     uint32_t poll_count = 0U;
@@ -680,14 +679,14 @@ struct Region {
 class CpuService {
  public:
   CpuService(UrmaResourcePool* resource_pool, std::size_t gather_threads,
-             std::size_t min_bytes_per_thread, bool gather_affinity,
+             std::size_t min_bytes_per_thread,
              CpuGatherMode gather_mode,
              CpuMemoryPageMode memory_page_mode, bool align_capacity,
              bool device_filter_applied, uint64_t& next_session,
              std::shared_ptr<SharedUrmaMemory> shared_memory = {})
       : resource_pool_(resource_pool), shared_memory_(std::move(shared_memory)), gather_threads_(gather_threads),
         min_bytes_per_thread_(min_bytes_per_thread),
-        gather_affinity_(gather_affinity), gather_mode_(gather_mode),
+        gather_mode_(gather_mode),
         memory_page_mode_(memory_page_mode), align_capacity_(align_capacity),
         device_filter_applied_(device_filter_applied), next_region_id_(next_session) {}
   ~CpuService() { ReleaseAll(); }
@@ -1066,7 +1065,6 @@ class CpuService {
       return Result::kInvalidRequest;
     if (region.HasPush() || region.gather || !region.gather_lanes.empty()) return Result::kResourceError;
     std::vector<std::unique_ptr<CpuGatherWorker>> created;
-    std::size_t cpu_offset = 0U;
     try {
       for (uint32_t lane = 0; lane < lanes; ++lane) {
         const auto budget = gather_threads_ / lanes + (lane < gather_threads_ % lanes ? 1U : 0U);
@@ -1074,9 +1072,8 @@ class CpuService {
             region.memory, region.base, region.bytes, budget, min_bytes_per_thread_,
             gather_mode_, control_address + lane * sizeof(peer::GatherControl),
             workspace ? workspace->memory : nullptr, workspace_base, workspace_bytes,
-            session_id, lane, aiv && gather_affinity_, cpu_offset,
+            session_id, lane,
             aiv ? peer::GatherReadMode::kAiv : peer::GatherReadMode::kAicpu));
-        cpu_offset += budget;
       }
     } catch (const std::exception& error) {
       Log("[KVAF_CPU] GATHER_LANE_SETUP_FAILED reason=%s\n", error.what());
@@ -1113,7 +1110,7 @@ class CpuService {
     if constexpr (aiv) {
       if (setup.header.command == static_cast<uint16_t>(Command::kOpenAivCpuGatherPushGet)) {
         const auto status = transport->ConfigureGather(region.memory, region.base, gather_threads_,
-            min_bytes_per_thread_, gather_affinity_, ToGatherWaitMode(gather_mode_));
+            min_bytes_per_thread_, ToGatherWaitMode(gather_mode_));
         if (!status.ok()) {
           Log("[KVAF_CPU] CPU_PUSH_OPEN_FAILED reason=%s\n", status.message().c_str());
           return Result::kResourceError;
@@ -1325,7 +1322,6 @@ class CpuService {
   std::shared_ptr<SharedUrmaMemory> shared_memory_;
   std::size_t gather_threads_{1U};
   std::size_t min_bytes_per_thread_{256U * 1024U};
-  bool gather_affinity_{true};
   CpuGatherMode gather_mode_{CpuGatherMode::kAdaptive};
   CpuMemoryPageMode memory_page_mode_{CpuMemoryPageMode::kTransparentHugePage};
   bool align_capacity_{true};
@@ -1647,7 +1643,7 @@ Status UrmaCpuBackend::Initialize(const CpuRuntimeOptions& options, uint64_t& ne
       ? 256U * 1024U : 64U * 1024U;
   impl->service = std::make_unique<CpuService>(
       resources, gather_threads, min_bytes_per_thread,
-      options.gather_affinity, options.gather_mode,
+      options.gather_mode,
       options.memory_page_mode, options.align_capacity, !options.ub_device.empty(),
       next_session, std::move(shared_memory));
   impl_ = std::move(impl);

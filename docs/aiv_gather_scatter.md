@@ -58,8 +58,9 @@ AICPU 按地址组推进。
 | K 端 `KVAF_CPU_GATHER_INTERLEAVE` | 默认 0。Gather-Push-Scatter 下设为 1，启用交错复制和按 Jetty 独立供数。线程不足或边界不匹配时回退。 |
 
 同一分片先完成 Gather 再提交 WRITE。CPU 回收所有 payload CQE 后发 Done，AIV 在确认 Done
-成功并完成输出 DMA 后释放本窗。`--gather-threads`、`--gather-mode` 和 `--gather-affinity`
-用于 AIV Gather Read 和 Gather-Push；纯 SGL Push 不执行这些 Gather 调度。
+成功并完成输出 DMA 后释放本窗。`--gather-threads` 和 `--gather-mode`
+用于 AIV Gather Read 和 Gather-Push；CPU 线程继承进程亲和性，由系统调度。
+纯 SGL Push 不执行这些 Gather 调度。
 
 ## 分窗、图和部署
 

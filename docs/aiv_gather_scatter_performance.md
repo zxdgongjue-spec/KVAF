@@ -13,7 +13,7 @@
 ./build.sh cpu
 KVAF_CPU_GATHER_INTERLEAVE=1 ./build-cpu/runtime/kvaf_cpu_service \
   --listen 0.0.0.0 --port 28890 --gather-threads 32 --gather-mode adaptive \
-  --gather-affinity on --memory-page-mode thp
+  --memory-page-mode thp
 ```
 
 在 N 端加载 CANN 环境，构建并设置连接参数。替换 CPU 地址与设备号。

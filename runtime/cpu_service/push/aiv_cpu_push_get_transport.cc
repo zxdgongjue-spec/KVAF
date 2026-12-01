@@ -62,7 +62,7 @@ Transport::~Transport() {
 }
 
 Status Transport::ConfigureGather(void* memory, std::uint64_t base, std::size_t threads,
-    std::size_t min_bytes, bool affinity, peer::GatherWaitMode mode) {
+    std::size_t min_bytes, peer::GatherWaitMode mode) {
   const auto* interleave = std::getenv("KVAF_CPU_GATHER_INTERLEAVE");
   if (interleave && ((interleave[0] != '0' && interleave[0] != '1') || interleave[1] != '\0'))
     return Status::InvalidArgument("KVAF_CPU_GATHER_INTERLEAVE must be 0 or 1");
@@ -71,7 +71,7 @@ Status Transport::ConfigureGather(void* memory, std::uint64_t base, std::size_t 
   gather_interleave_ = interleave && interleave[0] == '1';
   try {
     gather_ = std::make_unique<peer::CpuPushGatherExecutor>(memory, base, threads, min_bytes,
-                                                      mode, affinity);
+                                                      mode);
   } catch (const std::exception& error) {
     return Status::Internal(error.what());
   }
