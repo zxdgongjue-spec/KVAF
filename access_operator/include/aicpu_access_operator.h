@@ -47,6 +47,7 @@ class UmdkAccessOperator final : public AccessOperator {
   Status ExecuteBatchGet(const BatchGetExecRequest&) override;
   Status CheckBatchGetStatus(void* stream) override;
   Status SetBatchGetKernelProfiling(bool enabled) override;
+  Status SetBatchGetKernelProfiling(bool enabled, bool detailed) override;
   Status CopyBatchGetKernelProfiles(std::vector<BatchGetKernelProfile>* profiles) const override;
 
  private:

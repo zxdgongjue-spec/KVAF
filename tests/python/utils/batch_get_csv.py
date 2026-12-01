@@ -16,7 +16,11 @@ SUMMARY_FIELDS = (
     *(f"{scope}_{metric}" for scope in ("e2e", "kernel") for metric in METRICS),
 )
 PROFILE_FIELDS = ("backend", "execution", "miss_count", "kind", "name", "metric", "value")
-TIMELINE_FIELDS = ("execution", "sample", "worker", "start_us", "finish_us", "ready_wait_us", "last")
+TIMELINE_FIELDS = (
+    "execution", "sample", "worker", "start_us", "finish_us", "ready_wait_us", "last",
+    "cpu_session", "staging_address", "first_wire_sequence", "read_bytes", "ready_queries", "ready_query_us",
+    "data_first_post_us", "data_last_cqe_us", "data_max_post_gap_us", "data_observed_GBps",
+)
 
 
 def write_csv(path, fields, rows):

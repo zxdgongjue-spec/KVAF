@@ -84,6 +84,9 @@ struct Fixture {
     auto* descriptor = reinterpret_cast<peer::GatherDescriptorHeader*>(c->command);
     CHECK(descriptor->sequence == c->notify);
     CHECK(descriptor->span_count <= GatherLaneCapacity(workers, window));
+    const bool profile_requested = (args.gather.pull_groups & kGatherRequestCpuProfile) != 0;
+    CHECK(((descriptor->magic & kGatherProfileFlag) != 0) == profile_requested);
+    if (profile_requested) cpu[worker]->EnableProfiling();
     if (fail_at && worker == 0 && calls[worker] == fail_at) {
       descriptor->ready_bytes = peer::kGatherErrorBit;
       c->ack = c->notify | peer::kGatherErrorBit;
@@ -239,6 +242,29 @@ int main() {
   }
   { Fixture f(1000000, 5, 4096); f.Run(1000000); }
   { Fixture f(8193, 5, 4096, 656); f.Run(8193); }
+  {
+    Fixture f(8192, 6, 65536, 656);
+    f.args.gather.pull_groups |= kGatherRequestCpuProfile | kGatherTransferProfile;
+    f.Run(8192);
+    for (uint32_t w = 0; w < f.workers; ++w) {
+      const auto trace = GatherTransferProgress(f.reports[w], f.profiles[w]);
+      CHECK(trace && trace->first_wire_sequence == 1 && trace->first_wire_sequence == f.last[w]);
+      CHECK(trace->staging_address == f.args.gather.remote_staging + w * GatherLaneStagingBytes(656, 6, 65536));
+      CHECK(trace->max_post_gap_ns > 0 && trace->ready_query_ns > 0);
+      CHECK(GatherPullProgress(f.reports[w], f.profiles[w]));
+      CHECK(f.cq_waits[w] == 1);
+      const auto& thread = f.cpu[w]->ThreadProfiles()[0];
+      CHECK(thread.memcpy_ns > 0 && f.cpu[w]->CopyProfile().first_ready_ns > 0);
+      CHECK(thread.memcpy_ns + thread.addr_wait_ns + thread.group_sync_ns <=
+            thread.copy_done_ns - thread.start_ns);
+    }
+    f.Run(0);
+    CHECK(!GatherTransferProgress(f.reports[0], f.profiles[0]));
+    f.args.gather.pull_groups = kGatherChunkedPullEnabled;
+    f.Run(8192);
+    CHECK(GatherPullProgress(f.reports[0], f.profiles[0]));
+    CHECK(!GatherTransferProgress(f.reports[0], f.profiles[0]));
+  }
   { Fixture f(8193, 5, 4096, 4096); f.Run(8193); }
   // Cross the former 6*token <= 64 KiB gate, including a token larger than
   // 64 KiB. Retain full-token SGEs, arbitrary output rows and Jetty tail CQEs.

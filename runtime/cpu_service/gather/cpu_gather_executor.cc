@@ -1,4 +1,5 @@
 #include "cpu_gather_executor.h"
+#include "batch_get_profile.h"
 
 #include <ctime>
 
@@ -21,6 +22,7 @@ std::uint64_t ThreadCpuNs() {
 }
 
 bool IsPullGroupFormat(std::uint64_t magic) {
+  magic &= ~kGatherProfileFlag;
   return magic == kGatherPullPlanMagic || magic == kGatherChunkedPullMagic;
 }
 
@@ -54,6 +56,7 @@ std::size_t CpuGatherExecutor::PrepareDirect(std::uint64_t region_bytes,
   GatherDescriptorHeader header;
   std::memcpy(&header, descriptor, sizeof(header));
   const bool aiv = read_mode_ == GatherReadMode::kAiv;
+  if (!aiv) header.magic &= ~kGatherProfileFlag;
   const bool head_start = aiv && (header.magic & kGatherHeadStartFlag) != 0;
   if (head_start) header.magic &= ~kGatherHeadStartFlag;
   const bool configured = aiv && header.magic == kGatherConfiguredMagic;
@@ -221,12 +224,20 @@ bool CpuGatherExecutor::WaitPublishedAddresses(std::uint64_t end) {
   }
 }
 
-std::uint64_t CpuGatherExecutor::CopyRange(std::uint64_t offset, std::uint64_t end) {
-  if (!suffix_sequence_ || end <= head_bytes_ || offset >= end) return CopyPublishedRange(offset, end);
+std::uint64_t CpuGatherExecutor::CopyRange(std::uint64_t offset, std::uint64_t end,
+                                           CpuGatherThreadProfile* profile) {
+  const auto copy = [&](std::uint64_t begin, std::uint64_t limit) {
+    BatchGetProfileScope timer(profile ? &profile->memcpy_ns : nullptr);
+    return CopyPublishedRange(begin, limit);
+  };
+  if (!suffix_sequence_ || end <= head_bytes_ || offset >= end) return copy(offset, end);
   const auto split = std::max(offset, head_bytes_);
-  const auto copied = CopyPublishedRange(offset, split);
-  if (!WaitPublishedAddresses(end)) return copied;
-  return copied + CopyPublishedRange(split, end);
+  const auto copied = offset < split ? copy(offset, split) : 0U;
+  {
+    BatchGetProfileScope timer(profile ? &profile->addr_wait_ns : nullptr);
+    if (!WaitPublishedAddresses(end)) return copied;
+  }
+  return copied + copy(split, end);
 }
 
 // Copy only this thread's staging range, combining adjacent source spans into one memcpy.
@@ -401,11 +412,12 @@ bool CpuGatherExecutor::GroupStopped() const {
 }
 
 bool CpuGatherExecutor::CopyStripe(std::size_t worker, std::uint64_t begin,
-                                  std::uint64_t end, std::uint64_t& copied) {
+                                  std::uint64_t end, std::uint64_t& copied,
+                                  CpuGatherThreadProfile* profile) {
   const auto lines = (end - begin + 63) / 64;
   const auto lo = std::min(end, begin + 64 * (lines * worker / active_threads_));
   const auto hi = std::min(end, begin + 64 * (lines * (worker + 1) / active_threads_));
-  if (hi != lo && CopyRange(lo, hi) != hi - lo) return false;
+  if (hi != lo && CopyRange(lo, hi, profile) != hi - lo) return false;
   copied += hi - lo;
   return true;
 }
@@ -414,19 +426,24 @@ bool CpuGatherExecutor::CopyStripe(std::size_t worker, std::uint64_t begin,
 // prefix in registered DDR once all stripes of that group have been copied.
 std::uint64_t CpuGatherExecutor::CopyGroups(std::size_t worker) {
   std::uint64_t copied = 0, begin = 0;
+  auto* profile = thread_profiles_.empty() ? nullptr : &thread_profiles_[worker];
   for (std::size_t i = 0; i < chunk_done_.size() && !GroupStopped(); ++i) {
     const auto end = group_plan_.EndBytes(i);
-    if (!CopyStripe(worker, begin, end, copied) || GroupStopped()) break;
+    if (!CopyStripe(worker, begin, end, copied, profile) || GroupStopped()) break;
     begin = end;
     if (i + 1 == chunk_done_.size()) break;
     GatherBarrier();
     __atomic_add_fetch(&chunk_done_[i], 1U, __ATOMIC_ACQ_REL);
     if (worker) continue;
-    while (__atomic_load_n(&chunk_done_[i], __ATOMIC_ACQUIRE) != active_threads_) {
-      if (GroupStopped()) return copied;
-      GatherSpinPause();
+    {
+      BatchGetProfileScope timer(profile ? &profile->group_sync_ns : nullptr);
+      while (__atomic_load_n(&chunk_done_[i], __ATOMIC_ACQUIRE) != active_threads_) {
+        if (GroupStopped()) return copied;
+        GatherSpinPause();
+      }
     }
     __atomic_store_n(pipeline_ready_, end, __ATOMIC_RELEASE);
+    if (profile && i == 0) copy_profile_.first_ready_ns = NowNs();
   }
   return copied;
 }

@@ -1,5 +1,7 @@
 #include "gather_read.h"
 
+#include <cstdio>
+
 #include <unistd.h>
 
 #include <atomic>
@@ -167,6 +169,8 @@ struct GatherPrefix {
         ++gather.ready_profile_second;
     }
     ready_bytes = progress;
+    if (profile && (args.pull_groups & kGatherTransferProfile))
+      gather.transfer.ready_query_ns += NowNs() - query_start;
     gather.phase = kReadStaging;
     return true;
   }
@@ -343,6 +347,8 @@ bool ReadBatches(Queue& worker, GroupedRequest& grouped, const AicpuBatchGetInpu
   const auto max_wrs = (args.source_span_count + layout.sgl_size - 1U) / layout.sgl_size;
   const auto wave_wrs = static_cast<std::uint32_t>(std::min<std::uint64_t>(args.read_wave_wrs, max_wrs));
   std::uint64_t remote_offset = 0;
+  std::uint64_t previous_post_ns = 0;
+  const bool capture_transfer = profile && (args.pull_groups & kGatherTransferProfile);
   while (first < last) {
     auto& queue = worker.requests;
     {
@@ -419,12 +425,20 @@ bool ReadBatches(Queue& worker, GroupedRequest& grouped, const AicpuBatchGetInpu
           tail.flag.bs.place_order = signal ? URMA_STRONG_ORDER : URMA_RELAX_ORDER;
         }
         if (grouped.chunked) data_tails.touched[next_jetty] = true;
+        const auto post_ns = capture_transfer ? NowNs() : 0U;
         if (!PostBatch(data, &queue.wrs[submitted], &tail, error)) return false;
         if (tail.flag.bs.complete_enable) {
           if (grouped.chunked) data_tails.contexts[next_jetty] = tail.user_ctx;
           else inflight.contexts[inflight.count++] = tail.user_ctx;
         }
         next_jetty = (next_jetty + 1) % jettys;
+        if (capture_transfer) {
+          auto& transfer = status.transfer;
+          if (!transfer.first_post_ns) transfer.first_post_ns = post_ns;
+          if (previous_post_ns)
+            transfer.max_post_gap_ns = std::max(transfer.max_post_gap_ns, post_ns - previous_post_ns);
+          previous_post_ns = post_ns;
+        }
         if (profile) {
           if (!profile->post_calls) profile->first_post_wrs = ready_end - submitted;
           profile->read_wqes += ready_end - submitted;
@@ -530,6 +544,7 @@ bool ReadBatches(Queue& worker, GroupedRequest& grouped, const AicpuBatchGetInpu
         while (pending[j].count)
           if (!pending[j].RetireOldest(data, start, error)) return false;
       }
+      if (capture_transfer && submitted) status.transfer.last_cqe_ns = NowNs();
     }
     if (status.result) {
       if (grouped.enabled()) return false;  // Finish recorded the failed group before draining data.
@@ -638,11 +653,12 @@ bool StartGather(const AicpuBatchGetInput& request, GatherReadArgs& args, Gather
                  GatherChunkConfig chunks, GroupedRequest& grouped) {
   const auto count = last - first;
   const auto sgl = std::min(args.sgl_size, kGatherMaxSglSize);
+  const auto pull_groups = args.pull_groups & ~(kGatherRequestCpuProfile | kGatherTransferProfile);
   if (args.pipeline_chunk_bytes && !chunks.enabled()) {
-    if (args.pull_groups == kGatherChunkedPullEnabled) {
+    if (pull_groups == kGatherChunkedPullEnabled) {
       grouped.chunked = true;
       grouped.plan = GatherPullPlan::MakeChunked(count, request.token_bytes, sgl, args.sq_batch_wqes);
-    } else if (args.pull_groups == kGatherPullEnabled) {
+    } else if (pull_groups == kGatherPullEnabled) {
       grouped.plan = GatherPullPlan::Make(count, request.token_bytes, sgl, args.sq_batch_wqes,
                                          CurrentState().data_jettys);
     }
@@ -679,9 +695,10 @@ bool StartGather(const AicpuBatchGetInput& request, GatherReadArgs& args, Gather
         profile->tail_chunk_bytes = args.pipeline_chunk_bytes;
       }
     }
-    const auto magic = grouped.chunked ? kGatherChunkedPullMagic :
+    auto magic = grouped.chunked ? kGatherChunkedPullMagic :
                        grouped.enabled() ? kGatherPullPlanMagic : chunks.enabled() ? peer::kGatherSizedChunksMagic :
                        early ? peer::kGatherHead256Magic : peer::kGatherDescriptorMagic;
+    if (profile && (args.pull_groups & kGatherRequestCpuProfile)) magic |= kGatherProfileFlag;
     *header = {magic, args.sequence,
                args.remote_staging, count, args.bytes, args.pipeline_chunk_bytes, request.token_bytes};
     if (extended) {
@@ -751,6 +768,7 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
   if (__atomic_load_n(&control.failed, __ATOMIC_ACQUIRE)) return 1U;
   BatchGetWorkerProfile measured{};
   auto* profile = args.profile ? &measured : nullptr;
+  const bool capture_transfer = profile && (args.pull_groups & kGatherTransferProfile);
   if (profile) profile->enter_ns = BatchGetProfileNowNs();
   auto session = detail::FindSession(args.context.session);
   if (!session) return 1U;
@@ -823,6 +841,10 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
       break;
     }
     args.sequence = previous + 1U;
+    if (capture_transfer && !status.transfer.first_wire_sequence) {
+      status.transfer.first_wire_sequence = args.sequence;
+      status.transfer.staging_address = args.remote_staging;
+    }
     __atomic_store_n(&wire_sequence, args.sequence, __ATOMIC_RELEASE);
     args.bytes = args.source_span_count = 0U;
     status.ack_seen = status.cqe_word = 0U;
@@ -856,6 +878,7 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
   if (profile) {
     if (groups) StampGatherPullPlan(status, *profile, updates, groups);
     else status.ready_profile_stamp = profile->enter_ns ^ kGatherReadyProgressCookie;
+    if (capture_transfer) status.ready_profile_stamp ^= kGatherTransferCookie;
     profile->exit_ns = BatchGetProfileNowNs();
     auto* destination = reinterpret_cast<BatchGetWorkerProfile*>(args.profile);
     destination[worker] = *profile;

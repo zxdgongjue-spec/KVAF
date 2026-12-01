@@ -94,8 +94,20 @@ BASH
 worker 的分段耗时）和 `worker_timeline.csv`（每个 Get 内各 worker 的起止时间）。
 `sample` 从 1 开始，对应各卡最后一轮回放中的图节点序号；并发卡的最后一轮可能在不同时间执行。
 
+每卡的 `device_<id>.json` 另记录最后一轮主机侧时长 `last_replay_host_ns` 和对应吞吐
+`last_replay_host_GBps`。Gather 的 `kernel_breakdown.csv` 新增 `data_bytes`、`data_span_ns`
+和 `data_observed_GBps`。`data_span_ns` 从本次 Get 最早的数据 READ 提交到最晚取到数据 CQE，
+覆盖卡内所有参与搬运的 worker。日志的 `BATCH_GET_DATA_READ observed_GBps` 用所有样本的有效字节
+除以这些跨度之和。该口径包含批次间空档和 CQE 读取延迟，无法反映 FE 纯传输活跃时间。
+`worker_timeline.csv` 同时记录控制查询往返耗时和最长 READ 提交间隔，用于定位供数和提交节奏。
+
 profile 回读和文件写入在测量窗口外。开启设备打点后的吞吐包含打点开销，测原始吞吐时省略
-`--kernel-profile`。该参数由 A 端脚本处理，与 K 端 CPU service 的 profiling 设置独立。
+`--kernel-profile`。AICPU Gather 启用该参数时，会自动请求支持此能力的 K 端记录拷贝细分。
+K 端将每条 lane 最近 512 个请求的 `CPU_GATHER_PROFILE` 写到 CPU 服务 stderr，会话释放时输出。
+启动 K 端服务时可以用 `2>&1 | tee k_gather_profile.log` 保存。和 A 端用
+`session`（A 端为 `cpu_session`）、`staging_address` 和 `sequence`（A 端为 `first_wire_sequence`）
+对照，各自用本机时钟算耗时。
+详见 [AICPU GatherRead](aicpu_gather_read.md)。旧 K 端继续提供数据路径，更新后才会自动采集 K 端指标。
 `aiv_gather` 的设备 profiling 仅支持单卡同步 eager 测试。
 
 ## 查看帮助和结果

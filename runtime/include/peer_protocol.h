@@ -25,6 +25,7 @@ constexpr uint32_t kChannelSharedTp = 1U;
 // StatusResponse::reserved capability bits from successful Gather lane setup.
 constexpr uint32_t kGatherLanesPullGroups = 1U;
 constexpr uint32_t kGatherLanesChunkedPullGroups = 2U;
+constexpr uint32_t kGatherLanesRequestProfiling = 4U;
 constexpr uint32_t kDeviceNameBytes = 64U;
 
 enum class Command : uint16_t {

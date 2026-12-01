@@ -232,6 +232,8 @@ struct BatchGetKernelProfile {
   std::uint64_t ubmem_drain_cycles{0};
   std::optional<GatherReadyObservation> gather_ready_progress{};
   std::optional<GatherPullObservation> gather_pull_progress{};
+  std::optional<GatherTransferObservation> gather_transfer{};
+  std::uint64_t gather_cpu_session{};
 };
 
 // Gather timeline; CPU wait and payload READ overlap when chunk mode is active.

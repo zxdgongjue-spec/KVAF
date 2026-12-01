@@ -379,6 +379,15 @@ py::dict BatchGetProfileDict(const BatchGetProfile& profile) {
         worker["ready_advances"] = progress->ready_advances;
         worker["planned_groups"] = progress->planned_groups;
       }
+      if (const auto& transfer = profile.gather_transfer[index]) {
+        worker["cpu_session"] = profile.gather_cpu_session;
+        worker["data_first_post_ns"] = transfer->first_post_ns;
+        worker["data_last_cqe_ns"] = transfer->last_cqe_ns;
+        worker["data_max_post_gap_ns"] = transfer->max_post_gap_ns;
+        worker["ready_query_ns"] = transfer->ready_query_ns;
+        worker["first_wire_sequence"] = transfer->first_wire_sequence;
+        worker["staging_address"] = transfer->staging_address;
+      }
     }
     worker["scatter_copies"] = sample.scatter_copies;
     workers.append(worker);
@@ -961,6 +970,8 @@ class NpuPythonRuntime final {
         detailed.workers.push_back(profile.aicpu_profile);
         detailed.gather_ready_progress[0] = profile.gather_ready_progress;
         detailed.gather_pull_progress[0] = profile.gather_pull_progress;
+        detailed.gather_transfer[0] = profile.gather_transfer;
+        detailed.gather_cpu_session = profile.gather_cpu_session;
         auto fields = BatchGetProfileDict(detailed);
         auto workers = fields["workers"].cast<py::list>();
         auto stages = workers[0].cast<py::dict>();

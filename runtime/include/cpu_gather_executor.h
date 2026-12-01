@@ -51,12 +51,13 @@ enum class GatherReadMode { kAicpu, kAiv };
 struct alignas(64) CpuGatherThreadProfile {
   std::uint64_t ready_ns{}, start_ns{}, copy_done_ns{}, done_ns{};
   std::uint64_t thread_cpu_ns{}, bytes{}, tid{}, progress_publications{};
+  std::uint64_t addr_wait_ns{}, memcpy_ns{}, group_sync_ns{};
   int cpu{-1};
   bool wait_path{}, cpu_time_valid{};
 };
 
 struct CpuGatherCopyProfile {
-  std::uint64_t publish_ns{}, begin_ns{}, coordinator_done_ns{}, done_ns{};
+  std::uint64_t publish_ns{}, begin_ns{}, coordinator_done_ns{}, done_ns{}, first_ready_ns{};
 };
 
 class CpuGatherExecutor {
@@ -113,8 +114,9 @@ class CpuGatherExecutor {
   }
 
   bool Copy();
-  // Enable before the first PrepareDirect. Disabled execution reads no clocks.
+  // Set before PrepareDirect, after joining the preceding request.
   void EnableProfiling() { thread_profiles_.resize(max_threads_); }
+  void DisableProfiling() { thread_profiles_.clear(); }
   std::size_t MaxThreads() const { return max_threads_; }
   const CpuGatherCopyProfile& CopyProfile() const { return copy_profile_; }
   // Read active entries only, after Copy has joined all helpers.
@@ -181,7 +183,7 @@ class CpuGatherExecutor {
     return ((address + 63U) & ~std::uintptr_t{63U}) - reinterpret_cast<std::uintptr_t>(staging_);
   }
 
-  std::uint64_t CopyRange(std::uint64_t offset, std::uint64_t end);
+  std::uint64_t CopyRange(std::uint64_t offset, std::uint64_t end, CpuGatherThreadProfile* profile = nullptr);
   std::uint64_t CopyPublishedRange(std::uint64_t offset, std::uint64_t end) const;
   bool WaitPublishedAddresses(std::uint64_t end);
 
@@ -197,7 +199,8 @@ class CpuGatherExecutor {
   }
   void CopyWorker(std::size_t worker);
   bool GroupStopped() const;
-  bool CopyStripe(std::size_t worker, std::uint64_t begin, std::uint64_t end, std::uint64_t& copied);
+  bool CopyStripe(std::size_t worker, std::uint64_t begin, std::uint64_t end, std::uint64_t& copied,
+                  CpuGatherThreadProfile* profile = nullptr);
   std::uint64_t CopyGroups(std::size_t worker);
   std::uint64_t CopySizedChunks(std::size_t worker);
   std::uint64_t ChunkBoundary(std::size_t index) const {

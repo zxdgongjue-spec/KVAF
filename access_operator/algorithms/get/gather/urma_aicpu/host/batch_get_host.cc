@@ -33,6 +33,7 @@ struct BatchGetTransport::Impl {
   std::uint32_t window_capacity{};
   RemoteRegionDesc region;
   RemoteRegionDesc remote_workspace;
+  std::uint64_t cpu_session{};
   BatchGetExecutionState execution;
   void* workspace{nullptr};
   void* control{nullptr};
@@ -44,6 +45,7 @@ struct BatchGetTransport::Impl {
   Invocation default_invocation{this};
   Invocation* invocation{&default_invocation};
   bool profiling{false};
+  bool detailed_profile{false};
   std::size_t ProfileBytes() const { return session.config().workers * sizeof(BatchGetWorkerProfile); }
   bool initialized{false}, cpu_enabled{false};
   std::optional<std::uint32_t> peer_gather_capabilities;
@@ -119,6 +121,12 @@ GatherLaunchView BatchGetTransport::View() const {
   const auto& call = *impl_->invocation;
   const auto* status = call.graph_completion.get();
   const auto* profile = call.graph_profile.get();
+  auto pull_groups = impl_->cpu_enabled ? kGatherChunkedPullEnabled : 0U;
+  if (pull_groups && impl_->detailed_profile) {
+    pull_groups |= kGatherTransferProfile;
+    if (impl_->peer_gather_capabilities.value_or(0U) & peer::kGatherLanesRequestProfiling)
+      pull_groups |= kGatherRequestCpuProfile;
+  }
   return {impl_->views.View(ExecutionDirection::Get),
       {impl_->session.session(), impl_->session.owner_pid()},
       {impl_->session.config().workers, impl_->token_bytes, impl_->window_capacity,
@@ -129,7 +137,7 @@ GatherLaunchView BatchGetTransport::View() const {
       {profile ? profile->device : impl_->profile_device,
        profile ? profile->host : impl_->profile_host,
        impl_->ProfileBytes()},
-      impl_->control, impl_->profiling, impl_->cpu_enabled ? kGatherChunkedPullEnabled : 0U};
+      impl_->control, impl_->profiling, pull_groups, impl_->cpu_session};
 }
 Status BatchGetTransport::Impl::Drain(const char* stage, bool check_status) {
   GatherLaunchView view;
@@ -239,7 +247,7 @@ Status BatchGetTransport::FinishGraph(void* stream, bool discard) {
   call.profile_submitted = call.profile_complete;
   return Status::OK();
 }
-Status BatchGetTransport::SetKernelProfiling(bool enabled) {
+Status BatchGetTransport::SetKernelProfiling(bool enabled, bool detailed) {
   if (!impl_->initialized) return Status::NotInitialized("GatherRead is not initialized");
   auto ready = impl_->Drain();
   if (!ready.ok()) return ready;
@@ -249,6 +257,11 @@ Status BatchGetTransport::SetKernelProfiling(bool enabled) {
     if (!ready.ok()) return ready;
   }
   impl_->profiling = enabled;
+  impl_->detailed_profile = enabled && detailed;
+  if (impl_->detailed_profile && impl_->peer_gather_capabilities)
+    std::fprintf(stderr, "[KVAF] GATHER_PROFILE_SESSION cpu_session=%llu cpu_auto_profile=%u\n",
+        static_cast<unsigned long long>(impl_->cpu_session),
+        unsigned((*impl_->peer_gather_capabilities & peer::kGatherLanesRequestProfiling) != 0U));
   impl_->invocation->profile_submitted = impl_->invocation->profile_complete = false;
   return Status::OK();
 }
@@ -272,6 +285,8 @@ Status BatchGetTransport::CopyKernelProfiles(std::vector<BatchGetKernelProfile>*
   for (unsigned w = 0; w < view.options.workers; ++w) {
     (*profiles)[w].gather_ready_progress = GatherReadyProgress(reports[w], (*profiles)[w].aicpu_profile);
     (*profiles)[w].gather_pull_progress = GatherPullProgress(reports[w], (*profiles)[w].aicpu_profile);
+    (*profiles)[w].gather_transfer = GatherTransferProgress(reports[w], (*profiles)[w].aicpu_profile);
+    (*profiles)[w].gather_cpu_session = view.cpu_session;
   }
   return Status::OK();
 }
@@ -311,6 +326,7 @@ Status BatchGetTransport::Initialize(const RemoteRegionDesc& region) {
         workers, impl_->read_wave_wrs, impl_->window_capacity, initial.address_groups_per_post);
   impl_->region = region;
   impl_->remote_workspace = {workspace.base, workspace.length, 0, DeviceKind::kCpu};
+  impl_->cpu_session = workspace.session_id;
   auto& state = impl_->execution;
   state.status_bytes = impl_->session.config().workers * sizeof(GatherReadStatus);
   if (aclrtMalloc(&state.status, state.status_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS ||
@@ -343,9 +359,11 @@ Status BatchGetTransport::Shutdown() {
   impl_->profile_device = impl_->profile_host = nullptr;
   impl_->execution = {};
   impl_->remote_workspace = {};
+  impl_->cpu_session = 0;
   impl_->control = nullptr;
   *impl_->invocation = Impl::Invocation{impl_.get()};
   impl_->profiling = false;
+  impl_->detailed_profile = false;
   impl_->initialized = impl_->cpu_enabled = false;
   impl_->peer_gather_capabilities.reset();
   return Status::OK();
@@ -521,12 +539,14 @@ Status BatchGetTransport::LaunchPrepared(const BatchGetExecRequest& exec,
   if (!completed.ok()) return completed;
   if (profile) {
     profile->worker_count = workers;
+    profile->gather_cpu_session = view.cpu_session;
     const auto* samples = static_cast<const BatchGetWorkerProfile*>(view.profile.host);
     std::copy_n(samples, workers, profile->workers.begin());
     const auto* reports = static_cast<const GatherReadStatus*>(view.completion.host);
     for (unsigned w = 0; w < workers; ++w) {
       profile->gather_ready_progress[w] = GatherReadyProgress(reports[w], profile->workers[w]);
       profile->gather_pull_progress[w] = GatherPullProgress(reports[w], profile->workers[w]);
+      profile->gather_transfer[w] = GatherTransferProgress(reports[w], profile->workers[w]);
     }
     const auto end = BatchGetProfileNowNs();
     profile->finish_ns = end - stamp;

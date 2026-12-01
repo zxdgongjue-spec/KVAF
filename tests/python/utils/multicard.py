@@ -39,11 +39,15 @@ def run_worker(kvaf, torch, args, runtime, execution, output,
             time.sleep(remaining)
         begin = time.monotonic()
         batches = 0
+        last_replay_ns = 0
         while time.monotonic() < window["stop"]:
             if (control / "abort").exists():
                 raise RuntimeError("multi-card run aborted during measurement")
+            replay_start_ns = time.perf_counter_ns() if write_profiles is not None else 0
             graph.replay()
             graph.synchronize()
+            if write_profiles is not None:
+                last_replay_ns = time.perf_counter_ns() - replay_start_ns
             batches += 1
         end = time.monotonic()
         if not batches:
@@ -66,6 +70,8 @@ def run_worker(kvaf, torch, args, runtime, execution, output,
             result["jettys_per_core"] = args.jettys_per_core
         if write_profiles is not None:
             result.update(profile_scope="last_graph_replay", profiled_graph_calls=len(leases),
+                          last_replay_host_ns=last_replay_ns,
+                          last_replay_host_GBps=payload_bytes / batches / last_replay_ns,
                           profile_dir=write_profiles(leases))
     args.contention_result.write_text(json.dumps(result, indent=2) + "\n")
     print("MULTICARD_RESULT " + " ".join(f"{k}={v}" for k, v in result.items()), flush=True)

@@ -339,8 +339,13 @@ class AivSequentialOptions(unittest.TestCase):
                 lease_scope.clear()
 
         clock = Mock(side_effect=[1.0, 1.0, 1.0, 3.0, 3.0])
+        replay_clock = Mock(side_effect=[1000000, 3000000])
         stages = dict.fromkeys((name + "_us" for name in perf.GATHER_OUTER + perf.GATHER_READ), 0.0)
-        stages.update(descriptor_cache_us=0.0, scatter_us=0.0, ready_queries=0, post_calls=0)
+        stages.update(
+            descriptor_cache_us=0.0, scatter_us=0.0, ready_queries=1, post_calls=1, read_wqes=2, bytes=656,
+            data_first_post_ns=200, data_last_cqe_ns=600, data_max_post_gap_ns=0, ready_query_ns=100,
+            cpu_session=5, first_wire_sequence=42, staging_address=1234,
+        )
 
         def snapshot(*, graph_lease):
             self.assertIn(graph_lease, lease_scope)
@@ -363,8 +368,9 @@ class AivSequentialOptions(unittest.TestCase):
                 return perf.write_multicard_profiles(args, runtime, leases)
 
             with (patch.object(multicard_worker, "captured_get_nodes", side_effect=captured),
-                  patch.object(multicard_worker, "time", SimpleNamespace(monotonic=clock)),
-                  redirect_stdout(StringIO())):
+                  patch.object(multicard_worker, "time", SimpleNamespace(monotonic=clock,
+                                                                        perf_counter_ns=replay_clock)),
+                  redirect_stdout(StringIO()) as stdout):
                 multicard_worker.run_worker(object(), torch, args, runtime, Mock(get_kwargs={}), object(),
                                             Mock(), Mock(), Mock(), write_profiles=write_profiles)
             self.assertEqual(runtime.batch_get_kernel_profile.call_args_list,
@@ -375,12 +381,37 @@ class AivSequentialOptions(unittest.TestCase):
             self.assertEqual(result["profiled_graph_calls"], 2)
             self.assertEqual(result["calls"], 2)
             self.assertEqual(result["end"] - result["start"], 2)
+            self.assertEqual(result["last_replay_host_ns"], 2000000)
+            self.assertAlmostEqual(result["last_replay_host_GBps"], result["payload_bytes"] / 2000000)
+            self.assertIn("observed_GBps=1.640 timing=first_data_post_to_last_observed_cqe", stdout.getvalue())
             profile_dir = control / result["profile_dir"]
             self.assertEqual({p.name for p in profile_dir.iterdir()},
                              {"profile.csv", "kernel_breakdown.csv", "worker_timeline.csv"})
             with (profile_dir / "worker_timeline.csv").open(newline="") as source:
-                self.assertEqual([(row["sample"], row["worker"]) for row in csv.DictReader(source)],
+                rows = list(csv.DictReader(source))
+                self.assertEqual([(row["sample"], row["worker"]) for row in rows],
                                  [("1", "0"), ("2", "0")])
+                self.assertEqual(rows[0]["first_wire_sequence"], "42")
+                self.assertEqual(rows[0]["staging_address"], "1234")
+                self.assertEqual(rows[0]["cpu_session"], "5")
+            with (profile_dir / "kernel_breakdown.csv").open(newline="") as source:
+                row = next(csv.DictReader(source))
+                self.assertEqual(row["data_span_ns"], "400")
+                self.assertAlmostEqual(float(row["data_observed_GBps"]), 1.64)
+
+    def test_gather_data_span_covers_all_workers(self):
+        def worker(start, finish, post, cqe):
+            stages = dict.fromkeys((name + "_us" for name in perf.GATHER_OUTER + perf.GATHER_READ), 0.0)
+            stages.update(ready_queries=1, bytes=656, data_first_post_ns=post, data_last_cqe_ns=cqe)
+            return dict(device_start_ns=start, device_finish_ns=finish, stages=stages)
+
+        workers = [worker(10, 800, 200, 700), worker(50, 1000, 100, 900)]
+        row = perf.gather_kernel_breakdown("graph", 1, workers)
+        self.assertEqual(row["data_bytes"], 1312)
+        self.assertEqual(row["data_span_ns"], 800)
+        self.assertAlmostEqual(row["data_observed_GBps"], 1.64)
+        del workers[0]["stages"]["data_first_post_ns"]
+        self.assertIsNone(perf.gather_kernel_breakdown("graph", 1, workers)["data_observed_GBps"])
 
     def test_profile_modes_and_eager_status(self):
         gather = ["--backend", "aiv_gather"]

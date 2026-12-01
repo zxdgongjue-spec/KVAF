@@ -467,14 +467,11 @@ class CpuGatherWorker {
         executor_(memory, base, threads, min_bytes, ToGatherWaitMode(mode), memory_, base_,
                   affinity, cpu_offset, read_mode), mode_(mode),
         session_id_(session_id), lane_(lane),
-        max_spans_(read_mode == peer::GatherReadMode::kAiv ? peer::kMaxGatherSpans : UINT32_MAX) {
+        max_spans_(read_mode == peer::GatherReadMode::kAiv ? peer::kMaxGatherSpans : UINT32_MAX),
+        allow_request_profiles_(read_mode == peer::GatherReadMode::kAicpu) {
     const char* profile = std::getenv("KVAF_GATHER_PROFILE");
-    profile_enabled_ = profile && std::strcmp(profile, "1") == 0;
-    if (profile_enabled_) {
-      executor_.EnableProfiling();
-      profile_samples_.resize(512U);
-      for (auto& sample : profile_samples_) sample.threads.resize(executor_.MaxThreads());
-    }
+    profile_threads_ = profile && std::strcmp(profile, "1") == 0;
+    if (profile_threads_) SetProfiling(true);
     std::memset(control_, 0, sizeof(*control_));
     peer::GatherBarrier();
     worker_ = std::thread(&CpuGatherWorker::Run, this);
@@ -495,29 +492,80 @@ class CpuGatherWorker {
     bool valid{}, notify_poll_window_valid{};
   };
 
+  bool RequestProfiling(uint64_t address) const {
+    if (!allow_request_profiles_ || address % 64U != 0U ||
+        !peer::GatherRange(base_, peer::GatherControlOffset(bytes_), address,
+                           sizeof(peer::GatherDescriptorHeader)))
+      return false;
+    uint64_t magic{};
+    std::memcpy(&magic, memory_ + (address - base_), sizeof(magic));
+    return magic == (kGatherChunkedPullMagic | kGatherProfileFlag);
+  }
+
+  void SetProfiling(bool enabled) {
+    if (enabled == profile_enabled_) return;
+    if (enabled) {
+      if (profile_samples_.empty()) {
+        constexpr std::size_t kSamplesPerLane = 512U;
+        profile_samples_.resize(kSamplesPerLane);
+        for (auto& sample : profile_samples_) sample.threads.resize(executor_.MaxThreads());
+      }
+      executor_.EnableProfiling();
+    } else {
+      executor_.DisableProfiling();
+    }
+    profile_enabled_ = enabled;
+  }
+
   void DumpProfiles() const {
-    if (!profile_enabled_) return;
+    if (profile_samples_.empty()) return;
+    const auto capacity = profile_samples_.size();
+    const auto oldest = (profile_next_ + capacity - profile_count_) % capacity;
     Log("CPU_GATHER_PROFILE_BUFFER session=%" PRIu64 " lane=%u samples=%zu capacity=%zu"
-        " dropped=%zu\n", session_id_, lane_, profile_count_, profile_samples_.size(),
-        profile_dropped_);
+        " dropped=%zu retention=%s\n", session_id_, lane_, profile_count_, capacity,
+        profile_dropped_, recent_samples_ ? "recent" : "first");
+    std::size_t valid_samples = 0;
+    uint64_t copy_ns = 0, addr_wait_ns = 0, memcpy_ns = 0, group_sync_ns = 0;
     for (std::size_t index = 0U; index < profile_count_; ++index) {
-      const auto& sample = profile_samples_[index];
+      const auto& sample = profile_samples_[(oldest + index) % capacity];
       const auto& copy = sample.copy;
+      peer::CpuGatherThreadProfile latest{};
+      if (sample.active_threads)
+        latest = *std::max_element(sample.threads.begin(), sample.threads.begin() + sample.active_threads,
+            [](const auto& a, const auto& b) { return a.done_ns < b.done_ns; });
+      const auto coordinator_sync_ns = sample.valid ? sample.threads[0].group_sync_ns : 0U;
+      const auto first_ready_ns = copy.first_ready_ns ? copy.first_ready_ns :
+          (sample.header.magic & kGatherProfileFlag) ? sample.done_ns : 0U;
+      if (sample.valid) {
+        ++valid_samples;
+        copy_ns += sample.copy_ns;
+        addr_wait_ns += latest.addr_wait_ns;
+        memcpy_ns += latest.memcpy_ns;
+        group_sync_ns += coordinator_sync_ns;
+      }
       Log("CPU_GATHER_PROFILE session=%" PRIu64 " lane=%u sequence=%" PRIu64
+          " staging_address=%" PRIu64
           " rows=%u bytes=%u active_threads=%zu prepare_ns=%" PRIu64
           " copy_ns=%" PRIu64 " ack_ns=%" PRIu64 " total_ns=%" PRIu64
           " observed_ns=%" PRIu64 " done_ns=%" PRIu64
           " start_ack_ns=%" PRIu64 " notify_poll_window_ns=%" PRIu64
           " notify_poll_window_valid=%u dispatch_to_copy_ns=%" PRIu64
-          " join_wait_ns=%" PRIu64 " result=%s\n",
-          session_id_, lane_, sample.sequence, sample.header.span_count, sample.header.total_bytes,
+          " join_wait_ns=%" PRIu64 " last_thread_addr_wait_ns=%" PRIu64
+          " last_thread_memcpy_ns=%" PRIu64 " coordinator_group_sync_ns=%" PRIu64
+          " first_ready_delay_ns=%" PRIu64 " result=%s\n",
+          session_id_, lane_, sample.sequence, sample.header.staging_address,
+          sample.header.span_count, sample.header.total_bytes,
           sample.active_threads, sample.prepare_ns, sample.copy_ns, sample.ack_ns,
           sample.done_ns - sample.observed_ns, sample.observed_ns, sample.done_ns,
           sample.start_ack_ns, sample.notify_poll_window_ns,
           sample.notify_poll_window_valid ? 1U : 0U,
           sample.valid ? copy.begin_ns - copy.publish_ns : 0U,
           sample.valid ? copy.done_ns - copy.coordinator_done_ns : 0U,
+          latest.addr_wait_ns, latest.memcpy_ns,
+          coordinator_sync_ns,
+          sample.valid && first_ready_ns ? first_ready_ns - sample.observed_ns : 0U,
           sample.valid ? "ok" : "error");
+      if (!profile_threads_) continue;
       for (std::size_t worker = 0U; worker < sample.active_threads; ++worker) {
         const auto& thread = sample.threads[worker];
         Log("CPU_GATHER_THREAD_PROFILE session=%" PRIu64 " lane=%u sequence=%" PRIu64
@@ -533,6 +581,13 @@ class CpuGatherWorker {
             thread.done_ns - thread.start_ns, thread.thread_cpu_ns,
             thread.cpu_time_valid ? 1U : 0U, thread.progress_publications);
       }
+    }
+    if (recent_samples_ && valid_samples) {
+      Log("CPU_GATHER_PROFILE_SUMMARY session=%" PRIu64 " lane=%u samples=%zu copy_mean_ns=%" PRIu64
+          " last_thread_addr_wait_mean_ns=%" PRIu64 " last_thread_memcpy_mean_ns=%" PRIu64
+          " coordinator_group_sync_mean_ns=%" PRIu64 "\n",
+          session_id_, lane_, valid_samples, copy_ns / valid_samples, addr_wait_ns / valid_samples,
+          memcpy_ns / valid_samples, group_sync_ns / valid_samples);
     }
   }
 
@@ -557,6 +612,10 @@ class CpuGatherWorker {
         continue;
       }
       last = sequence;
+      const auto address = __atomic_load_n(&control_->command, __ATOMIC_ACQUIRE);
+      const bool request_profile = RequestProfiling(address);
+      recent_samples_ |= request_profile;
+      SetProfiling(profile_threads_ || request_profile);
       const auto service_start = profile_enabled_ ? BatchGetProfileNowNs() : 0U;
       const auto notify_poll_window = last_idle_poll_ns != 0U
           ? service_start - last_idle_poll_ns : 0U;
@@ -566,7 +625,6 @@ class CpuGatherWorker {
       __atomic_store_n(&control_->ack, peer::GatherStartedAck(sequence), __ATOMIC_RELEASE);
       peer::GatherBarrier();
       const auto start_ack_end = profile_enabled_ ? BatchGetProfileNowNs() : 0U;
-      const auto address = __atomic_load_n(&control_->command, __ATOMIC_ACQUIRE);
       bool valid = false;
       std::size_t active_threads = 0U;
       uint64_t prepare_ns = 0U, copy_ns = 0U;
@@ -603,8 +661,13 @@ class CpuGatherWorker {
         const auto service_end = BatchGetProfileNowNs();
         // Preallocated, bounded storage: logging here could delay observation
         // of the next notify. Flush only when this lane is stopped/released.
-        if (profile_count_ < profile_samples_.size()) {
-          auto& sample = profile_samples_[profile_count_++];
+        if (profile_count_ < profile_samples_.size() || recent_samples_) {
+          auto& sample = profile_samples_[profile_next_];
+          profile_next_ = (profile_next_ + 1U) % profile_samples_.size();
+          if (profile_count_ < profile_samples_.size())
+            ++profile_count_;
+          else
+            ++profile_dropped_;
           sample.sequence = sequence;
           sample.observed_ns = service_start;
           sample.done_ns = service_end;
@@ -634,9 +697,9 @@ class CpuGatherWorker {
   CpuGatherMode mode_;
   uint64_t session_id_;
   uint32_t lane_, max_spans_;
-  bool profile_enabled_{false};
+  bool allow_request_profiles_, profile_enabled_{false}, profile_threads_{false}, recent_samples_{false};
   std::vector<ProfileSample> profile_samples_;
-  std::size_t profile_count_{}, profile_dropped_{};
+  std::size_t profile_count_{}, profile_next_{}, profile_dropped_{};
   std::atomic<bool> stop_{false};
   std::thread worker_;
 };
@@ -1519,7 +1582,7 @@ void HandleClient(IO fd, CpuService* service, const MessageHeader& header) {
       const auto result = service->EnableGatherLanes(request.session_id, request.control_address,
                                                       request.lanes, aiv);
       SendStatus(fd, command, result, header.version, peer::kGatherLanesChunkedPullGroups |
-                 (aiv ? 0U : peer::kGatherLanesPullGroups));
+                 (aiv ? 0U : peer::kGatherLanesPullGroups | peer::kGatherLanesRequestProfiling));
       return;
     }
 

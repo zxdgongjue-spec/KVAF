@@ -63,7 +63,7 @@ class AicpuExecutionResources final : public ExecutionResourceOwner {
   Status AcknowledgePut();
   Status DrainGet();
   Status CheckBatchGetStatus(void*);
-  Status SetBatchGetKernelProfiling(bool);
+  Status SetBatchGetKernelProfiling(bool enabled, bool detailed = false);
   Status CopyBatchGetKernelProfiles(std::vector<BatchGetKernelProfile>*) const;
   UrmaAicpuPutView PutView();
   UrmaAicpuGatherView GatherView();

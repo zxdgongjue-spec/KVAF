@@ -281,6 +281,13 @@ def gather_kernel_breakdown(execution, number, sample):
     if min(outer_other, read_other) < 0:
         raise AssertionError(f"Gather timing scopes exceed their parent: {execution=} {number=} {worker=} "
                              f"outer_other_ns={outer_other} read_other_ns={read_other}")
+    data_bytes = data_span_ns = data_observed_GBps = None
+    stages = [item["stages"] for item in sample if item["stages"].get("bytes", 0)]
+    if stages and all("data_first_post_ns" in stage for stage in stages):
+        data_bytes = sum(stage["bytes"] for stage in stages)
+        data_span_ns = max(stage["data_last_cqe_ns"] for stage in stages) - min(
+            stage["data_first_post_ns"] for stage in stages)
+        data_observed_GBps = data_bytes / data_span_ns
     return dict(execution=execution, sample=number, last_worker=worker, kernel_ns=end-first,
                 publish_ns=ns["source_write"] + ns["notify"],
                 start_offset_ns=start-first, **{k + "_ns": v for k, v in ns.items()},
@@ -289,7 +296,8 @@ def gather_kernel_breakdown(execution, number, sample):
                 first_ready_bytes=p["stages"].get("first_ready_bytes"),
                 ready_repeat_queries=p["stages"].get("ready_repeat_queries"),
                 planned_groups=p["stages"].get("planned_groups"),
-                ready_advances=p["stages"].get("ready_advances"))
+                ready_advances=p["stages"].get("ready_advances"),
+                data_bytes=data_bytes, data_span_ns=data_span_ns, data_observed_GBps=data_observed_GBps)
 
 
 def print_gather_kernel_breakdown(execution, profiles, report):
@@ -301,6 +309,15 @@ def print_gather_kernel_breakdown(execution, profiles, report):
                  for field in fields}
         print(f"BATCH_GET_BREAKDOWN execution={execution} scope={scope} aggregation=last_finisher_mean "
               f"samples={len(rows)} {format_fields(means)}")
+    data_rows = [row for row in rows if row["data_span_ns"]]
+    if data_rows:
+        data_bytes = sum(row["data_bytes"] for row in data_rows)
+        data_ns = sum(row["data_span_ns"] for row in data_rows)
+        print(f"BATCH_GET_DATA_READ execution={execution} samples={len(data_rows)} payload_bytes={data_bytes} "
+              f"mean_span_us={data_ns / len(data_rows) / 1000:.3f} observed_GBps={data_bytes / data_ns:.3f} "
+              "timing=first_data_post_to_last_observed_cqe")
+    elif any(row["ready_queries"] for row in rows):
+        print("BATCH_GET_DATA_READ_UNAVAILABLE reason=missing_gather_transfer_timestamps")
     if report is not None:
         report.breakdown_rows.extend(rows)
 
@@ -468,9 +485,22 @@ def gather_worker_timeline(execution, profiles):
         for worker, p in enumerate(sample):
             start = int(p["device_start_ns"])
             finish = int(p["device_finish_ns"])
-            rows.append(dict(execution=execution, sample=number, worker=worker,
-                             start_us=(start - first) / 1000, finish_us=(finish - first) / 1000,
-                             ready_wait_us=p["stages"]["ready_wait_us"], last=int(finish == last)))
+            stages = p["stages"]
+            row = dict(execution=execution, sample=number, worker=worker,
+                       start_us=(start - first) / 1000, finish_us=(finish - first) / 1000,
+                       ready_wait_us=stages["ready_wait_us"], last=int(finish == last))
+            if "data_first_post_ns" in stages:
+                data_start, data_end = stages["data_first_post_ns"], stages["data_last_cqe_ns"]
+                row.update(
+                    cpu_session=stages["cpu_session"], staging_address=stages["staging_address"],
+                    first_wire_sequence=stages["first_wire_sequence"],
+                    read_bytes=stages["bytes"], ready_queries=stages["ready_queries"],
+                    ready_query_us=stages["ready_query_ns"] / 1000,
+                    data_first_post_us=(data_start - first) / 1000, data_last_cqe_us=(data_end - first) / 1000,
+                    data_max_post_gap_us=stages["data_max_post_gap_ns"] / 1000,
+                    data_observed_GBps=stages["bytes"] / (data_end - data_start),
+                )
+            rows.append(row)
     return rows
 
 
@@ -1325,7 +1355,8 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
             if args.backend in AIV_SEQUENTIAL_BACKENDS:
                 getattr(runtime, methods[0])()
             else:
-                runtime.start_batch_get_kernel_profile(detailed=args.kernel_profile and args.backend == "ubmem")
+                runtime.start_batch_get_kernel_profile(
+                    detailed=args.kernel_profile and args.backend in ("ubmem", "gather_read"))
             kernel_profile_started = True
             print("BATCH_GET_KERNEL_PROFILE_ENABLED units=" + ("ns" if uses_aicpu(args) else "cycles"))
 

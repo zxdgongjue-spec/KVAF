@@ -16,6 +16,10 @@ constexpr std::uint32_t kGatherMaxSglSize = 6U;
 namespace kvaf::aicpu_urma {
 constexpr std::uint64_t kGatherStatusMagic = 0x4b56414647415448ULL;
 constexpr std::uint32_t kGatherMaxSpans = kGatherMaxRequests;
+constexpr std::uint32_t kGatherRequestCpuProfile = std::uint32_t{1} << 31;
+constexpr std::uint32_t kGatherTransferProfile = std::uint32_t{1} << 29;
+static_assert(((kGatherPullEnabled | kGatherChunkedPullEnabled) &
+               (kGatherRequestCpuProfile | kGatherTransferProfile)) == 0U);
 
 enum GatherReadPhase : std::uint64_t {
   kWriteSourceList = 1,
@@ -38,14 +42,20 @@ struct alignas(64) GatherReadStatus {
   std::uint64_t ready_profile_stamp;
   std::uint32_t ready_profile_first, ready_profile_second;
   std::uint64_t completed_requests, failed_request;
+  GatherTransferObservation transfer;
 };
 static_assert(sizeof(GatherReadStatus) == 128, "Gather worker status stride changed");
 // Tag the paired profile timestamp. Previous status formats stored the untagged timestamp here.
 constexpr std::uint64_t kGatherReadyProgressCookie = 0xa7b18d3252504731ULL;
+constexpr std::uint64_t kGatherTransferCookie = 0x4b56414652454144ULL;
+inline bool HasGatherProgressStamp(const GatherReadStatus& status, std::uint64_t stamp) {
+  return status.ready_profile_stamp == stamp ||
+         status.ready_profile_stamp == (stamp ^ kGatherTransferCookie);
+}
 inline std::optional<GatherReadyObservation> GatherReadyProgress(const GatherReadStatus& status,
                                                                  const BatchGetWorkerProfile& sample) {
   if (status.magic != kGatherStatusMagic || status.result || !sample.enter_ns || !sample.ready_queries ||
-      status.ready_profile_stamp != (sample.enter_ns ^ kGatherReadyProgressCookie)) return std::nullopt;
+      !HasGatherProgressStamp(status, sample.enter_ns ^ kGatherReadyProgressCookie)) return std::nullopt;
   return GatherReadyObservation{status.ready_profile_first, status.ready_profile_second};
 }
 constexpr std::uint64_t kGatherPullProfileCookie = 0xb3a3d0ba50554c31ULL;
@@ -58,8 +68,19 @@ inline void StampGatherPullPlan(GatherReadStatus& status, const BatchGetWorkerPr
 inline std::optional<GatherPullObservation> GatherPullProgress(const GatherReadStatus& status,
                                                               const BatchGetWorkerProfile& sample) {
   if (status.magic != kGatherStatusMagic || status.result || !sample.enter_ns || !sample.ready_queries ||
-      status.ready_profile_stamp != (sample.enter_ns ^ kGatherPullProfileCookie)) return std::nullopt;
+      !HasGatherProgressStamp(status, sample.enter_ns ^ kGatherPullProfileCookie)) return std::nullopt;
   return GatherPullObservation{status.ready_profile_first, status.ready_profile_second};
+}
+inline std::optional<GatherTransferObservation> GatherTransferProgress(const GatherReadStatus& status,
+                                                                      const BatchGetWorkerProfile& sample) {
+  const auto stamp = status.ready_profile_stamp ^ sample.enter_ns ^ kGatherTransferCookie;
+  const auto& transfer = status.transfer;
+  if (status.magic != kGatherStatusMagic || status.result || !sample.enter_ns ||
+      (stamp != kGatherReadyProgressCookie && stamp != kGatherPullProfileCookie) ||
+      transfer.first_post_ns < sample.enter_ns || transfer.last_cqe_ns <= transfer.first_post_ns ||
+      transfer.last_cqe_ns > sample.exit_ns)
+    return std::nullopt;
+  return transfer;
 }
 struct alignas(64) GatherExecutionControl {
   std::uint64_t claimed{}, failed{};

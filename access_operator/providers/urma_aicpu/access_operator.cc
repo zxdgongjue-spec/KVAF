@@ -106,6 +106,9 @@ Status UmdkAccessOperator::CheckBatchGetStatus(void* stream) {
 Status UmdkAccessOperator::SetBatchGetKernelProfiling(bool enabled) {
   return resources_->SetBatchGetKernelProfiling(enabled);
 }
+Status UmdkAccessOperator::SetBatchGetKernelProfiling(bool enabled, bool detailed) {
+  return resources_->SetBatchGetKernelProfiling(enabled, detailed);
+}
 Status UmdkAccessOperator::CopyBatchGetKernelProfiles(std::vector<BatchGetKernelProfile>* profiles) const {
   return resources_->CopyBatchGetKernelProfiles(profiles);
 }

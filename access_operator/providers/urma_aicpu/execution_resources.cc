@@ -468,15 +468,18 @@ Status AicpuExecutionResources::CheckBatchGetStatus(void* stream) {
 #endif
   return state_->get.Check(static_cast<aclrtStream>(stream));
 }
-Status AicpuExecutionResources::SetBatchGetKernelProfiling(bool enabled) {
+Status AicpuExecutionResources::SetBatchGetKernelProfiling(bool enabled, bool detailed) {
   std::lock_guard<std::mutex> lock(state_->get_mutex);
   if (state_->invocation->graph_recorded || state_->invocation->graph_retiring)
     return Status::Busy("configure profiling before recording the graph");
   if (!state_->initialized) return Status::NotInitialized("AICPU resources are not initialized");
 #if defined(KVAF_ENABLE_AICPU_CPU_PUSH)
-  if (state_->push) return state_->push->SetKernelProfiling(enabled);
+  if (state_->push) {
+    if (detailed) return Status::InvalidArgument("CPU profiling requires AICPU Gather");
+    return state_->push->SetKernelProfiling(enabled);
+  }
 #endif
-  return state_->get.SetKernelProfiling(enabled);
+  return state_->get.SetKernelProfiling(enabled, detailed);
 }
 Status AicpuExecutionResources::CopyBatchGetKernelProfiles(std::vector<BatchGetKernelProfile>* profiles) const {
   std::lock_guard<std::mutex> lock(state_->get_mutex);

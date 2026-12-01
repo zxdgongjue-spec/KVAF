@@ -65,6 +65,7 @@ struct GatherLaunchView {
   void* control{};
   bool profiling{false};
   std::uint32_t pull_groups{};
+  std::uint64_t cpu_session{};
 };
 struct ScatterLaunchView {
   ExecutionViewCommon common;

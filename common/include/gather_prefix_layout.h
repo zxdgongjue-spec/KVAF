@@ -24,6 +24,8 @@ namespace kvaf {
 // Initial notify commits the first 1024 spans; control+24 commits the suffix.
 // Older CPU services reject the flagged magic instead of consuming an incomplete list.
 inline constexpr std::uint64_t kGatherHeadStartFlag = std::uint64_t{1} << 63;
+// Request CPU timing from an AICPU Gather descriptor without changing its layout.
+inline constexpr std::uint64_t kGatherProfileFlag = std::uint64_t{1} << 61;
 inline constexpr std::uint32_t kGatherHeadRows = 1024;
 inline constexpr std::uint32_t kGatherSuffixOffset = 24;
 inline constexpr std::uint64_t kGatherChunkedPullMagic = 0x4b56414650554c32ULL;

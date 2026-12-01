@@ -93,5 +93,19 @@ read   = read_setup + wr_build + ready_wait + post + cq_wait + read_other
 `cq_wait` 是数据 READ 完成等待，当前流水的 `ack` 为零。
 `BATCH_GET_PROFILE` 的阶段分别取 worker 最大值，不能直接相加；原始配对数据见 `kernel_breakdown.csv`。
 
+开启 A 端 `--kernel-profile` 后，`BATCH_GET_DATA_READ` 汇总有效数据量和观察到的数据 READ 带宽。
+每个 Get 的计时从各 worker 最早的数据 READ 提交到最晚取到数据 CQE；期间仍可能有控制查询或
+批次间空档。`data_max_post_gap_us` 是同一请求窗口内相邻数据 READ 提交之间的最大间隔，期间前一批仍可能在途。
+`ready_query_us` 是从发出控制查询到处理返回的累计时间，其中可能与其他 AICPU 工作重叠。
+
+支持能力协商的 K 端会自动记录近期请求，无需另外打开 `KVAF_GATHER_PROFILE`。查看 K 端的
+`CPU_GATHER_PROFILE` 行，按 `session`、`staging_address` 和 `sequence` 匹配 A 端
+`worker_timeline.csv` 中的 `cpu_session`、`staging_address` 和 `first_wire_sequence`。
+在单窗口 Get 中这组标识对应一条请求；多窗口 Get 的 A 端带宽包含所有窗口，标识指向第一窗口。
+K 端的 `last_thread_addr_wait_ns` 和 `last_thread_memcpy_ns` 来自该 lane 最晚完成的 CPU 线程，后者
+覆盖拷贝循环及其中的地址遍历与预取。`coordinator_group_sync_ns` 记录协调线程等同组参与者的耗时。
+不同线程的时间可能重叠。`CPU_GATHER_PROFILE_SUMMARY` 给出各 lane 保留样本的均值。
+A 端需要使用配套的 Host 库、Python 绑定和 AICPU 设备包。
+
 完整 Tensor 接口、Graph、输出绑定和生命周期见 [实现与使用](cache_transport_execution_implementation.md)；
 更多压测参数见 [统一 Get 性能测试](batch_get_performance.md)。

@@ -26,7 +26,7 @@ class BatchGetTransport {
   Status Check(aclrtStream);
   Status PrepareGraph(const GetGraphOptions&);
   Status FinishGraph(void* stream, bool discard);
-  Status SetKernelProfiling(bool);
+  Status SetKernelProfiling(bool enabled, bool detailed = false);
   Status CopyKernelProfiles(std::vector<BatchGetKernelProfile>*) const;
   std::unique_ptr<ExecutionState> CreateExecutionState();
   Status BindExecutionState(ExecutionState*);
