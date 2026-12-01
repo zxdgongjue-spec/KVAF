@@ -30,6 +30,7 @@ struct GatherChunkConfig {
 inline constexpr std::uint32_t kGatherMaxRequests = kDefaultGetWindow;
 inline constexpr std::uint32_t kGatherMaxWorkers = 8U;
 inline constexpr std::uint32_t kDefaultAicpuGatherDataJettys = 1U;
+inline constexpr std::uint8_t kAicpuReadOnlyFill = 0xa5;
 inline constexpr std::uint32_t kGatherChunkBytes = 131072U;
 inline constexpr std::uint32_t kGatherMaxReadWaveWrs = 4096U;
 // Internal zero selects the per-launch policy; public ExecutionResources uses None.

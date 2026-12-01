@@ -17,6 +17,7 @@ struct UmdkAccessOperatorConfig {
   std::uint64_t gather_ddr_bytes{0}, scatter_hbm_bytes{0};
   std::uint32_t gather_read_wave_wrs{kGatherDefaultReadWaveWrs};
   std::optional<std::uint32_t> gather_address_groups_per_post;
+  bool read_only{false};
 };
 // Runtime adapter with independent UMDK Put/Get sessions;
 // cpu_push_scatter owns an independent Host-side direct HCCP target.

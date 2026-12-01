@@ -40,6 +40,7 @@ ExecutionResources ResolveExecutionResources(Transport transport, Executor execu
     resources.gather_address_groups_per_post = configured->gather_address_groups_per_post;
     resources.gather_sgl_size = configured->gather_sgl_size;
     resources.trusted_get_inputs = configured->trusted_get_inputs;
+    resources.aicpu_read_only = configured->aicpu_read_only;
     if (!configured->kernel_path.empty()) resources.kernel_path = configured->kernel_path;
   }
   return resources;

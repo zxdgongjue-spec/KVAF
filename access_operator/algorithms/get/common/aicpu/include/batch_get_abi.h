@@ -16,6 +16,7 @@ constexpr std::uint32_t kGatherMaxSglSize = 6U;
 namespace kvaf::aicpu_urma {
 constexpr std::uint64_t kGatherStatusMagic = 0x4b56414647415448ULL;
 constexpr std::uint32_t kGatherMaxSpans = kGatherMaxRequests;
+constexpr std::uint32_t kGatherReadOnly = 1U;
 constexpr std::uint32_t kGatherRequestCpuProfile = std::uint32_t{1} << 31;
 constexpr std::uint32_t kGatherTransferProfile = std::uint32_t{1} << 29;
 static_assert(((kGatherPullEnabled | kGatherChunkedPullEnabled) &

@@ -21,15 +21,16 @@ using kvaf::detail::PointerValue;
 }  // namespace
 struct BatchGetTransport::Impl {
   Impl(UmdkSession& shared, std::uint32_t token, bool direct, std::uint64_t budget,
-       std::uint32_t wave_wrs, std::optional<std::uint32_t> address_groups)
+       std::uint32_t wave_wrs, std::optional<std::uint32_t> address_groups, bool preloaded_read)
       : session(shared), token_bytes(token), direct_addresses(direct), ddr_bytes(budget),
-        read_wave_wrs(wave_wrs), address_groups_per_post(address_groups) {}
+        read_wave_wrs(wave_wrs), address_groups_per_post(address_groups), read_only(preloaded_read) {}
   UmdkSession& session;
   std::uint32_t token_bytes;
   bool direct_addresses;
   std::uint64_t ddr_bytes;
   std::uint32_t read_wave_wrs;
   std::optional<std::uint32_t> address_groups_per_post;
+  bool read_only;
   std::uint32_t window_capacity{};
   RemoteRegionDesc region;
   RemoteRegionDesc remote_workspace;
@@ -103,9 +104,9 @@ static Status DrainGather(const GatherLaunchView& view, AicpuGetInvocation& call
 BatchGetTransport::BatchGetTransport(UmdkSession& session, std::uint32_t token_bytes,
                                      bool direct_addresses, std::uint64_t ddr_bytes,
                                      std::uint32_t read_wave_wrs,
-                                     std::optional<std::uint32_t> address_groups_per_post)
+                                     std::optional<std::uint32_t> address_groups_per_post, bool read_only)
     : impl_(std::make_unique<Impl>(session, token_bytes, direct_addresses, ddr_bytes, read_wave_wrs,
-                                 address_groups_per_post)) {}
+                                 address_groups_per_post, read_only)) {}
 BatchGetTransport::~BatchGetTransport() = default;
 std::unique_ptr<ExecutionState> BatchGetTransport::CreateExecutionState() {
   return std::make_unique<Impl::Invocation>(impl_.get());
@@ -122,6 +123,7 @@ GatherLaunchView BatchGetTransport::View() const {
   const auto* status = call.graph_completion.get();
   const auto* profile = call.graph_profile.get();
   auto pull_groups = impl_->cpu_enabled ? kGatherChunkedPullEnabled : 0U;
+  if (impl_->read_only) pull_groups = kGatherReadOnly;
   if (pull_groups && impl_->detailed_profile) {
     pull_groups |= kGatherTransferProfile;
     if (impl_->peer_gather_capabilities.value_or(0U) & peer::kGatherLanesRequestProfiling)
@@ -309,7 +311,8 @@ Status BatchGetTransport::Initialize(const RemoteRegionDesc& region) {
     return InvalidArgument("GatherRead pipeline requires fixed windows");
   peer::PeerRegion workspace;
   auto found = impl_->session.config().peer_link->PrepareGatherWindow(
-      region.base, impl_->ddr_bytes, impl_->token_bytes, workers, &workspace, &impl_->window_capacity);
+      region.base, impl_->ddr_bytes, impl_->token_bytes, workers, &workspace, &impl_->window_capacity,
+      impl_->read_only);
   if (!found.ok()) return found;
   const auto workspace_bytes = GatherRemoteWorkspaceBytes(impl_->token_bytes, workers, impl_->window_capacity);
   if (!workspace.base || (workspace.base & 63U) || workspace.length != workspace_bytes ||
@@ -375,6 +378,7 @@ Status BatchGetTransport::Warmup() {
       impl_->session.Ensure(impl_->remote_workspace.base, impl_->workspace,
                             GatherWorkspaceBytes(workers, impl_->window_capacity));
   if (!s.ok()) return s;
+  if (impl_->read_only) return Status::OK();
   if (!impl_->peer_gather_capabilities) {
     const auto staging = impl_->remote_workspace.base;
     const auto controls = staging + GatherStagingBytes(impl_->token_bytes, workers, impl_->window_capacity) +
@@ -437,7 +441,7 @@ Status BatchGetTransport::Prepare(const BatchGetExecRequest& exec, std::optional
   ready = impl_->session.Ensure(impl_->remote_workspace.base, exec.request->output.data,
                                 exec.request->output.bytes, capturing);
   if (!ready.ok()) return ready;
-  if (!impl_->cpu_enabled) {
+  if (!impl_->cpu_enabled && !impl_->read_only) {
     if (capturing) return Status::InvalidState("CPU gather lanes are not prepared; warm up outside capture");
     ready = Warmup();
     if (!ready.ok()) return ready;

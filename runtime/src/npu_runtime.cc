@@ -219,6 +219,9 @@ struct NpuRuntime::Impl {
       if (r.gather_address_groups_per_post && (!get || t != Transport::Urma || e != Executor::Aicpu ||
                                                algorithm != GetAlgorithm::Gather))
         throw std::invalid_argument("gather_address_groups_per_post requires AICPU Gather Get");
+      if (r.aicpu_read_only && (!get || t != Transport::Urma || e != Executor::Aicpu ||
+                               algorithm != GetAlgorithm::Gather))
+        throw std::invalid_argument("aicpu_read_only requires URMA AICPU Gather Get");
     }
     if (budget.gather_read_wave_wrs && !ValidGatherReadWaveWrs(*budget.gather_read_wave_wrs))
       throw std::invalid_argument("gather_read_wave_wrs must be in [1, 4096]");
@@ -408,7 +411,7 @@ struct NpuRuntime::Impl {
         {},
         budget.gather_ddr_bytes, budget.scatter_hbm_bytes,
         budget.gather_read_wave_wrs.value_or(kGatherDefaultReadWaveWrs),
-        budget.gather_address_groups_per_post});
+        budget.gather_address_groups_per_post, budget.aicpu_read_only});
 #else
     throw std::invalid_argument("requested execution provider was not built");
 #endif

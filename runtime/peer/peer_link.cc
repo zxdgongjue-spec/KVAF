@@ -927,22 +927,24 @@ Status PeerLink::PrepareGatherRoute(uint64_t workspace_base, uint32_t candidate,
 }
 
 Status PeerLink::PrepareGatherWindow(uint64_t region_base, uint64_t budget, uint32_t token_bytes,
-                                    uint32_t workers, PeerRegion* workspace, uint32_t* capacity) {
+                                    uint32_t workers, PeerRegion* workspace, uint32_t* capacity, bool read_only) {
   if (!workspace || !capacity || !token_bytes || !workers || workers > kGatherMaxWorkers)
     return Status::InvalidArgument("invalid Gather window configuration");
   PeerRegion source;
   auto status = LookupRegion(region_base, &source);
   if (!status.ok()) return status;
   PrepareGatherWindowRequest request{};
-  request.header = MakeHeader(Command::kPrepareGatherWindow, sizeof(request));
+  const auto version = read_only ? kAicpuReadOnlyWindowVersion : kProtocolVersion;
+  request.header = MakeHeader(Command::kPrepareGatherWindow, sizeof(request), version);
   request.session_id = source.session_id; request.budget = budget;
   request.token_bytes = token_bytes; request.workers = workers;
   PrepareGatherWindowResponse response{};
   std::string error;
   if (!Exchange(*this, request, &response, &error) ||
-      !IsValidResponseHeader(response.header, Command::kPrepareGatherWindow, sizeof(response)) ||
+      !IsValidResponseHeader(response.header, Command::kPrepareGatherWindow, sizeof(response), version) ||
       !ResultOk(static_cast<Result>(response.result), &error))
-    return ToStatus("Gather DDR budget cannot prepare a window (minimum 4096 rows)", std::move(error));
+    return ToStatus(read_only ? "cannot prepare prefilled READ staging; verify the K service version and DDR budget" :
+        "Gather DDR budget cannot prepare a window (minimum 4096 rows)", std::move(error));
   const auto& allocation = response.workspace;
   if (!ValidGatherWindow(token_bytes, workers, response.window_capacity) ||
       (!budget && response.window_capacity != kDefaultGetWindow) ||

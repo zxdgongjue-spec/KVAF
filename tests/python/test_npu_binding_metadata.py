@@ -43,6 +43,8 @@ class NpuBindingMetadata(unittest.TestCase):
         self.assertEqual(default.scatter_hbm_bytes, 0)
         self.assertIsNone(default.gather_read_wave_wrs)
         self.assertIsNone(default.gather_address_groups_per_post)
+        self.assertFalse(default.aicpu_read_only)
+        self.assertTrue(binding.ExecutionResources(aicpu_read_only=True).aicpu_read_only)
         resource = binding.ExecutionResources(gather_ddr_bytes=64 << 20, scatter_hbm_bytes=128 << 20,
                                               request_capacity=1000000)
         self.assertEqual(resource.gather_ddr_bytes, 64 << 20)

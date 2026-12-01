@@ -716,6 +716,7 @@ struct GatherWorkspace {
   std::size_t mapped_bytes = 0U;
   uint64_t bytes = 0U, base = 0U;
   uint32_t window_capacity = 0U, token_bytes = 0U, workers = 0U;
+  bool read_only = false;
   std::unique_ptr<CpuDdrRegistration> registration;
 };
 
@@ -960,9 +961,11 @@ class CpuService {
     if (!alignment) return Result::kInvalidRequest;
     const auto capacity = GatherWindowCapacity(request.token_bytes, request.workers, request.budget, alignment);
     if (!capacity) return Result::kInvalidRequest;
+    const bool read_only = request.header.version == peer::kAicpuReadOnlyWindowVersion;
     const auto bytes = GatherRemoteWorkspaceBytes(request.token_bytes, request.workers, capacity);
     auto& region = *found->second;
-    if (region.gather_workspace && !region.gather_workspace->window_capacity &&
+    const bool new_window = !region.gather_workspace || !region.gather_workspace->window_capacity;
+    if ((read_only || region.gather_workspace) && new_window &&
         (region.gather || !region.gather_lanes.empty()))
       return Result::kResourceError;
     if (region.gather_workspace &&
@@ -970,17 +973,26 @@ class CpuService {
          (region.gather_workspace->window_capacity &&
           (region.gather_workspace->window_capacity != capacity ||
            region.gather_workspace->token_bytes != request.token_bytes ||
-           region.gather_workspace->workers != request.workers))))
+           region.gather_workspace->workers != request.workers ||
+           region.gather_workspace->read_only != read_only))))
       return Result::kInvalidRequest;
     const auto result = PrepareGatherWorkspace(request.session_id, bytes, &response->workspace);
     if (result != Result::kOk) return result;
     auto& workspace = *region.gather_workspace;
+    response->backing_bytes = workspace.mapped_bytes ? workspace.mapped_bytes : workspace.bytes;
+    if (request.budget && response->backing_bytes > request.budget) return Result::kResourceError;
+    if (read_only && new_window) {
+      const auto staging_bytes = GatherStagingBytes(request.token_bytes, request.workers, capacity);
+      std::memset(workspace.memory, kAicpuReadOnlyFill, staging_bytes);
+      peer::GatherBarrier();
+      Log("[KVAF_CPU] AICPU_READ_STAGING_PREFILLED session=%" PRIu64 " bytes=%" PRIu64 "\n",
+          request.session_id, staging_bytes);
+    }
+    workspace.read_only = read_only;
     workspace.window_capacity = capacity;
     workspace.token_bytes = request.token_bytes;
     workspace.workers = request.workers;
     response->window_capacity = capacity;
-    response->backing_bytes = workspace.mapped_bytes ? workspace.mapped_bytes : workspace.bytes;
-    if (request.budget && response->backing_bytes > request.budget) return Result::kResourceError;
     Log("[KVAF_CPU] GATHER_WINDOW capacity=%u budget=%" PRIu64 " bytes=%" PRIu64
         " backing_bytes=%" PRIu64 "\n", capacity, request.budget, bytes, response->backing_bytes);
     return Result::kOk;
@@ -1101,7 +1113,7 @@ class CpuService {
     if (region.HasPush() || region.gather != nullptr || !region.gather_lanes.empty()) return Result::kResourceError;
     try {
       const auto* workspace = region.gather_workspace.get();
-      if (workspace && !workspace->base) return Result::kResourceError;
+      if (workspace && (!workspace->base || workspace->read_only)) return Result::kResourceError;
       region.gather = std::make_unique<CpuGatherWorker>(
           region.memory, region.base, region.bytes, gather_threads_,
           min_bytes_per_thread_, gather_mode_, 0U,
@@ -1120,7 +1132,7 @@ class CpuService {
     if (found == regions_.end()) return Result::kNotFound;
     auto& region = *found->second;
     const auto* workspace = region.gather_workspace.get();
-    if (workspace && !workspace->base) return Result::kResourceError;
+    if (workspace && (!workspace->base || workspace->read_only)) return Result::kResourceError;
     const auto workspace_base = workspace ? workspace->base : region.base;
     const auto workspace_bytes = workspace ? workspace->bytes : region.bytes;
     if (!lanes || lanes > kGatherMaxWorkers || lanes > gather_threads_ || control_address % 64U ||
@@ -1480,10 +1492,11 @@ void HandleClient(IO fd, CpuService* service, const MessageHeader& header) {
       peer::PrepareGatherWindowRequest request{};
       request.header = header;
       peer::PrepareGatherWindowResponse response{};
-      response.header = MakeHeader(command, sizeof(response));
+      response.header = MakeHeader(command, sizeof(response), header.version);
       response.header.command = ResponseCommand(command);
       response.result = static_cast<int32_t>(Result::kInvalidRequest);
-      if (IsValidHeader(header, command, sizeof(request)) &&
+      if (peer::IsSupportedProtocolVersion(command, header.version) &&
+          IsValidHeader(header, command, sizeof(request), header.version) &&
           ReadAll(fd, reinterpret_cast<uint8_t*>(&request) + sizeof(header), sizeof(request) - sizeof(header)))
         response.result = static_cast<int32_t>(service->PrepareGatherWindow(request, &response));
       (void)WriteAll(fd, &response, sizeof(response));

@@ -102,7 +102,8 @@ class PeerLink : public std::enable_shared_from_this<PeerLink> {
   Status PrepareGatherWorkspace(uint64_t region_base, uint64_t bytes, PeerRegion* workspace);
   Status PrepareGatherRoute(uint64_t workspace_base, uint32_t candidate, PeerRegion* route);
   Status PrepareGatherWindow(uint64_t region_base, uint64_t budget, uint32_t token_bytes,
-                             uint32_t workers, PeerRegion* workspace, uint32_t* capacity);
+                             uint32_t workers, PeerRegion* workspace, uint32_t* capacity,
+                             bool read_only = false);
   Status EnableDirectGather(uint64_t region_base) const;
   Status EnableGatherLanes(uint64_t region_base, uint64_t control_address, uint32_t lanes,
                            bool aiv = false) const;

@@ -32,6 +32,7 @@ struct Fixture {
   std::array<uint64_t, 8> last{}, calls{};
   std::array<std::thread, 8> cpu_tasks;
   std::atomic<bool> stop{};
+  std::atomic<std::uint64_t> control_messages{};
   std::array<uint32_t, 8> pending_wrs{}, peak_wrs{}, cq_waits{};
   std::array<uint32_t, 64> queue_wrs{};
   std::array<uint64_t, 8> max_read_bytes{};
@@ -102,7 +103,9 @@ struct Fixture {
     pending_wrs.fill(0); peak_wrs.fill(0); cq_waits.fill(0);
     queue_wrs.fill(0); max_read_bytes.fill(0);
     args.request.indices = direct ? 0 : reinterpret_cast<uint64_t>(indices.data());
-    std::fill(output.begin(), output.end(), 0xa5);
+    const bool read_only = (args.gather.pull_groups & ~kGatherTransferProfile) == kGatherReadOnly;
+    const std::uint8_t untouched = read_only ? 0x5a : 0xa5;
+    std::fill(output.begin(), output.end(), untouched);
     std::vector<std::thread> tasks;
     for (uint32_t w = 0; w < workers; ++w) tasks.emplace_back([&] { (void)ExecuteGatherRead(&args); });
     for (auto& t : tasks) t.join();
@@ -121,8 +124,8 @@ struct Fixture {
     CHECK(completed == uint32_t(n) && spans == uint32_t(n));
     for (const auto& q : session->state.data_queues) CHECK(q.completions.empty());
     for (uint32_t i = 0; i < capacity; ++i) for (uint32_t b = 0; b < token; ++b)
-      CHECK(output[std::size_t(rows[i]) * token + b] ==
-          (i < uint32_t(n) ? source[std::size_t(i) * token + b] : 0xa5));
+      CHECK(output[std::size_t(rows[i]) * token + b] == (i < uint32_t(n) ?
+          (read_only ? kAicpuReadOnlyFill : source[std::size_t(i) * token + b]) : untouched));
   }
 };
 namespace kvaf::aicpu_urma::detail {
@@ -190,6 +193,7 @@ bool WaitCompletion(Queue& q, std::uint64_t context, std::uint64_t, std::uint32_
   return true;
 }
 std::uint32_t TransferControlSync(bool write, const UmdkTransfer* transfers, std::uint32_t count, std::uint32_t worker, urma_order_type_t) {
+  ++current->control_messages;
   bool notify = false;
   for (uint32_t i = 0; i < count; ++i) {
     const auto& t = transfers[i];
@@ -235,6 +239,21 @@ bool PostOrderedWrites(Queue& q, const UmdkTransfer* transfers, std::uint32_t co
 }
 
 int main() {
+  for (uint32_t jettys : {1U, 2U, 4U}) {
+    Fixture f(8193, 6, 4096, 656, jettys);
+    f.args.gather.pull_groups = kGatherReadOnly | kGatherTransferProfile;
+    std::memset(f.remote.data(), kAicpuReadOnlyFill, GatherStagingBytes(f.token, f.workers, f.window));
+    for (int32_t n : {1, 8192, 8193, 0}) {
+      f.Run(n);
+      CHECK(f.control_messages == 0);
+      for (uint32_t w = 0; w < f.workers; ++w) {
+        CHECK(f.calls[w] == 0 && f.control.window_sequence[w] == 0);
+        CHECK(f.profiles[w].ready_queries == 0 && f.profiles[w].notify_ns == 0 &&
+              f.profiles[w].bytes == f.profiles[w].spans * f.token);
+        CHECK(bool(GatherTransferProgress(f.reports[w], f.profiles[w])) == (f.profiles[w].spans > 0));
+      }
+    }
+  }
   for (uint32_t workers : {1U, 5U, 8U}) for (uint32_t window : {4096U, 65536U, 131072U}) {
     Fixture f(270001, workers, window);
     for (int32_t n : {0, 1, 31, 32, 4095, 4096, 4097, 65537, 270001, 0, 1}) f.Run(n);

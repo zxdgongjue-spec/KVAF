@@ -68,6 +68,8 @@ def run_worker(kvaf, torch, args, runtime, execution, output,
         }
         if args.backend == "aiv":
             result["jettys_per_core"] = args.jettys_per_core
+        if getattr(args, "aicpu_read_only", False):
+            result["aicpu_read_only"] = True
         if write_profiles is not None:
             result.update(profile_scope="last_graph_replay", profiled_graph_calls=len(leases),
                           last_replay_host_ns=last_replay_ns,

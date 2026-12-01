@@ -175,7 +175,7 @@ def write_summary(directory, isolated, concurrent, config=None):
         "backend", "transport", "execution_mode", "aiv_cores", "aicpu_workers", "requests", "request_length", "miss_count", "token_bytes", "table_capacity", "tokens_per_block",
         "seconds", "graphs", "graph_calls", "graph_api", "graph_replays", "warmup", "seed", "source_access_pattern", "output_access_pattern", "sort_input_indices", "peer", "ddr_bytes_per_device", "peak_concurrent_ddr_bytes",
         "jettys_per_core", "max_inflight_total", "gather_ddr_bytes", "scatter_hbm_bytes", "gather_read_wave_wrs",
-        "jettys_per_worker", "kernel_profile",
+        "jettys_per_worker", "kernel_profile", "aicpu_read_only",
     ) if key in config}
     if config.get("backend") == "gather_read":
         metadata.update(gather_read_wave_settings(argparse.Namespace(**config)))
@@ -214,7 +214,8 @@ def write_summary(directory, isolated, concurrent, config=None):
         ]
         if backend == "gather_read":
             settings += [("数据链 / worker", config.get("jettys_per_worker", 1)),
-                         ("CPU UB 设备", config.get("peer_ub_device") or "auto")]
+                         ("CPU UB 设备", config.get("peer_ub_device") or "auto"),
+                         ("数据源", "预填 DDR 直读" if config.get("aicpu_read_only") else "在线 Gather")]
         if backend == "aiv":
             settings += [(label, config[key]) for label, key in (
                 ("Jetty 数 / AIV 核", "jettys_per_core"),
@@ -278,16 +279,25 @@ def write_sweep_summary(directory, counts, field="aiv_cores"):
     print(f"MULTICARD_REPORT path={directory / 'report.md'}")
 
 
+def print_single_read_result(result):
+    print(f"AICPU_READ_ONLY_RESULT device={result['device']} "
+          f"calls={result['calls']} bandwidth_GBps={result['bandwidth_GBps']:.3f}", flush=True)
+
+
 def summarize(directory):
     config = json.loads((directory / "config.json").read_text())
     field = parallelism_field(config.get("backend", "aiv"))
     if isinstance(config[field], list):
         for count in config[field]:
             summarize(sweep_case(directory, field, count))
-        write_sweep_summary(directory, config[field], field)
+        if len(config["devices"]) > 1:
+            write_sweep_summary(directory, config[field], field)
         return
     isolated = [json.loads((directory / f"isolated_{device}/device_{device}.json").read_text())
                 for device in config["devices"]]
+    if len(isolated) == 1 and config.get("aicpu_read_only"):
+        print_single_read_result(isolated[0])
+        return
     concurrent = [json.loads((directory / f"concurrent/device_{device}.json").read_text())
                   for device in config["devices"]]
     for device, solo, shared in zip(config["devices"], isolated, concurrent):
@@ -340,13 +350,15 @@ def main(argv=None):
         parser.error("sustained bandwidth requires positive --miss-count")
     if args.graph_calls <= 0:
         parser.error("--graph-calls must be positive")
-    if len(args.devices) < 2 or len(set(args.devices)) != len(args.devices) or min(args.devices) < 0:
-        parser.error("--devices requires at least two distinct nonnegative device IDs")
+    min_devices = 1 if args.aicpu_read_only else 2
+    if len(args.devices) < min_devices or len(set(args.devices)) != len(args.devices) or min(args.devices) < 0:
+        parser.error(f"--devices requires at least {min_devices} distinct nonnegative device IDs")
     for name in ("seconds", "ready_timeout"):
         if not math.isfinite(getattr(args, name)) or getattr(args, name) <= 0:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     args.build_dir = args.build_dir.resolve()
-    directory = (args.output or Path.cwd() / time.strftime(f"kvaf_multicard_{args.backend}_%Y%m%d_%H%M%S")).resolve()
+    label = "aicpu_read_only" if args.aicpu_read_only else args.backend
+    directory = (args.output or Path.cwd() / time.strftime(f"kvaf_multicard_{label}_%Y%m%d_%H%M%S")).resolve()
     directory.mkdir(parents=True)
     config = vars(args).copy()
     config.update(graph_api="acl", graphs=1)
@@ -381,6 +393,9 @@ def main(argv=None):
                 (case / "config.json").write_text(json.dumps(dict(config, **{field: count}, output=str(case)), indent=2) + "\n")
             print(f"MULTICARD_SWEEP_BEGIN {field}={count}", flush=True)
             isolated = [run_group(args, [device], case / f"isolated_{device}")[0] for device in args.devices]
+            if len(args.devices) == 1:
+                print_single_read_result(isolated[0])
+                continue
             concurrent = run_group(args, args.devices, case / "concurrent")
             case_config = dict(config, **{field: count}, output=str(case))
             if args.backend in ("aiv", *AIV_SEQUENTIAL_BACKENDS):
@@ -390,7 +405,7 @@ def main(argv=None):
                     case_config[name] = values.pop() if len(values) == 1 else "per-device"
                 (case / "config.json").write_text(json.dumps(case_config, indent=2) + "\n")
             write_summary(case, isolated, concurrent, case_config)
-        if len(counts) > 1:
+        if len(counts) > 1 and len(args.devices) > 1:
             write_sweep_summary(directory, counts, field)
     except (Exception, KeyboardInterrupt) as error:
         print(f"MULTICARD_FAILED {error}", file=sys.stderr)

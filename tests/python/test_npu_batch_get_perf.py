@@ -147,6 +147,8 @@ def runtime_options(args):
 
 def profile_methods(args):
     """Return the start, snapshot and stop methods for this run."""
+    if getattr(args, "aicpu_read_only", False) and not args.kernel_profile:
+        return ()
     if args.contention_control_dir is not None and (not args.kernel_profile or args.backend == "aiv_gather"):
         return ()
     if args.backend == "aiv_gather":
@@ -690,7 +692,7 @@ def run_graph_benchmark(args, runtime, torch, kvaf, make_plan, device_table,
             timed_replay()
             check_captured(inputs.fixed, args.miss_count)
         durations = []
-        profiles = None if args.backend == "aiv_gather" else []
+        profiles = None if args.backend == "aiv_gather" or not profile_methods(args) else []
         for iteration in range(args.iterations):
             inputs.prepare(args.miss_count)
             durations.append(timed_replay())
@@ -1141,6 +1143,7 @@ def benchmark_execution(args, kvaf, kernel="", batch_put_kernel=""):
         gather_ddr_bytes=getattr(args, "gather_ddr_bytes", 0), scatter_hbm_bytes=getattr(args, "scatter_hbm_bytes", 0),
         gather_read_wave_wrs=getattr(args, "gather_read_wave_wrs", None),
         gather_sgl_size=args.gather_sgl_size, trusted_get_inputs=args.trusted_get_inputs,
+        aicpu_read_only=getattr(args, "aicpu_read_only", False),
     )
 
 
@@ -1224,12 +1227,21 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
             f"kernel_profile_clock_mhz={args.kernel_profile_clock_mhz} "
             f"get_timing={args.get_timing} timing={timing}"
         )
+        if args.aicpu_read_only:
+            print("BATCH_GET_READ_ONLY source=prefilled_cpu_staging wire_operation=urma_read")
 
         # Distinct global token IDs expose wrong-block reads and stale staging.
         # Populate in bounded chunks even when the table is much larger than HBM.
         token_byte_indices = torch.arange(
             token_bytes, dtype=torch.int64, device=device
         ).unsqueeze(0)
+
+        def expected_payload(ids):
+            if args.aicpu_read_only:
+                # Read-only staging is initialized by the K service.
+                return torch.full((ids.numel(), token_bytes), 0xA5, dtype=torch.uint8, device=device)
+            return token_pattern(torch, ids, token_byte_indices)
+
         populate_entries = min(args.populate_chunk_entries, table_capacity)
         populate_source = torch.empty((populate_entries, block_bytes), dtype=torch.uint8, device=device)
         populate_offsets = [row * block_bytes for row in range(populate_entries)]
@@ -1310,7 +1322,7 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
         execution.complete_async_get(runtime)
         if miss_count_value > 0 and not torch.equal(
             output[:miss_count_value],
-            token_pattern(torch, preflight_token_ids[:miss_count_value], token_byte_indices),
+            expected_payload(preflight_token_ids[:miss_count_value]),
         ):
             raise AssertionError("BatchGet preflight payload validation failed")
         if miss_count_value < request_length and bool(
@@ -1340,7 +1352,7 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
                 return
             ids = plan[0][:count].to(torch.int64) * tokens_per_block + plan[1][:count].to(torch.int64) // token_bytes
             destinations = plan[2][:count].to(torch.int64)
-            pattern = token_pattern(torch, ids, token_byte_indices)
+            pattern = expected_payload(ids)
             if full:
                 expected = torch.zeros_like(result)
                 if count:

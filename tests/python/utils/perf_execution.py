@@ -21,7 +21,7 @@ class BenchmarkExecution:
                  get_cores=0, get_jettys=0, put_cores=0, put_jettys=0, get_kernel="", put_kernel="",
                  max_inflight_total=2048, gather_ddr_bytes=0, scatter_hbm_bytes=0,
                  gather_read_wave_wrs=None, gather_data_jettys=DEFAULT_GATHER_DATA_JETTYS,
-                 gather_sgl_size=None, trusted_get_inputs=False):
+                 gather_sgl_size=None, trusted_get_inputs=False, aicpu_read_only=False):
         if not 1 <= put_capacity <= 65536:
             raise ValueError("Put request capacity must be in [1, 65536]")
         get_max = (1 << 31) - 1
@@ -38,6 +38,8 @@ class BenchmarkExecution:
                 raise ValueError("gather_read_wave_wrs must be in [1, 4096]")
             if (transport, executor, algorithm) != ("urma", "aicpu", "gather"):
                 raise ValueError("gather_read_wave_wrs requires AICPU Gather Get")
+        if aicpu_read_only and (transport, executor, algorithm) != ("urma", "aicpu", "gather"):
+            raise ValueError("aicpu_read_only requires URMA AICPU Gather Get")
         sequential_aiv = (transport, executor) == ("urma", "aiv") and algorithm in ("gather", "scatter")
         if gather_sgl_size is not None:
             if not sequential_aiv or algorithm != "gather":
@@ -64,6 +66,8 @@ class BenchmarkExecution:
         self.get_config = get = kvaf.GetExecutionConfig(transport, executor, algorithm)
         put_budget = dict(cores=put_cores, request_capacity=put_capacity)
         get_budget = dict(cores=get_cores, request_capacity=get_capacity)
+        if aicpu_read_only:
+            get_budget["aicpu_read_only"] = True
         if gather_ddr_bytes:
             get_budget["gather_ddr_bytes"] = gather_ddr_bytes
         if scatter_hbm_bytes:

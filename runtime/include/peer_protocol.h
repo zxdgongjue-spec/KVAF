@@ -17,6 +17,8 @@ constexpr uint32_t kProtocolMagic = 0x4b564350U;  // "KVCP"
 constexpr uint16_t kProtocolVersion = 6U;
 constexpr uint16_t kAivCpuPushProtocolVersion = 8U;
 constexpr uint16_t kAivCpuPushJettyProtocolVersion = 9U;
+// Same PrepareGatherWindow layout, with immutable prefilled staging.
+constexpr uint16_t kAicpuReadOnlyWindowVersion = 10U;
 constexpr uint32_t kQpKeyBytes = 64U;
 constexpr uint32_t kSegKeyBytes = 64U;
 constexpr uint32_t kEidBytes = 16U;
@@ -61,7 +63,8 @@ inline constexpr bool IsSupportedProtocolVersion(Command command, uint16_t versi
           command != Command::kOpenAivCpuGatherPushGet) ||
          (version == kAivCpuPushProtocolVersion && IsAivCpuPushCommand(command)) ||
          (version == kAivCpuPushJettyProtocolVersion &&
-          (command == Command::kOpenCpuPushGet || command == Command::kOpenAivCpuGatherPushGet));
+          (command == Command::kOpenCpuPushGet || command == Command::kOpenAivCpuGatherPushGet)) ||
+         (version == kAicpuReadOnlyWindowVersion && command == Command::kPrepareGatherWindow);
 }
 
 enum class Result : int32_t {

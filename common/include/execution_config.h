@@ -76,6 +76,8 @@ struct ExecutionResources {
   // URMA AIV Gather only, defaults to 6. Trusted input is opt-in per Gather/Scatter Get.
   std::optional<std::uint32_t> gather_sgl_size;
   bool trusted_get_inputs{false};
+  // Benchmark: read preloaded DDR through the Gather data queues.
+  bool aicpu_read_only{false};
 };
 struct ExecutionPolicy {
   TransportMode transport_mode{TransportMode::Urma};

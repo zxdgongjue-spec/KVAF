@@ -769,6 +769,7 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
   BatchGetWorkerProfile measured{};
   auto* profile = args.profile ? &measured : nullptr;
   const bool capture_transfer = profile && (args.pull_groups & kGatherTransferProfile);
+  const bool read_only = (args.pull_groups & ~(kGatherRequestCpuProfile | kGatherTransferProfile)) == kGatherReadOnly;
   if (profile) profile->enter_ns = BatchGetProfileNowNs();
   auto session = detail::FindSession(args.context.session);
   if (!session) return 1U;
@@ -817,6 +818,7 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
     return 1U;
   }
   const auto count = static_cast<std::uint32_t>(active);
+  if (read_only) args.pipeline_chunk_bytes = 0U;
   std::uint32_t updates = 0, groups = 0;
   // Resolve from this launch's total active count, independently of tensor
   // capacity, worker slices and memory windows. The captured args retain auto.
@@ -833,26 +835,39 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
       break;
     }
     if (first == last) continue;
-    auto& wire_sequence = control.window_sequence[worker];
-    const auto previous = __atomic_load_n(&wire_sequence, __ATOMIC_ACQUIRE);
-    if (previous >= peer::kGatherErrorBit - 1U) {
-      status.result = kGatherSequenceExhausted;
-      status.failed_request = first;
-      break;
+    if (!read_only) {
+      auto& wire_sequence = control.window_sequence[worker];
+      const auto previous = __atomic_load_n(&wire_sequence, __ATOMIC_ACQUIRE);
+      if (previous >= peer::kGatherErrorBit - 1U) {
+        status.result = kGatherSequenceExhausted;
+        status.failed_request = first;
+        break;
+      }
+      args.sequence = previous + 1U;
+      if (capture_transfer && !status.transfer.first_wire_sequence) {
+        status.transfer.first_wire_sequence = args.sequence;
+        status.transfer.staging_address = args.remote_staging;
+      }
+      __atomic_store_n(&wire_sequence, args.sequence, __ATOMIC_RELEASE);
     }
-    args.sequence = previous + 1U;
-    if (capture_transfer && !status.transfer.first_wire_sequence) {
-      status.transfer.first_wire_sequence = args.sequence;
-      status.transfer.staging_address = args.remote_staging;
-    }
-    __atomic_store_n(&wire_sequence, args.sequence, __ATOMIC_RELEASE);
     args.bytes = args.source_span_count = 0U;
     status.ack_seen = status.cqe_word = 0U;
     GroupedRequest grouped{};
     grouped.address_groups_per_post = control.address_groups_per_post;
+    if (read_only) {
+      const auto bytes = std::uint64_t{last - first} * launch->request.token_bytes;
+      if (!bytes || bytes > UINT32_MAX || !args.output || !launch->request.output_indices) {
+        status.result = kInvalidGatherRequest;
+        break;
+      }
+      args.bytes = static_cast<std::uint32_t>(bytes);
+      args.source_span_count = last - first;
+      // Preserve the data queue's batched READ and wave-tail CQE policy.
+      grouped.chunked = true;
+    }
     const auto previous_bytes = profile ? profile->bytes : 0U;
     const auto previous_spans = profile ? profile->spans : 0U;
-    if (StartGather(launch->request, args, status, first, last, profile, control.chunks, grouped)) {
+    if (read_only || StartGather(launch->request, args, status, first, last, profile, control.chunks, grouped)) {
       const auto head_request = profile ? profile->request_ns : 0U;
       const auto head_publish = profile ? profile->notify_ns : 0U;
       const auto previous_ack = profile ? profile->ack_ns : 0U;

@@ -107,5 +107,25 @@ K 端的 `last_thread_addr_wait_ns` 和 `last_thread_memcpy_ns` 来自该 lane �
 不同线程的时间可能重叠。`CPU_GATHER_PROFILE_SUMMARY` 给出各 lane 保留样本的均值。
 A 端需要使用配套的 Host 库、Python 绑定和 AICPU 设备包。
 
+## 预填 DDR 的 AICPU READ 基线
+
+用同一套 AICPU 数据 Jetty、FE 路由、每批 WR 大小和尾部 CQE 策略，测预填 DDR 到 NPU HBM 的持续吞吐。
+K 端在建链时填充 staging 的实际页，A 端在计时外校验输出。测量阶段只有数据 READ，不发送地址清单、
+不启动 CPU Gather 线程、不查询 `ready_bytes`。两端都需要更新，A 端同时安装配套 AICPU 设备包。
+
+```bash
+bash tests/run_remote_cpu_aicpu_read_perf.sh build-npu \
+  --peer "$K_IP:21110" --devices 6 7 \
+  --peer-ub-device udmac0d1e2,udmac0d1e3 \
+  --requests 8192 --token-bytes 656 --aicpu-workers 6 --jettys-per-worker 1 \
+  --graph-calls 256 --seconds 3
+```
+
+`--devices 6` 只运行单卡，终端输出 `AICPU_READ_ONLY_RESULT bandwidth_GBps`。
+两卡时逐卡独跑再并发，并发合计看 `concurrent_wall_GBps`。结果是该测试配置下软件可达的
+DDR 到 HBM 有效带宽，包含 AICPU 构建和提交 WR、完成等待、图回放及同步。有需要再加 `--kernel-profile`。
+每轮回放重复读取相同的 staging 区域。测试更大的 DDR 工作集时，可提高请求数；超过工作区窗口时，
+还需提高 `--gather-ddr-bytes`。显式指定相同的 `--gather-read-wave-wrs` 可以固定在途 WR 上限。
+
 完整 Tensor 接口、Graph、输出绑定和生命周期见 [实现与使用](cache_transport_execution_implementation.md)；
 更多压测参数见 [统一 Get 性能测试](batch_get_performance.md)。

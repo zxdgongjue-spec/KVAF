@@ -121,6 +121,8 @@ def add_backend_arguments(parser, *, sweep=False):
                        default=environment_int("KVAF_BATCH_GET_GATHER_READ_WAVE_WRS", None),
                        help="Gather data READ WR limit per worker/wave (1..4096); default auto: "
                             "miss-count <= 8192 uses 512, otherwise 64")
+    group.add_argument("--aicpu-read-only", action="store_true",
+                       help="benchmark only data READ from prefilled K DDR (gather_read)")
     group.add_argument("--scatter-hbm-bytes", type=int,
                        default=environment_int("KVAF_BATCH_GET_SCATTER_HBM_BYTES", 0),
                        help="Scatter contiguous HBM budget including metadata; 0 keeps the 65536-row layout")
@@ -250,6 +252,8 @@ def validate_workload(args):
         if value and args.backend != backend:
             return f"{name.replace('_', '-')} requires --backend {backend}"
     wave_wrs = getattr(args, "gather_read_wave_wrs", None)
+    if getattr(args, "aicpu_read_only", False) and args.backend != "gather_read":
+        return "--aicpu-read-only requires --backend gather_read"
     if wave_wrs is not None:
         if not 1 <= wave_wrs <= 4096:
             return "gather-read-wave-wrs must be in [1, 4096]"
@@ -308,6 +312,8 @@ def workload_command(args):
             command += ["--" + name.replace("_", "-"), str(getattr(args, name))]
     if getattr(args, "gather_read_wave_wrs", None) is not None:
         command += ["--gather-read-wave-wrs", str(args.gather_read_wave_wrs)]
+    if getattr(args, "aicpu_read_only", False):
+        command.append("--aicpu-read-only")
     return command
 
 
@@ -334,7 +340,7 @@ def configure_backend_help(parser, argv=None):
     if backend not in AIV_SEQUENTIAL_BACKENDS:
         hidden.add("trusted_get_inputs")
     if backend != "gather_read":
-        hidden.update(("gather_ddr_bytes", "gather_read_wave_wrs"))
+        hidden.update(("gather_ddr_bytes", "gather_read_wave_wrs", "aicpu_read_only"))
     if backend != "cpu_push_scatter":
         hidden.add("scatter_hbm_bytes")
     if backend == "ubmem":

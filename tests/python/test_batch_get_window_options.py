@@ -170,6 +170,21 @@ class WindowOptions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 BenchmarkExecution(kvaf, executor="aicpu", algorithm=algorithm, **{name: 1 << 64})
 
+    def test_aicpu_read_only_resources_and_arguments(self):
+        kvaf = SimpleNamespace(PutExecutionConfig=lambda *a: a, GetExecutionConfig=lambda *a: a,
+                               ExecutionResources=lambda **kw: kw)
+        options = ["--backend", "gather_read", "--aicpu-read-only", "--graph"]
+        args = perf.parse_args(options)
+        self.assertIsNone(perf.validate_args(args))
+        self.assertEqual(perf.profile_methods(args), ())
+        self.assertTrue(perf.profile_methods(perf.parse_args(options + ["--kernel-profile"])))
+        self.assertIn("--aicpu-read-only", workload_command(args))
+        execution = perf.benchmark_execution(args, kvaf)
+        self.assertTrue(execution.runtime_kwargs["get_resources"][0][1]["aicpu_read_only"])
+        self.assertNotIn("aicpu_read_only", execution.runtime_kwargs["put_resources"][0][1])
+        incompatible = perf.parse_args(["--backend", "ubmem", "--aicpu-read-only"])
+        self.assertIn("requires --backend gather_read", perf.validate_args(incompatible))
+
 
 @patch.dict(os.environ, {}, clear=True)
 class AivSequentialOptions(unittest.TestCase):
@@ -324,6 +339,20 @@ class AivSequentialOptions(unittest.TestCase):
             multicard.main(["build-npu", "--backend", "aiv_gather", "--kernel-profile"])
         self.assertEqual(error.exception.code, 2)
         self.assertIn("unavailable for aiv_gather in ACL Graph mode", stderr.getvalue())
+
+    def test_aicpu_read_only_single_device_measures_one_sustained_phase(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "result"
+            result = dict(device=6, calls=2048, bandwidth_GBps=70)
+            with (patch.object(multicard, "run_group", return_value=[result]) as run_group,
+                  redirect_stdout(StringIO()) as stdout):
+                self.assertEqual(multicard.main(["build-npu", "--backend", "gather_read", "--devices", "6",
+                                                 "--aicpu-read-only", "--output", str(output)]), 0)
+            args, devices, phase = run_group.call_args.args
+            run_group.assert_called_once()
+            self.assertTrue(args.aicpu_read_only)
+            self.assertEqual((devices, phase), ([6], output / "isolated_6"))
+            self.assertIn("AICPU_READ_ONLY_RESULT device=6 calls=2048 bandwidth_GBps=70.000", stdout.getvalue())
 
     def test_multicard_gather_profiles_are_read_after_timing_with_live_leases(self):
         graph = Mock(validated=False)
