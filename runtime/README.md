@@ -160,7 +160,11 @@ numactl --cpunodebind=1 --membind=1 \
 NPU 客户端照常通过 `initialize(ddr_bytes, slot_size)` 或 `initialize_ddr(ddr_bytes, slot_size)`
 指定缓存容量。客户端申请 DDR 时，CPU 服务才会从页池取页。检查 CPU 服务的 `DDR_ALLOCATED`
 日志确认 `page_mode=hugetlb-1g`，上述示例的映射长度为 `backing_bytes=1073741824`（1 GiB）。
-客户端可用容量和传给 URMA 的注册长度仍以申请值为准。UDMA/IOMMU 的页表粒度取决于驱动和硬件。
+CPU 服务的 `--align-capacity` 默认为 `on`。显式 HugeTLB 模式下，URMA 注册长度向上对齐到
+CPU DDR 池的完整映射长度，客户端可用槽位仍按请求计算。`DDR_ALLOCATED` 日志中的
+`capacity_aligned=yes` 表示本次注册长度有补齐，可对照 `bytes` 和 `registration_bytes`。
+使用 `--align-capacity off` 可按原请求长度注册，HugeTLB 的物理映射仍按整页分配。
+UDMA/IOMMU 的页表粒度取决于驱动和硬件。
 页池不足或内核不支持所选页大小时，显式 HugeTLB 分配会失败。
 
 ### NPU 连接方式

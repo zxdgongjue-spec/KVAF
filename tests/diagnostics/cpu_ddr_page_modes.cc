@@ -50,6 +50,10 @@ void CheckLinuxPageModes() {
     Check(kvaf::AllocateCpuDdr(mode, kRequestBytes, memory, mapped_bytes).ok(), "HugeTLB allocation failed");
     Check(memory == page_calls.memory && mapped_bytes == expected && page_calls.allocated_bytes == expected,
           "HugeTLB backing length was not rounded");
+    Check(kvaf::CpuDdrRegistrationBytes(kRequestBytes, mapped_bytes, kvaf::CpuRuntimeOptions{}.align_capacity)
+              == expected, "DDR registration defaults to the full HugeTLB mapping");
+    Check(kvaf::CpuDdrRegistrationBytes(kRequestBytes, mapped_bytes, false) == kRequestBytes,
+          "disabling capacity alignment must register only the requested bytes");
     Check(static_cast<unsigned int>(page_calls.flags) ==
               (MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | (test.shift << MAP_HUGE_SHIFT)),
           "wrong mmap flags for explicit HugeTLB mode");
@@ -92,6 +96,8 @@ void CheckLinuxPageModes() {
     Check(kvaf::CpuDdrBackingAlignment(mode) == 1U, "heap/THP budgets use logical bytes");
     Check(kvaf::AllocateCpuDdr(mode, 4096, memory, mapped_bytes).ok() && memory && !mapped_bytes,
           "ordinary or transparent huge-page allocation failed");
+    Check(kvaf::CpuDdrRegistrationBytes(4096, mapped_bytes, true) == 4096,
+          "ordinary and THP registration use the requested length");
     Check(kvaf::ReleaseCpuDdr(memory, mapped_bytes).ok() && !memory, "heap allocation release failed");
   }
   Check(kvaf::CpuDdrBackingAlignment(static_cast<CpuMemoryPageMode>(2)) == 0U,

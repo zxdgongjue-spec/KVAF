@@ -327,10 +327,15 @@ class UrmaResourcePool {
 class SharedUrmaMemory {
  public:
   SharedUrmaMemory(CpuRuntimeOptions options, std::shared_ptr<CpuUrmaDiscovery> pull_discovery,
-                   void* memory, std::uint64_t bytes,
+                   void* memory, std::uint64_t bytes, std::size_t mapped_bytes,
                    std::uint64_t epoch, std::uint64_t allocation)
-      : options_(std::move(options)), memory_(memory), bytes_(bytes), epoch_(epoch),
-        allocation_(allocation), generation_(NewBindingGeneration()), pull_discovery_(std::move(pull_discovery)) {}
+      : options_(std::move(options)), memory_(memory), bytes_(bytes), mapped_bytes_(mapped_bytes),
+        epoch_(epoch), allocation_(allocation), generation_(NewBindingGeneration()),
+        pull_discovery_(std::move(pull_discovery)) {}
+  std::size_t mapped_bytes() const { return mapped_bytes_; }
+  std::uint64_t registration_bytes() const {
+    return CpuDdrRegistrationBytes(bytes_, mapped_bytes_, options_.align_capacity);
+  }
   Status Initialize(const CpuRuntimeOptions& options, const std::shared_ptr<CpuUrmaDiscovery>& discovery) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (closing_) return Status::InvalidState("CPU URMA memory pool is closing");
@@ -361,7 +366,8 @@ class SharedUrmaMemory {
       key.context = reinterpret_cast<std::uintptr_t>((*context)->context());
       key.context_generation = (*context)->generation();
       key.base = reinterpret_cast<std::uintptr_t>(memory_);
-      key.bytes = bytes_; key.candidate = candidate;
+      // A short registration can prevent the IOMMU from mapping the final HugeTLB page in full.
+      key.bytes = registration_bytes(); key.candidate = candidate;
       key.flags = CpuDdrRegistration::Flags().value;
       key.token = 2;  // Per-allocation credential; ownership is not process-global.
       std::memcpy(key.eid.data(), (*context)->context()->eid.raw, key.eid.size());
@@ -418,7 +424,9 @@ class SharedUrmaMemory {
  private:
   CpuRuntimeOptions options_;
   void* memory_;
-  std::uint64_t bytes_, epoch_, allocation_, generation_;
+  std::uint64_t bytes_;
+  const std::size_t mapped_bytes_;
+  std::uint64_t epoch_, allocation_, generation_;
   bool attempted_{false}, ready_{false}, closing_{false};
   std::mutex mutex_;
   CpuDdrRegistrationPool registrations_;
@@ -674,13 +682,14 @@ class CpuService {
   CpuService(UrmaResourcePool* resource_pool, std::size_t gather_threads,
              std::size_t min_bytes_per_thread, bool gather_affinity,
              CpuGatherMode gather_mode,
-             CpuMemoryPageMode memory_page_mode,
+             CpuMemoryPageMode memory_page_mode, bool align_capacity,
              bool device_filter_applied, uint64_t& next_session,
              std::shared_ptr<SharedUrmaMemory> shared_memory = {})
       : resource_pool_(resource_pool), shared_memory_(std::move(shared_memory)), gather_threads_(gather_threads),
         min_bytes_per_thread_(min_bytes_per_thread),
         gather_affinity_(gather_affinity), gather_mode_(gather_mode),
-        memory_page_mode_(memory_page_mode), device_filter_applied_(device_filter_applied), next_region_id_(next_session) {}
+        memory_page_mode_(memory_page_mode), align_capacity_(align_capacity),
+        device_filter_applied_(device_filter_applied), next_region_id_(next_session) {}
   ~CpuService() { ReleaseAll(); }
 
   uint32_t CandidateCount() const {
@@ -744,13 +753,16 @@ class CpuService {
     if (!borrowed && bytes >= 64U)
       std::memset(static_cast<uint8_t*>(region->memory) + peer::GatherControlOffset(bytes), 0, 64U);
     Status registered;
+    const auto registration_bytes = borrowed && shared_memory_ ? shared_memory_->registration_bytes()
+        : CpuDdrRegistrationBytes(bytes, region->mapped_bytes, align_capacity_);
     if (borrowed && shared_memory_) {
       region->shared_registration = true;
       registered = shared_memory_->Acquire(candidate_id, borrowed, bytes, &resources, &region->registration);
       region->resources = resources;
     } else {
       region->registration = std::make_shared<CpuDdrRegistration>();
-      registered = region->registration->Register(resources->context(), region->memory, bytes, NextToken());
+      registered = region->registration->Register(resources->context(), region->memory,
+          registration_bytes, NextToken());
     }
     if (!registered.ok()) {
       Log("[KVAF_CPU] REGION_ALLOCATE_FAILED base=%p bytes=%" PRIu64 " error=%s\n",
@@ -763,8 +775,7 @@ class CpuService {
     const auto descriptor = region->registration->Describe(id);
     response->session_id = descriptor.session_id;
     response->peer_base = descriptor.registered_address;
-    // Preserve the legacy advertised allocation extent. Driver padding, if
-    // any, remains represented in the serialized segment, not usable DDR.
+    // The advertised extent is the logical range used by session bounds checks.
     response->peer_length = bytes;
     response->token_id = descriptor.token_id;
     response->token_value = descriptor.token_value;
@@ -778,15 +789,15 @@ class CpuService {
       return fail();
     }
     const auto& allocated = *regions_.emplace(id, std::move(region)).first->second;
-    const std::size_t backing_bytes = allocated.mapped_bytes != 0U
-        ? allocated.mapped_bytes : static_cast<std::size_t>(bytes);
+    const auto mapped_bytes = allocated.shared_registration ? shared_memory_->mapped_bytes() : allocated.mapped_bytes;
+    const auto backing_bytes = mapped_bytes ? static_cast<std::uint64_t>(mapped_bytes) : bytes;
     const std::string page_mode = borrowed ? "shared" : CpuMemoryPageModeName(memory_page_mode_);
     Log("[KVAF_CPU] REGION_ALLOCATED session=%" PRIu64 " candidate=%u ub_device=%s eid_index=%u "
         "bytes=%" PRIu64 " base=0x%" PRIx64 " token_id=0x%x reg_flags=0x%x page_mode=%s "
-        "memory=%p backing_bytes=%zu\n",
+        "memory=%p backing_bytes=%" PRIu64 " capacity_aligned=%s registered_bytes=%" PRIu64 "\n",
         id, candidate_id, resources->device_name().c_str(), resources->eid_index(), bytes,
         response->peer_base, response->token_id, CpuDdrRegistration::Flags().value, page_mode.c_str(),
-        allocated.memory, backing_bytes);
+        allocated.memory, backing_bytes, registration_bytes > bytes ? "yes" : "no", descriptor.registered_bytes);
     return Result::kOk;
   }
 
@@ -1317,6 +1328,7 @@ class CpuService {
   bool gather_affinity_{true};
   CpuGatherMode gather_mode_{CpuGatherMode::kAdaptive};
   CpuMemoryPageMode memory_page_mode_{CpuMemoryPageMode::kTransparentHugePage};
+  bool align_capacity_{true};
   bool device_filter_applied_{false};
   uint64_t& next_region_id_;
   uint32_t next_token_ = 1U;
@@ -1577,9 +1589,10 @@ struct CpuUrmaMemoryPool::Impl {
 };
 CpuUrmaMemoryPool::CpuUrmaMemoryPool(const CpuRuntimeOptions& options,
     std::shared_ptr<CpuUrmaDiscovery> pull_discovery, void* memory,
-    std::uint64_t bytes, std::uint64_t epoch, std::uint64_t allocation_request)
+    std::uint64_t bytes, std::size_t mapped_bytes, std::uint64_t epoch, std::uint64_t allocation_request)
     : impl_(std::make_unique<Impl>()) {
-  impl_->memory = std::make_shared<SharedUrmaMemory>(options, std::move(pull_discovery), memory, bytes, epoch, allocation_request);
+  impl_->memory = std::make_shared<SharedUrmaMemory>(options, std::move(pull_discovery), memory,
+      bytes, mapped_bytes, epoch, allocation_request);
 }
 CpuUrmaMemoryPool::~CpuUrmaMemoryPool() { if (!Close().ok()) (void)impl_.release(); }
 Status CpuUrmaMemoryPool::Close() {
@@ -1635,7 +1648,8 @@ Status UrmaCpuBackend::Initialize(const CpuRuntimeOptions& options, uint64_t& ne
   impl->service = std::make_unique<CpuService>(
       resources, gather_threads, min_bytes_per_thread,
       options.gather_affinity, options.gather_mode,
-      options.memory_page_mode, !options.ub_device.empty(), next_session, std::move(shared_memory));
+      options.memory_page_mode, options.align_capacity, !options.ub_device.empty(),
+      next_session, std::move(shared_memory));
   impl_ = std::move(impl);
   return Status::OK();
 }
