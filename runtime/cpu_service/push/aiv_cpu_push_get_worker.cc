@@ -24,7 +24,7 @@ Status Worker::Stop() {
 }
 void Worker::Run() noexcept {
   std::uint64_t last = 0, sequence = 0;
-  const char* phase = "bind_worker";
+  const char* phase = "read_notify";
   bool request_needs_completion = false;
   const auto report = [&](const char* operation, const char* reason) {
     std::fprintf(stderr,
@@ -43,7 +43,6 @@ void Worker::Run() noexcept {
     }
   };
   try {
-    transport_->BindWorker();
     while (!stop_.load(std::memory_order_acquire)) {
       phase = "read_notify";
       sequence = transport_->MailboxSequence();

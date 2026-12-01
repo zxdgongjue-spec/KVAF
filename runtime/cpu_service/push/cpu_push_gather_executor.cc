@@ -320,7 +320,6 @@ std::uint64_t CpuPushGatherExecutor::ProcessSource(std::size_t worker) {
 }
 
 void CpuPushGatherExecutor::RunHelper(std::size_t worker) {
-  BindWorker(worker);
   std::uint64_t previous = 0U;
   bool was_active = false;
   for (;;) {
