@@ -646,13 +646,15 @@ class NpuPythonRuntime final {
                  output_indices, output, stream, synchronize, profile, hbm_region);
   }
 
-  void BatchGetRanges(const DeviceAccessTable& table, const py::object& indices,
-                      const py::object& source_offsets, const py::object& lengths,
-                      const py::object& request_count, const py::object& output_offsets,
-                      const py::object& output, const py::object& stream,
-                      bool synchronize, bool profile, std::int64_t read_chunk_bytes,
-                      const py::object& hbm_region) {
+  py::object BatchGetRanges(const DeviceAccessTable& table, const py::object& indices,
+                            const py::object& source_offsets, const py::object& lengths,
+                            const py::object& request_count, const py::object& output_offsets,
+                            const py::object& output, const py::object& stream,
+                            bool synchronize, bool profile, std::int64_t read_chunk_bytes,
+                            const py::object& hbm_region, std::uint64_t profile_id) {
     if (profile) throw py::value_error("range Get does not support stage profiling");
+    if (profile_id && !SupportsDeferredBatchGetRelease())
+      throw py::value_error("range Get profile_id requires initialized AICPU URMA range Get");
     if (read_chunk_bytes < 0 || static_cast<std::uint64_t>(read_chunk_bytes) > UINT32_MAX)
       throw py::value_error("read_chunk_bytes must be in [0, UINT32_MAX]; 0 disables software splitting");
     const std::string device = "npu:" + std::to_string(native_->device_id());
@@ -678,7 +680,9 @@ class NpuPythonRuntime final {
     const BatchGetRangesRequest request{table.source(), buffer(i), buffer(s), buffer(l),
         buffer(c), buffer(d), {o.data, o.bytes, DeviceKind::kNpu},
         {buffer(a), buffer(v), buffer(z)}, static_cast<std::uint32_t>(read_chunk_bytes)};
+    BatchGetRangesProfile timings{profile_id};
     BatchGetExecutionOptions execution{ResolveStream(stream), synchronize, nullptr};
+    if (profile_id) execution.range_profile = &timings;
     if (!hbm_region.is_none()) {
       if (!roce_backend_) throw py::value_error("range Get hbm_region requires RoCE");
       execution.hbm_region = ResolveHbmRegion(hbm_region);
@@ -686,6 +690,13 @@ class NpuPythonRuntime final {
       execution.hbm_owner = AcquireHbmOwner(output, o, &execution.hbm_storage);
     }
     ThrowIfError(native_->core().BatchGetRanges(request, execution));
+    if (!profile_id) return py::none();
+    py::dict result;
+    result["prev_get_drain_us"] = timings.prev_get_drain_ns / 1000.0;
+    result["prev_get_wait_us"] = timings.prev_get_wait_ns / 1000.0;
+    result["prepare_us"] = timings.prepare_ns / 1000.0;
+    result["enqueue_us"] = timings.enqueue_ns / 1000.0;
+    return result;
   }
 
   void CheckBatchGetRangesStatus(const py::object& stream) {
@@ -871,8 +882,10 @@ void BindNpuPythonRuntime(py::module_& module) {
       py::arg("output"), py::arg("stream") = py::none(),
       py::arg("synchronize") = false, py::arg("profile") = false,
       py::kw_only(), py::arg("read_chunk_bytes") = 0, py::arg("hbm_region") = py::none(),
+      py::arg("profile_id") = 0,
       "Read variable byte ranges on AIV URMA, AICPU GatherRead, or Host CPU RoCE in eager mode. "
-      "Caller owns Tensor lifetimes and disjoint output ranges.")
+      "Caller owns Tensor lifetimes and disjoint output ranges. On AICPU URMA, a nonzero profile_id "
+      "returns host timings and tags the device timing emitted at completion.")
       .def("check_batch_get_ranges_status", &NpuPythonRuntime::CheckBatchGetRangesStatus,
            py::arg("stream") = py::none(), "Wait and check the latest range Get on its execution stream.");
   runtime.def("link_to", &NpuPythonRuntime::LinkTo, py::arg("address"),
@@ -910,6 +923,9 @@ void BindNpuPythonRuntime(py::module_& module) {
       .def_property_readonly("supports_deferred_batch_get_release",
                              &NpuPythonRuntime::SupportsDeferredBatchGetRelease,
                              "Whether AICPU range Get completion is checked when its table is released.")
+      .def_property_readonly("supports_batch_get_ranges_profile",
+                             &NpuPythonRuntime::SupportsDeferredBatchGetRelease,
+                             "Whether nonzero profile_id is supported for range Get timings.")
       .def("prepare_put", &NpuPythonRuntime::PreparePut, py::arg("keys"),
            py::arg("input_offsets"), py::arg("lengths"), py::kw_only(), py::arg("profile") = false,
            "Reserve DDR for an AICPU URMA write.")

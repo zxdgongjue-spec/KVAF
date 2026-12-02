@@ -546,6 +546,7 @@ std::uint32_t ExecuteRead(Launch* launch, std::uint64_t request_count, std::uint
   } else if (!bytes) {
     status.ack_seen = args.sequence;
   } else if constexpr (direct_ranges) {
+    BatchGetProfileScope timer(profile ? &profile->read_ns : nullptr);
     status.phase = kReadDirect;
     status.result = ReadPayload(ReadSpans(launch->request), args, status, first, last, bytes, profile);
   } else if (StartGather(args, status, profile)) {

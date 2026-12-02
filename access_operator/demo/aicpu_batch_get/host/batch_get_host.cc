@@ -1,4 +1,7 @@
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include <utility>
 
 #include "aicpu_batch_get/include/kvaf_aicpu_batch_get.h"
@@ -37,6 +40,7 @@ struct BatchGetTransport::Impl {
   aclrtStream last_stream{nullptr};
   aclrtEvent range_done{nullptr};
   AccessTableHandle range_table;
+  std::uint64_t range_profile_id{};
   bool submitted{false};
   bool last_was_range{false};
   Status range_status;
@@ -79,7 +83,8 @@ struct BatchGetTransport::Impl {
     args.remote_command = controls + 16U;
     return Status::OK();
   }
-  Status Drain(const char* stage = "drain", bool check_status = true) {
+  Status Drain(const char* stage = "drain", bool check_status = true,
+               std::uint64_t* wait_ns = nullptr) {
     const auto stream = pending ? pending : captured_stream;
     if (!stream) return check_status ? failure : Status::OK();
     bool capturing = false;
@@ -90,8 +95,12 @@ struct BatchGetTransport::Impl {
         aclrtMemcpyAsync(status_host, execution.status_bytes, execution.status,
           execution.status_bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream) != ACL_SUCCESS)
       return Internal("GatherRead status enqueue failed; resources retained");
-    const auto result = range_event_recorded ? aclrtSynchronizeEvent(range_done)
-                                              : aclrtSynchronizeStream(stream);
+    aclError result;
+    {
+      BatchGetProfileScope timing(wait_ns);
+      result = range_event_recorded ? aclrtSynchronizeEvent(range_done)
+                                    : aclrtSynchronizeStream(stream);
+    }
     if (result != ACL_SUCCESS) {
       const char* detail = aclGetRecentErrMsg();
       return Internal("GatherRead completion synchronization failed: acl=" + std::to_string(result) +
@@ -101,11 +110,33 @@ struct BatchGetTransport::Impl {
                       "; buffers retained; detail=" + (detail ? detail : "unavailable"));
     }
     pending = nullptr;
+    const auto profile_id = std::exchange(range_profile_id, 0);
     if (check_status && !failure.ok()) return failure;
     if (!check_status || !submitted) return Status::OK();
     auto checked = ValidateStatus();
     if (last_was_range) range_status = checked;
+    if (profile_id && checked.ok()) ReportRangeProfile(profile_id);
     return checked;
+  }
+  void ReportRangeProfile(std::uint64_t get_id) const {
+    const auto* profiles = static_cast<const BatchGetWorkerProfile*>(profile_host);
+    auto first = std::numeric_limits<std::uint64_t>::max();
+    std::uint64_t last = 0, read_max = 0, bytes = 0;
+    for (unsigned worker = 0; worker < session.config().workers; ++worker) {
+      const auto& profile = profiles[worker];
+      if (!profile.enter_ns || profile.exit_ns < profile.enter_ns) return;
+      first = std::min(first, profile.enter_ns);
+      last = std::max(last, profile.exit_ns);
+      read_max = std::max(read_max, profile.read_ns);
+      bytes += profile.bytes;
+    }
+    const char* rank = std::getenv("RANK");
+    std::fprintf(stderr,
+                 "[dynamic-io-debug1] rank=%s stage=kvaf.batch_get_ranges_profile edge=profile "
+                 "transport=urma get_id=%llu payload_bytes=%llu device_kernel_us=%.3f "
+                 "device_read_worker_max_us=%.3f\n",
+                 rank ? rank : "0", static_cast<unsigned long long>(get_id),
+                 static_cast<unsigned long long>(bytes), (last - first) / 1000.0, read_max / 1000.0);
   }
   Status ValidateStatus() {
     const auto* statuses = static_cast<const GatherReadStatus*>(status_host);
@@ -368,9 +399,14 @@ Status BatchGetTransport::ExecuteRanges(const BatchGetRangesExecRequest& exec) {
   if (!ready.ok()) return ready;
   if (capturing || impl_->captured_stream)
     return Status::NotImplemented("GatherRead range Get requires eager execution on an uncaptured Runtime");
-  ready = impl_->Drain("previous_request");
+  auto* profile = exec.execution.range_profile;
+  {
+    BatchGetProfileScope timing(profile ? &profile->prev_get_drain_ns : nullptr);
+    ready = impl_->Drain("previous_request", true, profile ? &profile->prev_get_wait_ns : nullptr);
+  }
   if (!ready.ok()) return ready;
 
+  const auto prepare_start = profile ? BatchGetProfileNowNs() : 0U;
   UmdkBatchGetRangesArgs launch{};
   launch.request = {PointerValue(table.addresses.data), PointerValue(table.valid.data),
       PointerValue(table.lengths.data), PointerValue(r.indices.data), PointerValue(r.source_offsets.data),
@@ -383,6 +419,15 @@ Status BatchGetTransport::ExecuteRanges(const BatchGetRangesExecRequest& exec) {
   if (!ready.ok()) return ready;
   if (!impl_->range_done && aclrtCreateEvent(&impl_->range_done) != ACL_SUCCESS)
     return Internal("failed to create GatherRead range completion event");
+  std::size_t profile_bytes = 0;
+  if (profile) {
+    profile_bytes = impl_->session.config().workers * sizeof(BatchGetWorkerProfile);
+    ready = kvaf::detail::AllocateAicpuProfiles(&impl_->profile_device, &impl_->profile_host,
+                                               profile_bytes);
+    if (!ready.ok()) return ready;
+    launch.gather.profile = PointerValue(impl_->profile_device);
+    profile->prepare_ns = BatchGetProfileNowNs() - prepare_start;
+  }
 
   // Track partial enqueue too. Drain uses the stream if recording fails.
   impl_->pending = impl_->last_stream = stream;
@@ -391,13 +436,20 @@ Status BatchGetTransport::ExecuteRanges(const BatchGetRangesExecRequest& exec) {
   impl_->submitted = impl_->profile_submitted = false;
   impl_->range_status = Status::OK();
   auto& state = impl_->execution;
+  const auto enqueue_start = profile ? BatchGetProfileNowNs() : 0U;
   if (aclrtMemsetAsync(state.status, state.status_bytes, 0, state.status_bytes, stream) != ACL_SUCCESS ||
       LaunchBatchGetRanges(&launch, stream, impl_->direct_ranges) != 0 ||
       aclrtMemcpyAsync(impl_->status_host, state.status_bytes, state.status,
                        state.status_bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream) != ACL_SUCCESS ||
+      (profile && aclrtMemcpyAsync(impl_->profile_host, profile_bytes, impl_->profile_device,
+                                  profile_bytes, ACL_MEMCPY_DEVICE_TO_HOST, stream) != ACL_SUCCESS) ||
       aclrtRecordEvent(impl_->range_done, stream) != ACL_SUCCESS)
     return impl_->failure = Internal("UMDK range Get enqueue failed; shutdown required");
   impl_->submitted = true;
+  if (profile) {
+    profile->enqueue_ns = BatchGetProfileNowNs() - enqueue_start;
+    impl_->range_profile_id = profile->get_id;
+  }
   return exec.execution.synchronize ? impl_->Drain("range_completion") : Status::OK();
 }
 }  // namespace kvaf::aicpu_urma

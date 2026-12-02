@@ -130,6 +130,11 @@ struct BatchFreeRequest {
   std::vector<KeyId> keys;
 };
 
+struct BatchGetRangesProfile {
+  std::uint64_t get_id{};
+  std::uint64_t prev_get_drain_ns{}, prev_get_wait_ns{}, prepare_ns{}, enqueue_ns{};
+};
+
 // 一次 BatchGet 提交使用的调用方 stream。Runtime 不解释 stream 的具体
 // 类型；当前 CANN Adapter 将它解释为 aclrtStream。默认只向 stream enqueue，
 // 不替调用方同步；同一 stream 上的后续 Torch/ACL 操作天然按序执行。跨 stream
@@ -144,6 +149,8 @@ struct BatchGetExecutionOptions {
   ConstBufferView hbm_storage{};
   // Optional explicitly registered local HBM region for the output buffer.
   std::shared_ptr<HbmRegion> hbm_region{};
+  // Optional AICPU range Get host timings, valid when submission returns.
+  BatchGetRangesProfile* range_profile{nullptr};
 };
 
 // Runtime 向 AccessOperator 提交的 BatchGet 描述。
