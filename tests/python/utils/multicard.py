@@ -55,7 +55,8 @@ def run_worker(kvaf, torch, args, runtime, execution, output,
         check_output(plans[-1], leases[-1])
         graph.validated = True
         calls = batches * len(plans)
-        payload_bytes = calls * args.miss_count * args.token_bytes
+        repeats = getattr(args, "aicpu_read_repeats", 1)
+        payload_bytes = calls * args.miss_count * args.token_bytes * repeats
         result = {
             "device": device, "backend": args.backend, "graph_api": args.graph_api,
             "start": begin, "end": end, "calls": calls, "payload_bytes": payload_bytes,
@@ -69,7 +70,10 @@ def run_worker(kvaf, torch, args, runtime, execution, output,
         if args.backend == "aiv":
             result["jettys_per_core"] = args.jettys_per_core
         if getattr(args, "aicpu_read_only", False):
-            result["aicpu_read_only"] = True
+            sgl_size = args.gather_sgl_size or 6
+            result.update(aicpu_read_only=True, gather_sgl_size=sgl_size,
+                          max_data_wr_bytes=sgl_size * args.token_bytes,
+                          aicpu_read_repeats=repeats, payload_bytes_per_call=args.miss_count * args.token_bytes * repeats)
         if write_profiles is not None:
             result.update(profile_scope="last_graph_replay", profiled_graph_calls=len(leases),
                           last_replay_host_ns=last_replay_ns,

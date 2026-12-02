@@ -192,8 +192,15 @@ struct NpuRuntime::Impl {
       const auto& r = *explicit_resources;
       const bool aiv_gather_scatter = get && t == Transport::Urma && e == Executor::Aiv &&
           algorithm != GetAlgorithm::Direct;
-      if (r.gather_sgl_size && !(aiv_gather_scatter && algorithm == GetAlgorithm::Gather))
-        throw std::invalid_argument("gather_sgl_size requires URMA AIV Gather Get");
+      const bool aicpu_read_only = get && t == Transport::Urma && e == Executor::Aicpu &&
+          algorithm == GetAlgorithm::Gather && r.aicpu_read_only;
+      if (r.gather_sgl_size && !((aiv_gather_scatter && algorithm == GetAlgorithm::Gather) || aicpu_read_only))
+        throw std::invalid_argument("gather_sgl_size requires URMA AIV Gather or AICPU read-only Get");
+      if (aicpu_read_only && r.gather_sgl_size && (!*r.gather_sgl_size || *r.gather_sgl_size > 6U))
+        throw std::invalid_argument("gather_sgl_size must be in [1, 6]");
+      if (!r.aicpu_read_repeats || r.aicpu_read_repeats > 65536U ||
+          (r.aicpu_read_repeats != 1U && !aicpu_read_only))
+        throw std::invalid_argument("aicpu_read_repeats requires AICPU read-only Get and must be in [1, 65536]");
       if (r.trusted_get_inputs && !aiv_gather_scatter)
         throw std::invalid_argument("trusted_get_inputs requires URMA AIV Gather or Scatter Get");
       if (r.jettys && aiv_gather_scatter && algorithm == GetAlgorithm::Gather)
@@ -411,7 +418,8 @@ struct NpuRuntime::Impl {
         {},
         budget.gather_ddr_bytes, budget.scatter_hbm_bytes,
         budget.gather_read_wave_wrs.value_or(kGatherDefaultReadWaveWrs),
-        budget.gather_address_groups_per_post, budget.aicpu_read_only});
+        budget.gather_address_groups_per_post, budget.aicpu_read_only, budget.gather_sgl_size.value_or(6U),
+        budget.aicpu_read_repeats});
 #else
     throw std::invalid_argument("requested execution provider was not built");
 #endif

@@ -21,7 +21,8 @@ class BenchmarkExecution:
                  get_cores=0, get_jettys=0, put_cores=0, put_jettys=0, get_kernel="", put_kernel="",
                  max_inflight_total=2048, gather_ddr_bytes=0, scatter_hbm_bytes=0,
                  gather_read_wave_wrs=None, gather_data_jettys=DEFAULT_GATHER_DATA_JETTYS,
-                 gather_sgl_size=None, trusted_get_inputs=False, aicpu_read_only=False):
+                 gather_sgl_size=None, trusted_get_inputs=False, aicpu_read_only=False,
+                 aicpu_read_repeats=1):
         if not 1 <= put_capacity <= 65536:
             raise ValueError("Put request capacity must be in [1, 65536]")
         get_max = (1 << 31) - 1
@@ -40,10 +41,12 @@ class BenchmarkExecution:
                 raise ValueError("gather_read_wave_wrs requires AICPU Gather Get")
         if aicpu_read_only and (transport, executor, algorithm) != ("urma", "aicpu", "gather"):
             raise ValueError("aicpu_read_only requires URMA AICPU Gather Get")
+        if not 1 <= aicpu_read_repeats <= 65536 or (aicpu_read_repeats != 1 and not aicpu_read_only):
+            raise ValueError("aicpu_read_repeats requires read-only mode and must be in [1, 65536]")
         sequential_aiv = (transport, executor) == ("urma", "aiv") and algorithm in ("gather", "scatter")
         if gather_sgl_size is not None:
-            if not sequential_aiv or algorithm != "gather":
-                raise ValueError("gather_sgl_size requires URMA AIV Gather Get")
+            if not (sequential_aiv and algorithm == "gather") and not aicpu_read_only:
+                raise ValueError("gather_sgl_size requires URMA AIV Gather or AICPU read-only Get")
             if not 1 <= gather_sgl_size <= 6:
                 raise ValueError("gather_sgl_size must be in [1, 6]")
         if trusted_get_inputs and not sequential_aiv:
@@ -68,6 +71,7 @@ class BenchmarkExecution:
         get_budget = dict(cores=get_cores, request_capacity=get_capacity)
         if aicpu_read_only:
             get_budget["aicpu_read_only"] = True
+            get_budget["aicpu_read_repeats"] = aicpu_read_repeats
         if gather_ddr_bytes:
             get_budget["gather_ddr_bytes"] = gather_ddr_bytes
         if scatter_hbm_bytes:

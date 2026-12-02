@@ -175,7 +175,8 @@ def write_summary(directory, isolated, concurrent, config=None):
         "backend", "transport", "execution_mode", "aiv_cores", "aicpu_workers", "requests", "request_length", "miss_count", "token_bytes", "table_capacity", "tokens_per_block",
         "seconds", "graphs", "graph_calls", "graph_api", "graph_replays", "warmup", "seed", "source_access_pattern", "output_access_pattern", "sort_input_indices", "peer", "ddr_bytes_per_device", "peak_concurrent_ddr_bytes",
         "jettys_per_core", "max_inflight_total", "gather_ddr_bytes", "scatter_hbm_bytes", "gather_read_wave_wrs",
-        "jettys_per_worker", "kernel_profile", "aicpu_read_only",
+        "jettys_per_worker", "kernel_profile", "aicpu_read_only", "gather_sgl_size", "max_data_wr_bytes",
+        "aicpu_read_repeats",
     ) if key in config}
     if config.get("backend") == "gather_read":
         metadata.update(gather_read_wave_settings(argparse.Namespace(**config)))
@@ -201,7 +202,8 @@ def write_summary(directory, isolated, concurrent, config=None):
             ("设备启动顺序", " → ".join(str(device) for device in config["devices"])),
             ("AICPU worker 数 / 卡" if field == "aicpu_workers" else "AIV 核数 / 卡", config[field]),
             ("请求容量", config.get("request_length", config["requests"])),
-            ("每次 Get 有效搬运量", f"{active} × {config['token_bytes']} B = {active * config['token_bytes'] / 2**20:g} MiB"),
+            ("每次算子有效搬运量", f"{active} × {config['token_bytes']} B × {config.get('aicpu_read_repeats', 1)} = "
+             f"{active * config['token_bytes'] * config.get('aicpu_read_repeats', 1) / 2**20:g} MiB"),
             ("地址表布局", f"{config['table_capacity']} 个表项，{config['tokens_per_block']} token / 块"),
             ("CPU DDR 数据区", f"每卡独立 {per_device / 2**20:g} MiB；并发合计 {len(isolated) * per_device / 2**30:g} GiB"),
             ("每阶段测量时长", f"{config['seconds']:g} s"),
@@ -216,6 +218,9 @@ def write_summary(directory, isolated, concurrent, config=None):
             settings += [("数据链 / worker", config.get("jettys_per_worker", 1)),
                          ("CPU UB 设备", config.get("peer_ub_device") or "auto"),
                          ("数据源", "预填 DDR 直读" if config.get("aicpu_read_only") else "在线 Gather")]
+            if config.get("aicpu_read_only"):
+                sgl_size = config.get("gather_sgl_size") or 6
+                settings.append(("单条数据 READ 上限", f"{sgl_size} SGE，{sgl_size * config['token_bytes']} B"))
         if backend == "aiv":
             settings += [(label, config[key]) for label, key in (
                 ("Jetty 数 / AIV 核", "jettys_per_core"),
@@ -280,7 +285,8 @@ def write_sweep_summary(directory, counts, field="aiv_cores"):
 
 
 def print_single_read_result(result):
-    print(f"AICPU_READ_ONLY_RESULT device={result['device']} "
+    label = "AICPU_SGL_READ_RESULT" if result.get("aicpu_read_repeats", 1) > 1 else "AICPU_READ_ONLY_RESULT"
+    print(f"{label} device={result['device']} "
           f"calls={result['calls']} bandwidth_GBps={result['bandwidth_GBps']:.3f}", flush=True)
 
 
@@ -358,6 +364,8 @@ def main(argv=None):
             parser.error(f"--{name.replace('_', '-')} must be positive")
     args.build_dir = args.build_dir.resolve()
     label = "aicpu_read_only" if args.aicpu_read_only else args.backend
+    if args.aicpu_read_repeats > 1:
+        label = "aicpu_sgl_read"
     directory = (args.output or Path.cwd() / time.strftime(f"kvaf_multicard_{label}_%Y%m%d_%H%M%S")).resolve()
     directory.mkdir(parents=True)
     config = vars(args).copy()
@@ -365,8 +373,11 @@ def main(argv=None):
     config.pop("summarize")
     config.pop("parallelism")
     config.pop("aicpu_workers" if field == "aiv_cores" else "aiv_cores")
-    if args.backend != "aiv_gather":
+    if args.backend != "aiv_gather" and not args.aicpu_read_only:
         config.pop("gather_sgl_size")
+    if args.aicpu_read_only:
+        config["gather_sgl_size"] = args.gather_sgl_size or 6
+        config["max_data_wr_bytes"] = config["gather_sgl_size"] * args.token_bytes
     if args.backend not in AIV_SEQUENTIAL_BACKENDS:
         config.pop("trusted_get_inputs")
     config["requests"] = args.request_length  # Existing report consumers use this capacity field.
@@ -383,6 +394,9 @@ def main(argv=None):
           "timing=sustained_graph_replay_to_completion "
           f"profiling_enabled={int(args.kernel_profile)} units=decimal_GBps", flush=True)
     print(f"MULTICARD_RESULTS path={directory}", flush=True)
+    if args.aicpu_read_only:
+        print(f"AICPU_READ_ONLY_WORKLOAD sgl_size={config['gather_sgl_size']} "
+              f"max_data_wr_bytes={config['max_data_wr_bytes']} repeats={args.aicpu_read_repeats}", flush=True)
     try:
         for count in counts:
             args.parallelism = count

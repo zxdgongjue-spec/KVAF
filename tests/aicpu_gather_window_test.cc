@@ -40,6 +40,8 @@ struct Fixture {
   UmdkBatchGetArgs args{};
   int32_t count{};
   uint64_t launches{}, fail_at{};
+  uint64_t fail_post_at{}, fail_cqe_at{};
+  std::atomic<uint64_t> post_calls{}, completion_calls{};
   Fixture(uint32_t n, uint32_t w, uint32_t c, uint32_t bytes = 7, uint32_t jettys = 1)
       : capacity(n), workers(w), window(c), token(bytes),
         local(GatherWorkspaceBytes(w, c) / 64), remote(GatherRemoteWorkspaceBytes(bytes, w, c) / 64),
@@ -103,7 +105,9 @@ struct Fixture {
     pending_wrs.fill(0); peak_wrs.fill(0); cq_waits.fill(0);
     queue_wrs.fill(0); max_read_bytes.fill(0);
     args.request.indices = direct ? 0 : reinterpret_cast<uint64_t>(indices.data());
-    const bool read_only = (args.gather.pull_groups & ~kGatherTransferProfile) == kGatherReadOnly;
+    const auto mode = args.gather.pull_groups & ~kGatherTransferProfile;
+    const bool read_only = mode == kGatherReadOnly || mode == kGatherSglStream;
+    const auto repeats = mode == kGatherSglStream ? control.read_repeats : 1U;
     const std::uint8_t untouched = read_only ? 0x5a : 0xa5;
     std::fill(output.begin(), output.end(), untouched);
     std::vector<std::thread> tasks;
@@ -112,6 +116,9 @@ struct Fixture {
     if (control.failed) stop.store(true);
     for (auto& t : cpu_tasks) if (t.joinable()) t.join();
     if (!success) { CHECK(control.failed); return; }
+    if (control.failed)
+      std::cerr << "fixture capacity=" << capacity << " workers=" << workers << " window=" << window
+                << " count=" << n << " launch=" << launches << "\n";
     CHECK(control.failed == 0 && control.claimed == launches * workers);
     uint64_t completed = 0, spans = 0;
     for (uint32_t w = 0; w < workers; ++w) {
@@ -121,7 +128,7 @@ struct Fixture {
       CHECK(pending_wrs[w] == 0 &&
             peak_wrs[w] <= ResolveGatherReadWaveWrs(args.gather.read_wave_wrs, uint32_t(n)));
     }
-    CHECK(completed == uint32_t(n) && spans == uint32_t(n));
+    CHECK(completed == uint32_t(n) && spans == uint64_t(n) * repeats);
     for (const auto& q : session->state.data_queues) CHECK(q.completions.empty());
     for (uint32_t i = 0; i < capacity; ++i) for (uint32_t b = 0; b < token; ++b)
       CHECK(output[std::size_t(rows[i]) * token + b] == (i < uint32_t(n) ?
@@ -144,7 +151,9 @@ urma_target_seg_t* LocalSegment(std::uint64_t address, std::uint64_t bytes) {
   return peer::GatherRange(reinterpret_cast<uint64_t>(current->output.data()), current->output.size(), address, bytes)
       ? &segment : nullptr;
 }
-bool PostBatch(Queue& queue, urma_jfs_wr_t* first, urma_jfs_wr_t* tail, UmdkControlStatus&) {
+bool PostBatch(Queue& queue, urma_jfs_wr_t* first, urma_jfs_wr_t* tail, UmdkControlStatus& error) {
+  if (++current->post_calls == current->fail_post_at)
+    return Fail(error, "injected post failure");
   const auto ordinal = static_cast<std::size_t>(&queue - current->session->state.data_queues.data());
   CHECK(ordinal < current->workers * current->session->state.data_jettys);
   const auto worker = ordinal % current->workers;
@@ -170,25 +179,30 @@ bool PostBatch(Queue& queue, urma_jfs_wr_t* first, urma_jfs_wr_t* tail, UmdkCont
     if (wr->flag.bs.complete_enable) {
       CHECK(wr == tail && wr->flag.bs.place_order == URMA_STRONG_ORDER);
       queue.completions.push_back(wr->user_ctx);
+      queue.completion_wrs.push_back(current->queue_wrs[ordinal]);
+      current->queue_wrs[ordinal] = 0;
     }
     if (wr == tail) break;
   }
   return true;
 }
-bool WaitCompletion(Queue& q, std::uint64_t context, std::uint64_t, std::uint32_t, UmdkControlStatus&) {
+bool WaitCompletion(Queue& q, std::uint64_t context, std::uint64_t, std::uint32_t, UmdkControlStatus& error) {
   for (auto& control : current->session->state.control_queues) if (&q == &control) {
     CHECK(!q.completions.empty() && q.completions.front() == context);
     q.completions.pop_front();
     return true;
   }
-  CHECK(q.completed == context);
+  if (++current->completion_calls == current->fail_cqe_at)
+    return Fail(error, "injected CQE failure");
   CHECK(!q.completions.empty() && q.completions.front() == context);
   q.completions.pop_front();
   const auto ordinal = static_cast<std::size_t>(&q - current->session->state.data_queues.data());
   const auto worker = ordinal % current->workers;
-  CHECK(current->queue_wrs[ordinal] && current->pending_wrs[worker] >= current->queue_wrs[ordinal]);
-  current->pending_wrs[worker] -= current->queue_wrs[ordinal];
-  current->queue_wrs[ordinal] = 0;
+  CHECK(!q.completion_wrs.empty());
+  const auto completed = q.completion_wrs.front();
+  q.completion_wrs.pop_front();
+  CHECK(completed && current->pending_wrs[worker] >= completed);
+  current->pending_wrs[worker] -= completed;
   ++current->cq_waits[worker];
   return true;
 }
@@ -239,6 +253,37 @@ bool PostOrderedWrites(Queue& q, const UmdkTransfer* transfers, std::uint32_t co
 }
 
 int main() {
+  for (bool fail_post : {false, true}) {
+    Fixture f(1153, 1, 4096, 656, 2);
+    f.args.gather.pull_groups = kGatherSglStream;
+    f.args.gather.read_wave_wrs = 128;
+    f.control.read_repeats = 5;
+    if (fail_post) f.fail_post_at = 3;
+    else f.fail_cqe_at = 1;
+    f.Run(1153, false);
+    CHECK(f.control.failed && f.reports[0].result);
+    CHECK(f.session->state.data_queues[0].poisoned && f.session->state.data_queues[1].poisoned);
+    CHECK(f.post_calls <= 4 && f.control_messages == 0);
+  }
+  for (uint32_t jettys : {1U, 2U, 4U}) {
+    Fixture f(1153, 6, 4096, 656, jettys);
+    f.args.gather.pull_groups = kGatherSglStream | kGatherTransferProfile;
+    f.control.read_repeats = 5;
+    std::memset(f.remote.data(), kAicpuReadOnlyFill, GatherStagingBytes(f.token, f.workers, f.window));
+    for (uint32_t wave : {1U, 31U, 32U, 64U, 128U}) {
+      f.args.gather.read_wave_wrs = wave;
+      for (int32_t count : {1, 1153, 0}) {
+        f.Run(count);
+        CHECK(f.control_messages == 0);
+        for (uint32_t w = 0; w < f.workers; ++w) {
+          const auto rows = uint32_t(count) * (w + 1) / 6 - uint32_t(count) * w / 6;
+          CHECK(f.profiles[w].read_wqes == uint64_t((rows + 5) / 6) * 5);
+          CHECK(f.profiles[w].bytes == uint64_t(rows) * 656 * 5);
+          CHECK(f.profiles[w].ready_queries == 0);
+        }
+      }
+    }
+  }
   for (uint32_t jettys : {1U, 2U, 4U}) {
     Fixture f(8193, 6, 4096, 656, jettys);
     f.args.gather.pull_groups = kGatherReadOnly | kGatherTransferProfile;
@@ -252,6 +297,21 @@ int main() {
               f.profiles[w].bytes == f.profiles[w].spans * f.token);
         CHECK(bool(GatherTransferProgress(f.reports[w], f.profiles[w])) == (f.profiles[w].spans > 0));
       }
+    }
+  }
+  {
+    constexpr uint32_t read_bytes = 64U << 10;
+    Fixture f(193, 2, 4096, read_bytes, 2);
+    f.args.gather.pull_groups = kGatherReadOnly | kGatherTransferProfile;
+    f.args.gather.sgl_size = 1;
+    f.args.gather.read_wave_wrs = 64;
+    std::memset(f.remote.data(), kAicpuReadOnlyFill, GatherStagingBytes(f.token, f.workers, f.window));
+    f.Run(193);
+    CHECK(f.control_messages == 0);
+    for (uint32_t w = 0; w < f.workers; ++w) {
+      CHECK(f.max_read_bytes[w] == read_bytes);
+      CHECK(f.profiles[w].read_wqes == f.profiles[w].spans);
+      CHECK(f.peak_wrs[w] == 64 && f.cq_waits[w] >= 3);
     }
   }
   for (uint32_t workers : {1U, 5U, 8U}) for (uint32_t window : {4096U, 65536U, 131072U}) {

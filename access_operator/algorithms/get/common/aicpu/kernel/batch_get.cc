@@ -5,6 +5,10 @@ extern "C" __attribute__((visibility("default"))) std::uint32_t KvafAicpuGatherR
     kvaf::aicpu_urma::UmdkBatchGetArgs* args) {
   return kvaf::aicpu_urma::ExecuteGatherRead(args);
 }
+extern "C" __attribute__((visibility("default"))) std::uint32_t KvafAicpuSglReadExecutionV1(
+    kvaf::aicpu_urma::UmdkBatchGetArgs* args) {
+  return kvaf::aicpu_urma::ExecuteGatherRead(args);
+}
 #if defined(KVAF_ENABLE_AICPU_CPU_PUSH)
 extern "C" __attribute__((visibility("default"))) std::uint32_t KvafAicpuCpuPushScatterExecutionV6(
     kvaf::cpu_push::KernelArgs* args) {

@@ -73,11 +73,13 @@ struct ExecutionResources {
   // URMA AICPU Gather only: address groups per publication. Explicit >
   // KVAF_GATHER_ADDRESS_GROUPS_PER_POST > default 3. Any positive value is valid.
   std::optional<std::uint32_t> gather_address_groups_per_post;
-  // URMA AIV Gather only, defaults to 6. Trusted input is opt-in per Gather/Scatter Get.
+  // URMA AIV Gather or AICPU read-only, defaults to 6.
   std::optional<std::uint32_t> gather_sgl_size;
   bool trusted_get_inputs{false};
   // Benchmark: read preloaded DDR through the Gather data queues.
   bool aicpu_read_only{false};
+  // Benchmark: reuse prebuilt SGL READs this many times per device invocation.
+  std::uint32_t aicpu_read_repeats{1U};
 };
 struct ExecutionPolicy {
   TransportMode transport_mode{TransportMode::Urma};

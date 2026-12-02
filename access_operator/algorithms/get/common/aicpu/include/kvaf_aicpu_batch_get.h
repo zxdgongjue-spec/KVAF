@@ -15,7 +15,8 @@ class BatchGetTransport {
                     std::uint64_t ddr_bytes = 0,
                     std::uint32_t read_wave_wrs = kGatherDefaultReadWaveWrs,
                     std::optional<std::uint32_t> address_groups_per_post = std::nullopt,
-                    bool read_only = false);
+                    bool read_only = false, std::uint32_t sgl_size = kGatherMaxSglSize,
+                    std::uint32_t read_repeats = 1U);
   ~BatchGetTransport();
   Status Initialize(const RemoteRegionDesc&);
   Status Execute(const BatchGetExecRequest&);

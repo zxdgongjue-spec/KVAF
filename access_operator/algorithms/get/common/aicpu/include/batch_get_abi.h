@@ -17,6 +17,7 @@ namespace kvaf::aicpu_urma {
 constexpr std::uint64_t kGatherStatusMagic = 0x4b56414647415448ULL;
 constexpr std::uint32_t kGatherMaxSpans = kGatherMaxRequests;
 constexpr std::uint32_t kGatherReadOnly = 1U;
+constexpr std::uint32_t kGatherSglStream = 3U;
 constexpr std::uint32_t kGatherRequestCpuProfile = std::uint32_t{1} << 31;
 constexpr std::uint32_t kGatherTransferProfile = std::uint32_t{1} << 29;
 static_assert(((kGatherPullEnabled | kGatherChunkedPullEnabled) &
@@ -87,7 +88,7 @@ struct alignas(64) GatherExecutionControl {
   std::uint64_t claimed{}, failed{};
   GatherChunkConfig chunks{};
   std::uint64_t reserved64{};
-  std::uint32_t address_groups_per_post{kGatherDefaultAddressGroupsPerPost}, reserved32{};
+  std::uint32_t address_groups_per_post{kGatherDefaultAddressGroupsPerPost}, read_repeats{};
   std::uint64_t reserved[3]{};
   alignas(64) std::uint64_t window_sequence[kGatherMaxWorkers]{};
 };

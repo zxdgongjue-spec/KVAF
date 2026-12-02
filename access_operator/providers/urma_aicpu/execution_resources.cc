@@ -19,7 +19,8 @@ struct AicpuExecutionResources::State {
         put_session({config.kernel_json, config.workers, config.peer_link, config.local_eid,
                      aicpu_urma::UmdkQueueProfile::Put}),
         get(get_session, config.token_bytes, false, config.gather_ddr_bytes,
-            config.gather_read_wave_wrs, config.gather_address_groups_per_post, config.read_only),
+            config.gather_read_wave_wrs, config.gather_address_groups_per_post, config.read_only,
+            config.gather_sgl_size, config.read_repeats),
         put(put_session), enable_get(config.enable_get) {
 #if defined(KVAF_ENABLE_AICPU_CPU_PUSH)
     if (config.batch_get_mode == "cpu_push_scatter")

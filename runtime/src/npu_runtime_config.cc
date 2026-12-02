@@ -41,6 +41,7 @@ ExecutionResources ResolveExecutionResources(Transport transport, Executor execu
     resources.gather_sgl_size = configured->gather_sgl_size;
     resources.trusted_get_inputs = configured->trusted_get_inputs;
     resources.aicpu_read_only = configured->aicpu_read_only;
+    resources.aicpu_read_repeats = configured->aicpu_read_repeats;
     if (!configured->kernel_path.empty()) resources.kernel_path = configured->kernel_path;
   }
   return resources;

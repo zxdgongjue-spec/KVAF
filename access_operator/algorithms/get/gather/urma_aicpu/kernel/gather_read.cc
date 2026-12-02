@@ -110,6 +110,107 @@ void BuildReadBatch(Queue& worker, const GatherBuildLayout& layout, std::uint32_
   source_offset = source_position;
 }
 
+// A benchmark invocation builds its immutable SGL once, then reuses completed
+// batches. The destination for a batch is never reused before its CQE.
+bool StreamRead(Queue& worker, const AicpuBatchGetInput& request, const GatherReadArgs& args,
+                GatherReadStatus& status, std::uint32_t first, std::uint32_t last,
+                std::uint32_t repeats, UmdkControlStatus& error, BatchGetWorkerProfile* profile) {
+  const GatherBuildLayout layout(worker, args, request);
+  if (!layout.local_segment) return Fail(error, "SGL stream output is not registered");
+  const auto wrs = (last - first + layout.sgl_size - 1U) / layout.sgl_size;
+  const auto batch_wrs = std::min(args.sq_batch_wqes, args.read_wave_wrs);
+  const auto jettys = CurrentState().data_jettys;
+  struct Batch {
+    std::uint32_t first, last, jetty;
+    bool busy{};
+    std::uint64_t context{}, start{};
+  };
+  std::vector<Batch> batches;
+  {
+    BatchGetProfileScope timer(profile ? &profile->wr_build_ns : nullptr);
+    BeginGatherWave(worker.requests, layout.sgl_size, wrs);
+    std::uint64_t source = 0;
+    std::uint32_t local_index = 0, index = first;
+    while (index < last) {
+      const auto begin = worker.requests.wr_count;
+      const auto jetty = static_cast<std::uint32_t>(batches.size() % jettys);
+      auto& data = DataQueue(args.worker_index + jetty * args.worker_count);
+      BuildReadBatch(worker, layout, index, last, source, batch_wrs, wrs, local_index, data.target);
+      const auto end = worker.requests.wr_count;
+      auto& tail = worker.requests.wrs[end - 1U];
+      tail.flag.bs.complete_enable = 1;
+      tail.flag.bs.place_order = URMA_STRONG_ORDER;
+      batches.push_back({begin, end, jetty});
+    }
+  }
+  std::uint64_t submitted = 0, retired = 0;
+  std::uint32_t inflight = 0;
+  const bool capture = profile && (args.pull_groups & kGatherTransferProfile);
+  std::uint64_t previous_post = 0;
+  auto retire = [&]() {
+    auto& batch = batches[retired % batches.size()];
+    auto& data = DataQueue(args.worker_index + batch.jetty * args.worker_count);
+    BatchGetProfileScope timer(profile ? &profile->cq_wait_ns : nullptr);
+    if (!WaitCompletion(data, batch.context, batch.start, 1000, error)) return false;
+    inflight -= batch.last - batch.first;
+    batch.busy = false;
+    ++retired;
+    if (capture) status.transfer.last_cqe_ns = NowNs();
+    return true;
+  };
+  auto poison = [&]() {
+    for (const auto& batch : batches)
+      if (batch.busy) DataQueue(args.worker_index + batch.jetty * args.worker_count).poisoned = true;
+  };
+  const auto total_batches = std::uint64_t{repeats} * batches.size();
+  for (std::uint64_t sent = 0; sent < total_batches; ++sent) {
+    const auto index = static_cast<std::size_t>(sent % batches.size());
+    auto& batch = batches[index];
+    const auto count = batch.last - batch.first;
+    while (batch.busy || inflight + count > args.read_wave_wrs) {
+      if (!retire()) {
+        poison();
+        return false;
+      }
+    }
+    auto& data = DataQueue(args.worker_index + batch.jetty * args.worker_count);
+    auto& tail = worker.requests.wrs[batch.last - 1U];
+    tail.user_ctx = ++data.sequence;
+    const auto start = NowNs();
+    {
+      BatchGetProfileScope timer(profile ? &profile->post_ns : nullptr);
+      if (!PostBatch(data, &worker.requests.wrs[batch.first], &tail, error)) {
+        data.poisoned = true;
+        poison();
+        return false;
+      }
+    }
+    batch.busy = true;
+    batch.context = tail.user_ctx;
+    batch.start = start;
+    ++submitted;
+    inflight += count;
+    if (profile) {
+      if (!profile->post_calls) profile->first_post_wrs = count;
+      ++profile->post_calls;
+      profile->read_wqes += count;
+    }
+    if (capture) {
+      if (!status.transfer.first_post_ns) status.transfer.first_post_ns = start;
+      if (previous_post)
+        status.transfer.max_post_gap_ns = std::max(status.transfer.max_post_gap_ns, start - previous_post);
+      previous_post = start;
+    }
+  }
+  while (retired < submitted) {
+    if (!retire()) {
+      poison();
+      return false;
+    }
+  }
+  return true;
+}
+
 struct GroupedRequest {
   GatherPullPlan plan;
   UmdkTransfer head[3]{};
@@ -563,7 +664,12 @@ std::uint32_t ReadStaging(ExecutionSession& session, GroupedRequest& grouped, co
   auto& worker = DataQueue(worker_index);
   if (worker.poisoned || !worker.target || !worker.route || !worker.route->remote.handle()) return kGatherTransportFailed;
   UmdkControlStatus error{};
-  if (!ReadBatches(worker, grouped, request, args, status, first, last, error, profile)) {
+  const auto mode = args.pull_groups & ~(kGatherRequestCpuProfile | kGatherTransferProfile);
+  const auto repeats = reinterpret_cast<const GatherExecutionControl*>(args.execution_control)->read_repeats;
+  const bool success = mode == kGatherSglStream
+      ? StreamRead(worker, request, args, status, first, last, repeats, error, profile)
+      : ReadBatches(worker, grouped, request, args, status, first, last, error, profile);
+  if (!success) {
     worker.poisoned = true;  // A previously submitted prefix may still be in flight.
     std::fprintf(stderr,
                  "GATHER_UMDK_READ_ERROR worker=%u stage=%s result=%d errno=%d cq_status=%d "
@@ -769,7 +875,10 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
   BatchGetWorkerProfile measured{};
   auto* profile = args.profile ? &measured : nullptr;
   const bool capture_transfer = profile && (args.pull_groups & kGatherTransferProfile);
-  const bool read_only = (args.pull_groups & ~(kGatherRequestCpuProfile | kGatherTransferProfile)) == kGatherReadOnly;
+  const auto mode = args.pull_groups & ~(kGatherRequestCpuProfile | kGatherTransferProfile);
+  const bool read_only = mode == kGatherReadOnly || mode == kGatherSglStream;
+  const auto repeats = mode == kGatherSglStream ? control.read_repeats : 1U;
+  if (!repeats || repeats > 65536U) return 1U;
   if (profile) profile->enter_ns = BatchGetProfileNowNs();
   auto session = detail::FindSession(args.context.session);
   if (!session) return 1U;
@@ -880,8 +989,8 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
           (profile->notify_ns - head_publish) + (profile->request_ns - head_request);
     }
     if (profile) {
-      profile->bytes = previous_bytes + args.bytes;
-      profile->spans = previous_spans + args.source_span_count;
+      profile->bytes = previous_bytes + std::uint64_t{args.bytes} * repeats;
+      profile->spans = previous_spans + std::uint64_t{args.source_span_count} * repeats;
       if (grouped.enabled() && !status.result) {
         updates += grouped.updates;
         groups += grouped.plan.GroupCount();

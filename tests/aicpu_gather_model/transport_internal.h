@@ -42,6 +42,7 @@ struct Queue {
   void* target{reinterpret_cast<void*>(1)};
   urma_jfs_wr_t single_wr{};
   std::deque<std::uint64_t> completions;
+  std::deque<std::uint32_t> completion_wrs;
   std::uint64_t sequence{}, completed{};
 };
 struct SessionState {

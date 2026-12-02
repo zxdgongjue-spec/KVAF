@@ -185,6 +185,38 @@ class WindowOptions(unittest.TestCase):
         incompatible = perf.parse_args(["--backend", "ubmem", "--aicpu-read-only"])
         self.assertIn("requires --backend gather_read", perf.validate_args(incompatible))
 
+    def test_aicpu_read_only_single_sge_size_is_forwarded(self):
+        kvaf = SimpleNamespace(PutExecutionConfig=lambda *a: a, GetExecutionConfig=lambda *a: a,
+                               ExecutionResources=lambda **kw: kw)
+        options = ["--backend", "gather_read", "--aicpu-read-only", "--token-bytes", "65536"]
+        args = perf.parse_args(options + ["--gather-sgl-size", "1"])
+        self.assertIsNone(perf.validate_args(args))
+        child = perf.parse_args(workload_command(args))
+        self.assertEqual(child.gather_sgl_size, 1)
+        self.assertEqual(child.token_bytes, 65536)
+        execution = perf.benchmark_execution(child, kvaf)
+        self.assertEqual(execution.runtime_kwargs["get_resources"][0][1]["gather_sgl_size"], 1)
+        self.assertNotIn("gather_sgl_size", execution.runtime_kwargs["put_resources"][0][1])
+        for size in (0, 7):
+            invalid = perf.parse_args(options + ["--gather-sgl-size", str(size)])
+            self.assertEqual(perf.validate_args(invalid), "gather-sgl-size must be in [1, 6]")
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            perf.parse_args(["--backend", "gather_read", "--gather-sgl-size", "1"])
+
+    def test_sgl_read_repeats_forwarding_and_validation(self):
+        kvaf = SimpleNamespace(PutExecutionConfig=lambda *a: a, GetExecutionConfig=lambda *a: a,
+                               ExecutionResources=lambda **kw: kw)
+        args = perf.parse_args(["--backend", "gather_read", "--aicpu-read-only", "--aicpu-read-repeats", "256"])
+        self.assertIsNone(validate_workload(args))
+        child = perf.parse_args(workload_command(args))
+        run = perf.benchmark_execution(child, kvaf)
+        self.assertEqual(run.runtime_kwargs["get_resources"][0][1]["aicpu_read_repeats"], 256)
+        for repeats in (0, 65537):
+            args.aicpu_read_repeats = repeats
+            self.assertIn("aicpu-read-repeats", validate_workload(args))
+        args.aicpu_read_repeats, args.aicpu_read_only = 256, False
+        self.assertIn("requires --aicpu-read-only", validate_workload(args))
+
 
 @patch.dict(os.environ, {}, clear=True)
 class AivSequentialOptions(unittest.TestCase):
@@ -427,6 +459,36 @@ class AivSequentialOptions(unittest.TestCase):
                 row = next(csv.DictReader(source))
                 self.assertEqual(row["data_span_ns"], "400")
                 self.assertAlmostEqual(float(row["data_observed_GBps"]), 1.64)
+
+    def test_sgl_stream_counts_every_completed_repeat(self):
+        graph = Mock(validated=False)
+
+        @contextmanager
+        def captured(*_):
+            yield graph, [1, 2]
+
+        with tempfile.TemporaryDirectory() as directory:
+            control = Path(directory)
+            result_path = control / "result.json"
+            (control / "start.json").write_text(json.dumps(dict(start=1.0, stop=2.0)))
+            args = perf.parse_args([
+                "--backend", "gather_read", "--aicpu-read-only", "--aicpu-read-repeats", "256",
+                "--device-id", "6", "--warmup", "0", "--request-length", "10",
+                "--contention-graph-calls", "2", "--contention-control-dir", directory,
+                "--contention-result", str(result_path)])
+            self.assertIsNone(perf.validate_args(args))
+            torch = SimpleNamespace(npu=SimpleNamespace(current_stream=Mock()))
+            clock = Mock(side_effect=[1.0, 1.0, 1.0, 3.0, 3.0])
+            with (patch.object(multicard_worker, "captured_get_nodes", side_effect=captured),
+                  patch.object(multicard_worker, "time", SimpleNamespace(monotonic=clock)),
+                  redirect_stdout(StringIO())):
+                multicard_worker.run_worker(object(), torch, args, Mock(), Mock(get_kwargs={}), object(),
+                                            Mock(), Mock(), Mock())
+            result = json.loads(result_path.read_text())
+            self.assertEqual(result["calls"], 2)
+            self.assertEqual(result["payload_bytes"], 2 * 10 * 656 * 256)
+            self.assertEqual(result["max_data_wr_bytes"], 3936)
+            self.assertEqual(result["bandwidth_GBps"], result["payload_bytes"] / 2 / 1e9)
 
     def test_gather_data_span_covers_all_workers(self):
         def worker(start, finish, post, cqe):

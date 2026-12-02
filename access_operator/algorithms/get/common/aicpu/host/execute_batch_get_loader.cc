@@ -3,7 +3,9 @@
 namespace kvaf::aicpu_urma {
 int32_t LaunchBatchGet(const UmdkBatchGetArgs* args, aclrtStream stream) {
   if (!args) return -1;
-  return LaunchUmdkKernel("KvafAicpuGatherReadExecutionV5", args, sizeof(*args), stream,
+  const auto mode = args->gather.pull_groups & ~(kGatherRequestCpuProfile | kGatherTransferProfile);
+  const char* entry = mode == kGatherSglStream ? "KvafAicpuSglReadExecutionV1" : "KvafAicpuGatherReadExecutionV5";
+  return LaunchUmdkKernel(entry, args, sizeof(*args), stream,
                           args->gather.worker_count);
 }
 }  // namespace kvaf::aicpu_urma

@@ -4,7 +4,7 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ $# -lt 1 ]]; then
-  echo "Usage: bash $0 build-npu [--devices 6 7] [--peer K_IP:21110] [options...]" >&2
+  echo "Usage: bash $0 build-npu [--devices 6 7] [--peer K_IP:21110] [--gather-sgl-size 1 --token-bytes 65536] [options...]" >&2
   exit 2
 fi
 if [[ "$1" == --help || "$1" == -h ]]; then

@@ -111,6 +111,8 @@ def validate_args(args: argparse.Namespace) -> str | None:
     error = validate_workload(args)
     if error:
         return error
+    if getattr(args, "aicpu_read_repeats", 1) > 1 and args.contention_control_dir is None:
+        return "repeated SGL streaming uses run_remote_cpu_aicpu_sgl_perf.sh for sustained byte accounting"
     if args.device_id < 0:
         return "device-id must be non-negative"
     if args.graph_replays <= 0:
@@ -1144,6 +1146,7 @@ def benchmark_execution(args, kvaf, kernel="", batch_put_kernel=""):
         gather_read_wave_wrs=getattr(args, "gather_read_wave_wrs", None),
         gather_sgl_size=args.gather_sgl_size, trusted_get_inputs=args.trusted_get_inputs,
         aicpu_read_only=getattr(args, "aicpu_read_only", False),
+        aicpu_read_repeats=getattr(args, "aicpu_read_repeats", 1),
     )
 
 

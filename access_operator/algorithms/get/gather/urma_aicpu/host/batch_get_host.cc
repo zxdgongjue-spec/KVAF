@@ -21,9 +21,11 @@ using kvaf::detail::PointerValue;
 }  // namespace
 struct BatchGetTransport::Impl {
   Impl(UmdkSession& shared, std::uint32_t token, bool direct, std::uint64_t budget,
-       std::uint32_t wave_wrs, std::optional<std::uint32_t> address_groups, bool preloaded_read)
+       std::uint32_t wave_wrs, std::optional<std::uint32_t> address_groups, bool preloaded_read,
+       std::uint32_t read_sgl_size, std::uint32_t repeats)
       : session(shared), token_bytes(token), direct_addresses(direct), ddr_bytes(budget),
-        read_wave_wrs(wave_wrs), address_groups_per_post(address_groups), read_only(preloaded_read) {}
+        read_wave_wrs(wave_wrs), address_groups_per_post(address_groups), read_only(preloaded_read),
+        sgl_size(read_sgl_size), read_repeats(repeats) {}
   UmdkSession& session;
   std::uint32_t token_bytes;
   bool direct_addresses;
@@ -31,6 +33,8 @@ struct BatchGetTransport::Impl {
   std::uint32_t read_wave_wrs;
   std::optional<std::uint32_t> address_groups_per_post;
   bool read_only;
+  std::uint32_t sgl_size;
+  std::uint32_t read_repeats;
   std::uint32_t window_capacity{};
   RemoteRegionDesc region;
   RemoteRegionDesc remote_workspace;
@@ -104,9 +108,10 @@ static Status DrainGather(const GatherLaunchView& view, AicpuGetInvocation& call
 BatchGetTransport::BatchGetTransport(UmdkSession& session, std::uint32_t token_bytes,
                                      bool direct_addresses, std::uint64_t ddr_bytes,
                                      std::uint32_t read_wave_wrs,
-                                     std::optional<std::uint32_t> address_groups_per_post, bool read_only)
+                                     std::optional<std::uint32_t> address_groups_per_post, bool read_only,
+                                     std::uint32_t sgl_size, std::uint32_t read_repeats)
     : impl_(std::make_unique<Impl>(session, token_bytes, direct_addresses, ddr_bytes, read_wave_wrs,
-                                 address_groups_per_post, read_only)) {}
+                                 address_groups_per_post, read_only, sgl_size, read_repeats)) {}
 BatchGetTransport::~BatchGetTransport() = default;
 std::unique_ptr<ExecutionState> BatchGetTransport::CreateExecutionState() {
   return std::make_unique<Impl::Invocation>(impl_.get());
@@ -124,6 +129,7 @@ GatherLaunchView BatchGetTransport::View() const {
   const auto* profile = call.graph_profile.get();
   auto pull_groups = impl_->cpu_enabled ? kGatherChunkedPullEnabled : 0U;
   if (impl_->read_only) pull_groups = kGatherReadOnly;
+  if (impl_->read_repeats > 1U) pull_groups = kGatherSglStream;
   if (pull_groups && impl_->detailed_profile) {
     pull_groups |= kGatherTransferProfile;
     if (impl_->peer_gather_capabilities.value_or(0U) & peer::kGatherLanesRequestProfiling)
@@ -139,7 +145,7 @@ GatherLaunchView BatchGetTransport::View() const {
       {profile ? profile->device : impl_->profile_device,
        profile ? profile->host : impl_->profile_host,
        impl_->ProfileBytes()},
-      impl_->control, impl_->profiling, pull_groups, impl_->cpu_session};
+      impl_->control, impl_->profiling, pull_groups, impl_->cpu_session, impl_->sgl_size};
 }
 Status BatchGetTransport::Impl::Drain(const char* stage, bool check_status) {
   GatherLaunchView view;
@@ -296,11 +302,18 @@ Status BatchGetTransport::Initialize(const RemoteRegionDesc& region) {
   if (impl_->initialized) return Status::InvalidState("UMDK operator already initialized");
   if (!ValidGatherReadWaveConfig(impl_->read_wave_wrs))
     return InvalidArgument("gather_read_wave_wrs must be in [1, 4096]");
+  if (!impl_->sgl_size || impl_->sgl_size > kGatherMaxSglSize ||
+      (!impl_->read_only && impl_->sgl_size != kGatherMaxSglSize))
+    return InvalidArgument("gather_sgl_size must be in [1, 6] and can only be tuned in AICPU read-only mode");
   const auto workers = impl_->session.config().workers;
   if (!impl_->session.config().peer_link || !impl_->token_bytes || !workers ||
       workers > kGatherMaxWorkers)
     return InvalidArgument("Gather requires a peer link, token size and valid worker count");
   GatherExecutionControl initial{};
+  if (!impl_->read_repeats || impl_->read_repeats > 65536U ||
+      (!impl_->read_only && impl_->read_repeats != 1U))
+    return InvalidArgument("read repeats must be in [1, 65536] and require read-only mode");
+  initial.read_repeats = impl_->read_repeats;
   initial.chunks = impl_->session.config().chunks;
   if (!ResolveGatherAddressGroupsPerPost(impl_->address_groups_per_post,
           std::getenv("KVAF_GATHER_ADDRESS_GROUPS_PER_POST"), &initial.address_groups_per_post))
@@ -327,6 +340,12 @@ Status BatchGetTransport::Initialize(const RemoteRegionDesc& region) {
     std::fprintf(stderr, "[KVAF] GATHER_READ_CONFIG workers=%u read_wave_wrs=%u "
         "read_wave_mode=fixed window_capacity=%u address_groups_per_post=%u\n",
         workers, impl_->read_wave_wrs, impl_->window_capacity, initial.address_groups_per_post);
+  if (impl_->read_only)
+    std::fprintf(stderr, "[KVAF] AICPU_READ_ONLY_CONFIG sgl_size=%u max_wr_bytes=%llu read_repeats=%u staging_bytes=%llu\n",
+                 impl_->sgl_size, static_cast<unsigned long long>(impl_->sgl_size) * impl_->token_bytes,
+                 impl_->read_repeats,
+                 static_cast<unsigned long long>(GatherStagingBytes(impl_->token_bytes, workers,
+                                                                   impl_->window_capacity)));
   impl_->region = region;
   impl_->remote_workspace = {workspace.base, workspace.length, 0, DeviceKind::kCpu};
   impl_->cpu_session = workspace.session_id;
@@ -498,6 +517,7 @@ Status BatchGetTransport::LaunchPrepared(const BatchGetExecRequest& exec,
   args.remote_ack = args.remote_notify + 8U;
   args.remote_command = args.remote_notify + 16U;
   args.worker_count = view.options.workers;
+  args.sgl_size = view.sgl_size;
   args.pull_groups = view.pull_groups;
   args.window_capacity = view.options.window_capacity;
   args.read_wave_wrs = view.options.read_wave_wrs;

@@ -127,5 +127,57 @@ DDR 到 HBM 有效带宽，包含 AICPU 构建和提交 WR、完成等待、图�
 每轮回放重复读取相同的 staging 区域。测试更大的 DDR 工作集时，可提高请求数；超过工作区窗口时，
 还需提高 `--gather-ddr-bytes`。显式指定相同的 `--gather-read-wave-wrs` 可以固定在途 WR 上限。
 
+上述对照沿用 Gather 的 6 个 SGE，每条 WR 最多搬运 `6 × 656 = 3936 B`。测连续大块 READ 时，
+用 `--gather-sgl-size 1` 让每条 WR 对应一个连续 SGE，并用 `--token-bytes` 指定单条 WR 字节数。
+以下是双卡双 FE 的 64 KiB/WR 配置，单次 Get 每卡 48 MiB，每 worker 128 条 WR。
+
+```bash
+bash tests/run_remote_cpu_aicpu_read_perf.sh build-npu \
+  --peer "$K_IP:21110" --devices 6 7 \
+  --peer-ub-device udmac0d1e2,udmac0d1e3 \
+  --requests 768 --token-bytes 65536 --tokens-per-block 1 --gather-sgl-size 1 \
+  --aicpu-workers 6 --jettys-per-worker 1 --gather-read-wave-wrs 128 \
+  --gather-ddr-bytes 1073741824 --graph-calls 32 --seconds 5
+```
+
+测 128 KiB/WR 时可改用 `--token-bytes 131072 --requests 384`，测 512 KiB/WR 可用
+`--token-bytes 524288 --requests 96 --gather-ddr-bytes 3221225472`。两组都保留每卡每次 Get 48 MiB。
+工作区以至少 4096 行分配，也会受 K 端注册页大小影响。512 KiB/WR 的最小工作区略大于每卡 2 GiB。
+从设备日志 `AICPU_READ_ONLY_CONFIG` 确认 `max_wr_bytes`，从 `GET_FE_SELECTION` 和 `GATHER_ROUTE` 确认 FE 路由。
+大块模式复用已有预填协议和设备内核 WR 布局。在 K 端已运行支持预填的服务、A 端已安装配套设备包时，
+更新脚本并重新编译 A 端的 Host 库和 Python 绑定即可。
+
+## 预构建 SGL 的持续 READ
+
+`tests/run_remote_cpu_aicpu_sgl_perf.sh` 使用独立的 `KvafAicpuSglReadExecutionV1` 设备入口。
+默认连续读取 K 端 DDR，每条 READ 的源为一个连续 3936 B SGE，目标为六个 656 B SGE，
+目标行采用随机排列。K 端在建链阶段预填数据。每个 worker 在一次算子开始时构建整个窗口的 WR/SGL，
+随后复用 256 次，每批最多提交 32 条 WR，每批尾部请求 CQE。达到在途上限后收取最早批次的 CQE，
+立即补发下一批。每个目标批次都在上一次完成之后复用，算子返回前收取全部 CQE。
+发送循环复用预分配的批次信息。WR 构建和算子启动耗时分摊到重复读取的总数据量中。
+
+在 A 端更新 Host 库、Python 绑定和设备包后执行，已有支持预填协议的 K 端服务可继续使用。
+在已配置 CANN 的 NPU 环境中，构建命令为 `bash build.sh aicpu-urma --build-dir build-npu`。
+
+```bash
+bash tests/run_remote_cpu_aicpu_sgl_perf.sh build-npu \
+  --peer "$K_IP:21110" --devices 6 7 \
+  --peer-ub-device udmac0d1e2,udmac0d1e3
+```
+
+默认每卡 6 个 worker，每 worker 1 个数据 Jetty，128 条在途 WR，单次算子重复读取
+`12288 × 656 × 256 = 2063597568 B`。`payload_bytes` 和带宽都按完成的重复次数计数。
+测试固定工作集的重复 READ，反映该工作集、内存缓存状态、路由与 SGL 布局下的持续有效吞吐。
+单卡可用 `--devices 6`。输出 `AICPU_SGL_READ_RESULT bandwidth_GBps`，双卡并发看
+`aggregate.json` 的 `concurrent_wall_GBps`。加 `--kernel-profile` 后，设备 CSV 的数据 READ
+字节数同样包含重复次数，`data_span_ns` 覆盖首次数据提交至最后观察到的 CQE。
+
+`--gather-read-wave-wrs` 控制每 worker 的在途上限，可分别测试 32、64、128、256。
+`--aicpu-workers 1 2 4 6` 扫描 worker 数。`--jettys-per-worker` 设置每 worker 的数据队列数。
+`--aicpu-read-repeats` 设置设备内复用次数，范围 2..65536。设为 1 时使用原纯 READ 路径。
+`--gather-sgl-size` 和 `--token-bytes` 控制每条 READ 的目标 SGE 数与每段字节数。
+`--output-access-pattern contiguous` 可对照连续目标。增大请求数可增加实际访问的工作集。
+大工作集需要匹配的 `--gather-ddr-bytes` 和 CPU 大页容量。
+
 完整 Tensor 接口、Graph、输出绑定和生命周期见 [实现与使用](cache_transport_execution_implementation.md)；
 更多压测参数见 [统一 Get 性能测试](batch_get_performance.md)。

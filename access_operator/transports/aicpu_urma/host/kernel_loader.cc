@@ -19,7 +19,8 @@ struct KernelEntry {
 };
 KernelEntry functions[] = {
     {"KvafAicpuUmdkControlSessionsV5"}, {"KvafAicpuBatchPut"},
-    {"KvafAicpuGatherReadExecutionV5"}, {"KvafAicpuCpuPushScatterExecutionV6"}};
+    {"KvafAicpuGatherReadExecutionV5"}, {"KvafAicpuCpuPushScatterExecutionV6"},
+    {"KvafAicpuSglReadExecutionV1"}};
 
 aclrtFuncHandle ResolveFunction(const char* name) {
   for (auto& entry : functions) {

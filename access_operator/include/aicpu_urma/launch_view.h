@@ -66,6 +66,7 @@ struct GatherLaunchView {
   bool profiling{false};
   std::uint32_t pull_groups{};
   std::uint64_t cpu_session{};
+  std::uint32_t sgl_size{kGatherMaxSglSize};
 };
 struct ScatterLaunchView {
   ExecutionViewCommon common;

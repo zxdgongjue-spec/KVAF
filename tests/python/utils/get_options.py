@@ -111,7 +111,7 @@ def add_backend_arguments(parser, *, sweep=False):
     group.add_argument("--max-inflight-total", type=int, default=None,
                        help="unconfirmed READ budget; aiv only (default: 2048; 0 uses SQ/CQ capacity)")
     group.add_argument("--gather-sgl-size", type=int,
-                       help="AIV Gather SGL entries (1..6; runtime default 6)")
+                       help="SGEs per data READ for AIV Gather or AICPU read-only (1..6; default 6)")
     group.add_argument("--trusted-get-inputs", action=argparse.BooleanOptionalAction,
                        help="use the trusted input path for aiv_gather or aiv_scatter (default off)")
     group.add_argument("--gather-ddr-bytes", type=int,
@@ -123,6 +123,8 @@ def add_backend_arguments(parser, *, sweep=False):
                             "miss-count <= 8192 uses 512, otherwise 64")
     group.add_argument("--aicpu-read-only", action="store_true",
                        help="benchmark only data READ from prefilled K DDR (gather_read)")
+    group.add_argument("--aicpu-read-repeats", type=int, default=1,
+                       help="reuse prebuilt SGL READs per kernel (1..65536; >1 requires aicpu-read-only)")
     group.add_argument("--scatter-hbm-bytes", type=int,
                        default=environment_int("KVAF_BATCH_GET_SCATTER_HBM_BYTES", 0),
                        help="Scatter contiguous HBM budget including metadata; 0 keeps the 65536-row layout")
@@ -198,8 +200,9 @@ def resolve_backend(args, parser, *, default_backend="aiv", sweep=False):
             args.max_inflight_total = environment_int("KVAF_BATCH_GET_MAX_INFLIGHT_TOTAL", 2048)
     if args.jettys_per_worker is None:
         args.jettys_per_worker = DEFAULT_GATHER_DATA_JETTYS if args.backend == "gather_read" else 1
-    if args.backend != "aiv_gather" and args.gather_sgl_size is not None:
-        parser.error("--gather-sgl-size requires --backend aiv_gather")
+    if (args.gather_sgl_size is not None and args.backend != "aiv_gather" and
+            not (args.backend == "gather_read" and args.aicpu_read_only)):
+        parser.error("--gather-sgl-size requires --backend aiv_gather or --aicpu-read-only with gather_read")
     if args.backend not in AIV_SEQUENTIAL_BACKENDS and args.trusted_get_inputs is not None:
         parser.error("--trusted-get-inputs and --no-trusted-get-inputs require aiv_gather or aiv_scatter")
     if args.backend != "gather_read" and args.jettys_per_worker != 1:
@@ -241,8 +244,8 @@ def validate_workload(args):
             return "token-bytes must be at most 65535 for AIV Gather/Scatter"
         if len(args.npu_eids) > 1:
             return "AIV Gather/Scatter support at most one NPU EID"
-        if args.gather_sgl_size is not None and not 1 <= args.gather_sgl_size <= 6:
-            return "gather-sgl-size must be in [1, 6]"
+    if args.gather_sgl_size is not None and not 1 <= args.gather_sgl_size <= 6:
+        return "gather-sgl-size must be in [1, 6]"
     if uses_aicpu(args) and args.token_bytes * args.tokens_per_block > 0xFFFFFFFF:
         return "AICPU source block bytes must fit uint32"
     for name, backend in (("gather_ddr_bytes", "gather_read"), ("scatter_hbm_bytes", "cpu_push_scatter")):
@@ -254,6 +257,11 @@ def validate_workload(args):
     wave_wrs = getattr(args, "gather_read_wave_wrs", None)
     if getattr(args, "aicpu_read_only", False) and args.backend != "gather_read":
         return "--aicpu-read-only requires --backend gather_read"
+    repeats = getattr(args, "aicpu_read_repeats", 1)
+    if not 1 <= repeats <= 65536:
+        return "aicpu-read-repeats must be in [1, 65536]"
+    if repeats != 1 and not getattr(args, "aicpu_read_only", False):
+        return "aicpu-read-repeats requires --aicpu-read-only"
     if wave_wrs is not None:
         if not 1 <= wave_wrs <= 4096:
             return "gather-read-wave-wrs must be in [1, 4096]"
@@ -297,7 +305,7 @@ def workload_command(args):
         command += ["--jettys-per-core", str(args.jettys_per_core)]
     if args.backend == "aiv":
         command += ["--max-inflight-total", str(args.max_inflight_total)]
-    if args.backend == "aiv_gather" and args.gather_sgl_size is not None:
+    if args.gather_sgl_size is not None:
         command += ["--gather-sgl-size", str(args.gather_sgl_size)]
     if args.backend in AIV_SEQUENTIAL_BACKENDS:
         command.append("--trusted-get-inputs" if args.trusted_get_inputs else "--no-trusted-get-inputs")
@@ -314,6 +322,7 @@ def workload_command(args):
         command += ["--gather-read-wave-wrs", str(args.gather_read_wave_wrs)]
     if getattr(args, "aicpu_read_only", False):
         command.append("--aicpu-read-only")
+        command += ["--aicpu-read-repeats", str(getattr(args, "aicpu_read_repeats", 1))]
     return command
 
 
@@ -335,12 +344,12 @@ def configure_backend_help(parser, argv=None):
         hidden.add("max_inflight_total")
     if backend not in ("aiv", "aiv_scatter"):
         hidden.add("jettys_per_core")
-    if backend != "aiv_gather":
+    if backend not in ("aiv_gather", "gather_read"):
         hidden.add("gather_sgl_size")
     if backend not in AIV_SEQUENTIAL_BACKENDS:
         hidden.add("trusted_get_inputs")
     if backend != "gather_read":
-        hidden.update(("gather_ddr_bytes", "gather_read_wave_wrs", "aicpu_read_only"))
+        hidden.update(("gather_ddr_bytes", "gather_read_wave_wrs", "aicpu_read_only", "aicpu_read_repeats"))
     if backend != "cpu_push_scatter":
         hidden.add("scatter_hbm_bytes")
     if backend == "ubmem":

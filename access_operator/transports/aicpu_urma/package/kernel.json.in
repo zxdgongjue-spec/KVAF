@@ -1,5 +1,12 @@
 {
 @KVAF_AICPU_CPU_PUSH_ENTRY@
+  "KvafAicpuSglReadExecutionV1": {
+    "opInfo": {
+      "functionName": "KvafAicpuSglReadExecutionV1",
+      "kernelSo": "libkvaf_aicpu_urma.so",
+      "opKernelLib": "AICPUKernel"
+    }
+  },
   "KvafAicpuGatherReadExecutionV5": {
     "opInfo": {
       "functionName": "KvafAicpuGatherReadExecutionV5",
