@@ -19,7 +19,7 @@ class BenchmarkExecution:
     def __init__(self, kvaf, *, transport="urma", executor="aiv",
                  algorithm="direct", put_capacity=128, get_capacity=65536,
                  get_cores=0, get_jettys=0, put_cores=0, put_jettys=0, get_kernel="", put_kernel="",
-                 max_inflight_total=2048, gather_ddr_bytes=0, scatter_hbm_bytes=0,
+                 max_inflight_total=None, gather_ddr_bytes=0, scatter_hbm_bytes=0,
                  gather_read_wave_wrs=None, gather_data_jettys=DEFAULT_GATHER_DATA_JETTYS,
                  gather_sgl_size=None, trusted_get_inputs=False):
         if not 1 <= put_capacity <= 65536:

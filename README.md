@@ -336,8 +336,8 @@ npu_pull_options=None)` 的两个 token 布局参数可同时省略，用于独�
 算法选择通过 `default_put/default_get` 和单次调用的 `execution` 完成。
 `put_resources/get_resources` 是 `(config, ExecutionResources(...))` 列表，提供该实现的
 核数、容量、kernel 路径等预算，不控制 provider 是否可选。默认核数/worker 数为 URMA AIV
-Put 2、Get 本机 2 / 远端 A+K 4、UBMEM AIV Put/Get 16、AICPU Put 1、AICPU Gather/Scatter Get 6。
-URMA AIV Get 每核 Jetty 数默认为本机 2、远端 A+K 1，Put 每核默认 2 个。两种 Get 场景每卡均为 4 个 Jetty，`max_inflight_total=2048`。未使用算法不会要求预算或 kernel 有效。
+Put 2、Direct Get 本机 3 / 远端 A+K 4、UBMEM AIV Put/Get 16、AICPU Put 1、AICPU Gather/Scatter Get 6。
+URMA AIV Direct Get 默认每核 1 个 Jetty，每卡在途 READ 上限（`max_inflight_total`）为本机 1280、远端 A+K 2432。URMA AIV Put 默认每核 2 个 Jetty。未使用算法不会要求预算或 kernel 有效。
 
 | 资源项 | AIV URMA / UBmem | AICPU Gather/Scatter / Put |
 | --- | --- | --- |
@@ -441,9 +441,9 @@ tests/run_remote_cpu_batch_get_perf.sh "$PWD/build-npu" \
 
 ### URMA BatchGet 总在途请求预算
 
-URMA AIV Get 的 `ExecutionResources(max_inflight_total=2048)` 限制单次 BatchGet 所有
+URMA AIV Direct Get 的 `ExecutionResources.max_inflight_total` 限制单次 BatchGet 所有
 AIV 核合计的未确认 READ 数。小请求保留整批路径；大请求每核使用两个交叠组，
-完成最老组后补发。设为 0 可对照原实现。性能脚本接受 `--max-inflight-total`，
+完成最老组后补发。显式设为 0 时按 SQ/CQ 容量控制。性能脚本接受 `--max-inflight-total`，
 或环境变量 `KVAF_BATCH_GET_MAX_INFLIGHT_TOTAL`。修改预算需要重新 capture。
 Host、Python binding 和 Kernel 必须一起重编。详见
 [设计、统计和验证步骤](docs/batch_get_inflight_control.md)。

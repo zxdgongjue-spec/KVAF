@@ -169,6 +169,11 @@ struct Fixture {
 };
 
 int main() {
+  for (const auto shape : {std::array<int32_t, 2>{3, 1280}, {4, 2432}}) {
+    const auto cores = shape[0], budget = shape[1];
+    Fixture f(budget + 1, cores, 1, budget);
+    for (auto n : {budget - 1, budget, budget + 1}) f.Run(n);
+  }
   for (const auto shape : {std::array<uint32_t, 3>{1, 1, 0}, {2, 2, 0}, {3, 3, 0},
                             {2, 2, 2048}, {3, 3, 2049}}) {
     Fixture f(200000, shape[0], shape[1], shape[2]);

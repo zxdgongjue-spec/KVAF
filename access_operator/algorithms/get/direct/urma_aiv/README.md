@@ -93,9 +93,10 @@ Each AIV consumes its assigned slice of the compact `[0, miss_count)` prefix.
 The scheduler assigns posts of up to 128 WQEs to one to sixty-four Jettys in
 round-robin order. Each Jetty has independent persistent SQ/CQ indices.
 
-Runtime defaults to a total `batch_get_max_inflight_total` of 2048 READs across
-all AIV cores. Small batches retain the whole-slice path. Larger batches split
-that budget across cores and keep at most two groups pending per core. Every
+Runtime defaults to 3 AIV cores on local links and 4 on remote links, with one
+Jetty per core. The total READ budget across all cores is 1280 locally or 2432
+remotely. Small batches retain the whole-slice path. Larger batches split that
+budget across cores and keep at most two groups pending per core. Every
 group signals its last READ on each participating Jetty; all those CQEs must
 succeed before reusing the group's credit. Jetty rotation continues across
 groups. Zero selects automatic SQ/CQ capacity windows: slices that fit are posted

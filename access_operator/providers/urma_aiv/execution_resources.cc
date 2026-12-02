@@ -129,6 +129,7 @@ struct AivExecutionResources::State {
   State(AccessOperatorConfig value, const AivExecutionResources* owner)
       : config(std::move(value)), default_invocation(owner), active(&default_invocation) {
     const auto defaults = DefaultUrmaAivParallelism(config.enable_get, config.peer_local);
+    max_inflight_total = config.batch_get_max_inflight_total.value_or(defaults.max_inflight_total);
     if (!config.npu_core_count) config.npu_core_count = defaults.cores;
     if (!config.jettys_per_core) {
       config.jettys_per_core = defaults.jettys_per_core;
@@ -138,6 +139,7 @@ struct AivExecutionResources::State {
   }
   ExecutionViewState views;
   AccessOperatorConfig config;
+  std::uint32_t max_inflight_total;
   RemoteRegionDesc remote_region;
   AivGetSession get;
   AivPutSession put;
@@ -158,7 +160,7 @@ UrmaAivGetView AivExecutionResources::GetView() {
   auto workspace = state_->get.workspace;
   if (call.graph_report.device) workspace.status = call.graph_report.device;
   return {state_->views.View(ExecutionDirection::Get),
-          {c.npu_core_count, c.jettys_per_core, c.batch_get_max_inflight_total},
+          {c.npu_core_count, c.jettys_per_core, state_->max_inflight_total},
           workspace,
           call.graph_buffer ? call.graph_buffer : call.pending_buffer,
           call.graph_buffer ? call.graph_entity : call.get_entity};
@@ -166,7 +168,7 @@ UrmaAivGetView AivExecutionResources::GetView() {
 UrmaAivPutView AivExecutionResources::PutView() {
   const auto& c = state_->config;
   return {state_->views.View(ExecutionDirection::Put),
-          {c.npu_core_count, c.jettys_per_core, c.batch_get_max_inflight_total}
+          {c.npu_core_count, c.jettys_per_core, state_->max_inflight_total}
 #if defined(KVAF_ENABLE_AIV_BATCH_PUT)
           , state_->put.transport != nullptr, state_->put.workspace, state_->active->pending_put_buffer
 #endif
@@ -432,8 +434,8 @@ Status AivExecutionResources::Initialize(const RemoteRegionDesc& remote_region) 
       state_->config.npu_core_count > KVAF_AIV_BATCH_GET_MAX_AIV_CORES ||
       state_->config.jettys_per_core == 0 ||
       state_->config.jettys_per_core > KVAF_AIV_BATCH_GET_MAX_JETTYS_PER_CORE ||
-      (state_->config.enable_get && state_->config.batch_get_max_inflight_total != 0U &&
-       state_->config.batch_get_max_inflight_total < 2U * state_->config.npu_core_count)) {
+      (state_->config.enable_get && state_->max_inflight_total != 0U &&
+       state_->max_inflight_total < 2U * state_->config.npu_core_count)) {
     return InvalidArgument("invalid AccessOperator initialization config");
   }
   if (state_->config.peer_link == nullptr) {

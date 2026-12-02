@@ -12,19 +12,20 @@
 namespace kvaf::detail {
 
 ExecutionResources ResolveExecutionResources(Transport transport, Executor executor, bool get, bool peer_local,
-                                             const ExecutionResources* configured) {
+                                             const ExecutionResources* configured, GetAlgorithm algorithm) {
   ExecutionResources resources;
   resources.jettys = 2U;
+  resources.max_inflight_total = 2048U;
   if (transport == Transport::Ubmem) {
     resources.cores = 16U;
   } else if (executor == Executor::Aicpu) {
     resources.cores = get ? 6U : 1U;
   } else {
-    const auto defaults = DefaultUrmaAivParallelism(get, peer_local);
+    const auto defaults = DefaultUrmaAivParallelism(get, peer_local, algorithm);
     resources.cores = defaults.cores;
     resources.jettys = defaults.jettys_per_core;
+    resources.max_inflight_total = defaults.max_inflight_total;
   }
-  resources.max_inflight_total = 2048U;
   if (executor == Executor::Aiv)
     resources.kernel_path = get ? kDefaultBatchGetKernelPath : kDefaultBatchPutKernelPath;
   if (configured) {

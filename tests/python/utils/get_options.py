@@ -100,16 +100,16 @@ def add_backend_arguments(parser, *, sweep=False):
         count_options["nargs"] = "+"
     group.add_argument("--aiv-cores", **count_options,
                        help="AIV cores per device (Direct 1..48, Gather/Scatter 0..8; "
-                            "defaults: local URMA 2, remote URMA 4, ubmem 16)")
+                            "local/remote defaults: URMA Direct 3/4, URMA Gather/Scatter 2/4; ubmem 16)")
     group.add_argument("--aicpu-workers", **count_options,
                        help="AICPU workers per device (default: 6); Gather 1..8, Scatter up to device AICPU core count")
     # Preserve old commands while keeping distinct hardware concepts in help.
     group.add_argument("--workers", dest="compat_workers", **count_options, help=argparse.SUPPRESS)
     group.add_argument("--jettys-per-core", type=int, default=None,
-                       help="Jettys per AIV core: aiv (1..64; local 2, remote 1) or "
+                       help="Jettys per AIV core: aiv (1..64; default 1) or "
                             "aiv_scatter (1..32 total across cores; default shared pool)")
     group.add_argument("--max-inflight-total", type=int, default=None,
-                       help="unconfirmed READ budget; aiv only (default: 2048; 0 uses SQ/CQ capacity)")
+                       help="unconfirmed READ budget; aiv only (local 1280, remote 2432; 0 uses SQ/CQ capacity)")
     group.add_argument("--gather-sgl-size", type=int,
                        help="AIV Gather SGL entries (1..6; runtime default 6)")
     group.add_argument("--trusted-get-inputs", action=argparse.BooleanOptionalAction,
@@ -193,7 +193,7 @@ def resolve_backend(args, parser, *, default_backend="aiv", sweep=False):
         if args.jettys_per_core is None:
             args.jettys_per_core = environment_int("KVAF_BATCH_GET_PERF_JETTYS_PER_CORE", None)
         if args.max_inflight_total is None:
-            args.max_inflight_total = environment_int("KVAF_BATCH_GET_MAX_INFLIGHT_TOTAL", 2048)
+            args.max_inflight_total = environment_int("KVAF_BATCH_GET_MAX_INFLIGHT_TOTAL", None)
     if args.jettys_per_worker is None:
         args.jettys_per_worker = DEFAULT_GATHER_DATA_JETTYS if args.backend == "gather_read" else 1
     if args.backend != "aiv_gather" and args.gather_sgl_size is not None:
@@ -267,7 +267,7 @@ def validate_workload(args):
         if (args.parallelism is not None and args.jettys_per_core is not None
                 and len(args.npu_eids) > args.parallelism * args.jettys_per_core):
             return "npu-eids count must not exceed aiv-cores * jettys-per-core"
-        if not 0 <= args.max_inflight_total <= 0xFFFFFFFF:
+        if args.max_inflight_total is not None and not 0 <= args.max_inflight_total <= 0xFFFFFFFF:
             return "max-inflight-total must fit uint32"
         if args.parallelism is not None and args.max_inflight_total and args.max_inflight_total < 2 * args.parallelism:
             return "max-inflight-total must be zero or at least twice aiv-cores"
@@ -291,7 +291,7 @@ def workload_command(args):
     command.append("--sort-input-indices" if args.sort_input_indices else "--no-sort-input-indices")
     if args.backend in ("aiv", "aiv_scatter") and args.jettys_per_core is not None:
         command += ["--jettys-per-core", str(args.jettys_per_core)]
-    if args.backend == "aiv":
+    if args.backend == "aiv" and args.max_inflight_total is not None:
         command += ["--max-inflight-total", str(args.max_inflight_total)]
     if args.backend == "aiv_gather" and args.gather_sgl_size is not None:
         command += ["--gather-sgl-size", str(args.gather_sgl_size)]

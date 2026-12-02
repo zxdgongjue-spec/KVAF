@@ -174,7 +174,7 @@ struct NpuRuntime::Impl {
   ExecutionResources Resources(Transport transport, Executor executor, GetAlgorithm algorithm,
                                bool get) const {
     const auto* selected = ConfiguredResources(transport, executor, algorithm, get);
-    auto budget = detail::ResolveExecutionResources(transport, executor, get, peer_candidates.local, selected);
+    auto budget = detail::ResolveExecutionResources(transport, executor, get, peer_candidates.local, selected, algorithm);
     if (get && transport == Transport::Urma && executor == Executor::Aiv && algorithm != GetAlgorithm::Direct) {
       const bool scatter = algorithm == GetAlgorithm::Scatter;
       if (!selected || selected->kernel_path.empty())
@@ -378,7 +378,7 @@ struct NpuRuntime::Impl {
       c.npu_core_count = budget.cores;
       c.jettys_per_core = budget.jettys;
       c.batch_put_jettys_per_core = std::min(budget.jettys, 2U);
-      c.batch_get_max_inflight_total = *budget.max_inflight_total;
+      c.batch_get_max_inflight_total = budget.max_inflight_total;
       if (get)
         c.batch_get_kernel_object_path = budget.kernel_path;
       else

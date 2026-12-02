@@ -1,6 +1,6 @@
 # BatchGet 总在途请求控制
 
-`batch_get_max_inflight_total` 默认 2048，控制一次 BatchGet 调用中所有 AIV 核
+URMA AIV Direct Get 的 `max_inflight_total` 默认本机 1280、远端 A+K 2432，控制一次 BatchGet 调用中所有 AIV 核
 合计的“已提交、尚未确认完成”的 READ 数。它是保守的软件上限，不是硬件实时
 在途计数。多个独立 Runtime 的预算会叠加；同一个 Runtime 的共享队列仍须由调用方
 串行使用。普通 URMA AIV Direct Get 设为 0 时，使用 SQ/CQ 容量窗口，不额外施加
@@ -14,7 +14,7 @@
   `floor(Wc / 2)`、`ceil(Wc / 2)`，两个槽位交替复用。非零预算必须至少为 `2*C`。
 - 零预算大请求：每条 SQ 每组容量取 `floor((sq_depth - 1) / (2 * 128)) * 128`，
   使用最小队列容量乘以每核 Jetty 数作为组大小。当前深度 32768 时，每 Jetty 每组
-  16256 条；默认 2 核、每核 2 Jetty，进入容量分组后的两组全局保守窗口为 130048 条。
+  16256 条。按默认核数和每核 1 个 Jetty 计算，两组的全局保守窗口在本机为 `2 × 3 × 16256 = 97536` 条，在远端 A+K 为 `2 × 4 × 16256 = 130048` 条。
   每次仍按实际轮转分配核对 SQ 和 CQ 额度，空间不足先回收最老组再重试。
   CQ 只能容纳一组时自动串行提交/回收；不会因整个批次超过 SQ 容量而直接拒绝。
 - 先提交两组，确认最老组在所有参与 Jetty 上完成后再补一组；各核独立推进，
@@ -35,17 +35,17 @@
 ## 配置与 ABI
 
 ```python
+direct = kvaf.GetExecutionConfig("urma", "aiv", "direct")
 runtime = kvaf.NpuRuntime(
-    kernel_path,
     batch_get_token_bytes=656,
     batch_get_tokens_per_block=128,
-    npu_core_count=4,
-    jettys_per_core=4,
-    batch_get_max_inflight_total=2048,  # 0: SQ/CQ capacity windows
+    default_get=direct,
+    get_resources=[(direct, kvaf.ExecutionResources(max_inflight_total=0))],
 )
 ```
 
-C++ 使用 `NpuRuntimeOptions` / `AccessOperatorConfig` 的同名字段。底层直接
+此例显式启用 SQ/CQ 容量窗口。省略 `max_inflight_total` 即按连接位置选择默认预算。
+C++ 通过 `ExecutionResources::max_inflight_total` 或 `AccessOperatorConfig::batch_get_max_inflight_total` 配置。底层直接
 构造 `KvafExecuteBatchGetKernelArgs` 的调用方须显式填写该字段，零初始化表示容量窗口。
 Kernel 参数仍为 112 字节，新增字段占用原尾部 padding；profile/queue 大小也保持
 不变，但字段语义已更新。当前 Kernel 符号为 `KvafExecuteBatchGetAivKernelV3`，在
@@ -60,7 +60,7 @@ AIV Direct Get（URMA/UBMEM）移除 65536 条 provider 总量限制，`request_
 循环使用由字节预算决定的工作区，见 [AICPU 窗口](aicpu_get_windows.md)。Put 容量限制保持原样。
 
 性能入口接受 `--max-inflight-total`，环境变量为
-`KVAF_BATCH_GET_MAX_INFLIGHT_TOTAL`，默认 2048。通过统一性能入口扫描该参数。比较预算时固定核数、Jetty 数、请求分布、token 大小和 EID/UB 设备。
+`KVAF_BATCH_GET_MAX_INFLIGHT_TOTAL`。两者均省略时，Runtime 按已连接的 CPU service 选择本机或远端默认值。通过统一性能入口扫描该参数。比较预算时固定核数、Jetty 数、请求分布、token 大小和 EID/UB 设备。
 
 ```bash
 tests/run_remote_cpu_batch_get_perf.sh "$PWD/build-npu" \
