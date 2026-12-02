@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prebuilt one-to-six SGL READ stream, with bounded in-flight batches.
+# Prebuilt one-to-six SGL READs using Gather's wave-tail completion policy.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,7 +13,7 @@ fi
 build_dir="$1"
 shift
 exec bash "$root/run_remote_cpu_aicpu_read_perf.sh" "$build_dir" \
-  --requests 12288 --token-bytes 656 --gather-sgl-size 6 \
-  --output-access-pattern random --aicpu-workers 6 --jettys-per-worker 1 \
-  --gather-read-wave-wrs 128 --aicpu-read-repeats 256 \
+  --requests 8192 --table-capacity 16384 --token-bytes 656 --gather-sgl-size 6 \
+  --source-access-pattern random --output-access-pattern contiguous \
+  --aicpu-workers 6 --jettys-per-worker 1 --aicpu-read-repeats 256 \
   --graph-calls 1 --seconds 5 "$@"

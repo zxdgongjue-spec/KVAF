@@ -150,11 +150,12 @@ bash tests/run_remote_cpu_aicpu_read_perf.sh build-npu \
 ## 预构建 SGL 的持续 READ
 
 `tests/run_remote_cpu_aicpu_sgl_perf.sh` 使用独立的 `KvafAicpuSglReadExecutionV1` 设备入口。
-默认连续读取 K 端 DDR，每条 READ 的源为一个连续 3936 B SGE，目标为六个 656 B SGE，
-目标行采用随机排列。K 端在建链阶段预填数据。每个 worker 在一次算子开始时构建整个窗口的 WR/SGL，
-随后复用 256 次，每批最多提交 32 条 WR，每批尾部请求 CQE。达到在途上限后收取最早批次的 CQE，
-立即补发下一批。每个目标批次都在上一次完成之后复用，算子返回前收取全部 CQE。
-发送循环复用预分配的批次信息。WR 构建和算子启动耗时分摊到重复读取的总数据量中。
+默认连续读取 K 端 DDR，每条满载 READ 的源为一个连续 3936 B SGE，目标为六个 656 B SGE，
+目标行连续。K 端在建链阶段预填数据。每个 worker 在一次算子开始时构建整个窗口的 WR/SGL，
+随后复用 256 次，每批最多提交 32 条 WR。提交、Jetty 轮转和完成策略与 Gather 对齐，
+只在 wave 内各 Jetty 的最后一批设置强序和 CQE，其他批次使用 relaxed placement。
+收取该 wave 全部尾部 CQE 后，再提交下一个 wave。算子返回前收取全部 CQE，
+每个目标批次都在上一次完成之后复用。WR 构建和算子启动耗时分摊到重复读取的总数据量中。
 
 在 A 端更新 Host 库、Python 绑定和设备包后执行，已有支持预填协议的 K 端服务可继续使用。
 在已配置 CANN 的 NPU 环境中，构建命令为 `bash build.sh aicpu-urma --build-dir build-npu`。
@@ -165,18 +166,21 @@ bash tests/run_remote_cpu_aicpu_sgl_perf.sh build-npu \
   --peer-ub-device udmac0d1e2,udmac0d1e3
 ```
 
-默认每卡 6 个 worker，每 worker 1 个数据 Jetty，128 条在途 WR，单次算子重复读取
-`12288 × 656 × 256 = 2063597568 B`。`payload_bytes` 和带宽都按完成的重复次数计数。
+默认每卡 6 个 worker，每 worker 1 个数据 Jetty，8192 个 token，16384 个表项。
+wave 上限使用 Gather 的自动策略，miss-count 不超过 8192 时为每 worker 512 条 WR，
+更大请求为 64 条。实际在途数受该 worker 的剩余 WR 数约束。
+单次算子重复读取 `8192 × 656 × 256 = 1375731712 B`。
+`payload_bytes` 和带宽都按完成的重复次数计数。
 测试固定工作集的重复 READ，反映该工作集、内存缓存状态、路由与 SGL 布局下的持续有效吞吐。
 单卡可用 `--devices 6`。输出 `AICPU_SGL_READ_RESULT bandwidth_GBps`，双卡并发看
 `aggregate.json` 的 `concurrent_wall_GBps`。加 `--kernel-profile` 后，设备 CSV 的数据 READ
 字节数同样包含重复次数，`data_span_ns` 覆盖首次数据提交至最后观察到的 CQE。
 
-`--gather-read-wave-wrs` 控制每 worker 的在途上限，可分别测试 32、64、128、256。
+`--gather-read-wave-wrs` 可显式覆盖每 worker 的 wave 上限，例如 32、64、128、256、512。
 `--aicpu-workers 1 2 4 6` 扫描 worker 数。`--jettys-per-worker` 设置每 worker 的数据队列数。
 `--aicpu-read-repeats` 设置设备内复用次数，范围 2..65536。设为 1 时使用原纯 READ 路径。
 `--gather-sgl-size` 和 `--token-bytes` 控制每条 READ 的目标 SGE 数与每段字节数。
-`--output-access-pattern contiguous` 可对照连续目标。增大请求数可增加实际访问的工作集。
+`--output-access-pattern random` 可对照打散目标。增大请求数可增加实际访问的工作集。
 大工作集需要匹配的 `--gather-ddr-bytes` 和 CPU 大页容量。
 
 完整 Tensor 接口、Graph、输出绑定和生命周期见 [实现与使用](cache_transport_execution_implementation.md)；

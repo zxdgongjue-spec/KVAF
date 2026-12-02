@@ -258,11 +258,11 @@ int main() {
     f.args.gather.pull_groups = kGatherSglStream;
     f.args.gather.read_wave_wrs = 128;
     f.control.read_repeats = 5;
-    if (fail_post) f.fail_post_at = 3;
+    if (fail_post) f.fail_post_at = 4;
     else f.fail_cqe_at = 1;
     f.Run(1153, false);
     CHECK(f.control.failed && f.reports[0].result);
-    CHECK(f.session->state.data_queues[0].poisoned && f.session->state.data_queues[1].poisoned);
+    CHECK(f.session->state.data_queues[0].poisoned);
     CHECK(f.post_calls <= 4 && f.control_messages == 0);
   }
   for (uint32_t jettys : {1U, 2U, 4U}) {
@@ -270,7 +270,7 @@ int main() {
     f.args.gather.pull_groups = kGatherSglStream | kGatherTransferProfile;
     f.control.read_repeats = 5;
     std::memset(f.remote.data(), kAicpuReadOnlyFill, GatherStagingBytes(f.token, f.workers, f.window));
-    for (uint32_t wave : {1U, 31U, 32U, 64U, 128U}) {
+    for (uint32_t wave : {1U, 31U, 32U, 64U, 96U, 128U, 512U}) {
       f.args.gather.read_wave_wrs = wave;
       for (int32_t count : {1, 1153, 0}) {
         f.Run(count);
@@ -280,6 +280,15 @@ int main() {
           CHECK(f.profiles[w].read_wqes == uint64_t((rows + 5) / 6) * 5);
           CHECK(f.profiles[w].bytes == uint64_t(rows) * 656 * 5);
           CHECK(f.profiles[w].ready_queries == 0);
+          uint64_t completions = 0;
+          const auto wrs = (rows + 5U) / 6U;
+          for (uint32_t first = 0; first < wrs;) {
+            const auto count = std::min(wave, wrs - first);
+            completions += std::min(jettys, 1U + (count - 1U) / 32U);
+            first += count;
+          }
+          CHECK(f.cq_waits[w] == completions * 5);
+          CHECK(f.peak_wrs[w] == std::min(wrs, wave));
         }
       }
     }
@@ -297,6 +306,28 @@ int main() {
               f.profiles[w].bytes == f.profiles[w].spans * f.token);
         CHECK(bool(GatherTransferProgress(f.reports[w], f.profiles[w])) == (f.profiles[w].spans > 0));
       }
+    }
+  }
+  for (uint32_t jettys : {1U, 2U, 4U}) {
+    Fixture f(8192, 6, 65536, 656, jettys);
+    f.args.gather.pull_groups = kGatherSglStream | kGatherTransferProfile;
+    f.control.read_repeats = 3;
+    std::memset(f.remote.data(), kAicpuReadOnlyFill, GatherStagingBytes(f.token, f.workers, f.window));
+    for (uint32_t wave : {64U, 128U, 512U}) {
+      f.args.gather.read_wave_wrs = wave;
+      f.Run(8192);
+      uint64_t checkpoints = 0;
+      for (uint32_t first = 0; first < 228U;) {
+        const auto count = std::min(wave, 228U - first);
+        checkpoints += std::min(jettys, 1U + (count - 1U) / 32U);
+        first += count;
+      }
+      for (uint32_t w = 0; w < f.workers; ++w) {
+        CHECK(f.cq_waits[w] == checkpoints * 3);
+        CHECK(f.profiles[w].post_calls == 8U * 3);
+        CHECK(f.profiles[w].read_wqes == 228U * 3);
+      }
+      CHECK(f.control_messages == 0);
     }
   }
   {
