@@ -107,6 +107,36 @@ Get 的状态回传随请求入队，Put 的 Key 回收、Host 状态校验及�
 终端输出 `AICPU_GATHER_RANGES_PERF_RESULT`，可通过 `--output-csv` 保存汇总。
 每个 worker 仍按请求数量切分，`worker_payload_bytes` 可用于判断负载倾斜或空闲。
 
+### Direct GET 单卡和 8 卡带宽
+
+加载 CANN 环境、构建 NPU 包并启动本机 URMA CPU 服务后，从 KVAF 根目录运行：
+
+```bash
+python3 tests/python/aicpu_direct_multicard_perf.py ./build-npu
+python3 tests/python/aicpu_direct_multicard_perf.py ./build-npu --profile
+```
+
+默认测试卡 0 独跑和卡 0–7 并发，使用 `manage_services.sh` 的端口
+`34555–34562`，每个 device ID 对应 `34555 + device ID`。用
+`--devices 0 1 2 3 4 5 6 7 --single-device 0 --peers HOST:PORT ...` 可覆盖卡和
+服务地址。`--peers` 接受一个共享地址或按 `--devices` 顺序给出每卡地址。
+默认分别测 646144、124059648、248119296、682328064 字节。可用
+`--tensor-bytes 124059648 --seconds 10` 只测一个大小，`--dry-run` 可预览配置。
+
+每次 GET 读一个 tensor，按默认 4 MiB 划分 DDR key，每个完整 range 提交一条 READ，
+尾段使用真实长度。单卡和并发使用同一 payload、worker 数和每卡服务映射。
+压测在预热和读回校验后让各卡同步起跑。窗口内重复读取预先写入的同一个 tensor，
+复用访问表和 HBM 输出。每笔等待相应 GET 事件并校验状态；Put、表构建、输出比对、
+MindSpeed landing copy 和训练计算都在这个算子带宽测试的计时范围之外。
+
+`comparison.csv` 给出参考卡独跑和并发带宽、并发总吞吐及窗口重叠率。
+`devices.csv` 给出每卡 Host 提交／GET 完成延迟和有效带宽，原始日志保留在各阶段目录。
+用默认运行作为带宽基线，另跑 `--profile` 看设备 kernel 带宽及分段 p50/p99。
+分段计时取每次 GET 中 `read_ns` 最长的 worker，分别列出读准备、WR 构造、post、
+CQ 等待时间。READ WQE 和 post 次数则在本次 GET 的所有 worker 上求和。
+Host 完成时间与设备计时有重叠；WR 构造、post 与 CQ 等待之和也只解释最慢 worker
+的读阶段，不代表所有 worker 的总耗时。
+
 ### 训练激活卸载带宽基线
 
 AICPU GatherRead 支持把 Put 拆成三个调用。`prepare_put(keys, input_offsets, lengths)`

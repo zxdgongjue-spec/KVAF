@@ -45,16 +45,7 @@ def run_worker(kvaf, torch, args, make_plan, submit, check_output):
             graph.replay(stream)
             graph.synchronize(stream)
 
-        print(f"MULTICARD_READY device={device}", flush=True)
-        (control / f"ready_{device}").touch()
-        while not (control / "start.json").exists():
-            if (control / "abort").exists():
-                raise RuntimeError("multi-card run aborted before start")
-            time.sleep(0.02)
-        window = json.loads((control / "start.json").read_text())
-        remaining = window["start"] - time.monotonic()
-        if remaining > 0:
-            time.sleep(remaining)
+        window = await_window(control, device)
         begin = time.monotonic()
         replays = 0
         while time.monotonic() < window["stop"]:
@@ -88,6 +79,21 @@ def run_worker(kvaf, torch, args, make_plan, submit, check_output):
         graph.reset()
 
 
+def await_window(control, device):
+    print(f"MULTICARD_READY device={device}", flush=True)
+    (control / f"ready_{device}").touch()
+    start_file = control / "start.json"
+    while not start_file.exists():
+        if (control / "abort").exists():
+            raise RuntimeError("multi-card run aborted before start")
+        time.sleep(0.02)
+    window = json.loads(start_file.read_text())
+    remaining = window["start"] - time.monotonic()
+    if remaining > 0:
+        time.sleep(remaining)
+    return window
+
+
 def worker_error(device, process, log_path, phase):
     tail = "\n".join(log_path.read_text(errors="replace").splitlines()[-60:])
     return RuntimeError(
@@ -96,11 +102,36 @@ def worker_error(device, process, log_path, phase):
 
 
 def run_group(args, devices, directory):
-    directory.mkdir()
     runner = Path(os.environ.get(
         "KVAF_BATCH_GET_PERF_RUNNER",
         str(Path(__file__).resolve().parents[1] / "run_remote_cpu_batch_get_perf.sh"),
     )).resolve()
+    def worker_command(device):
+        env = dict(os.environ, DEVICE_ID=str(device),
+                   KVAF_CPU_SERVICE_ADDR=args.peer, PYTHONUNBUFFERED="1")
+        env["KVAF_REMOTE_CPU_PERF_TIMEOUT"] = str(math.ceil(args.ready_timeout + args.seconds + 60))
+        command = [
+            str(runner), str(args.build_dir),
+            "--transport", args.transport,
+            "--request-length", str(args.requests), "--miss-count", str(args.requests),
+            "--table-capacity", str(args.table_capacity),
+            "--token-bytes", str(args.token_bytes), "--tokens-per-block", str(args.tokens_per_block),
+            "--aiv-cores", str(args.aiv_cores), "--jettys-per-core", str(args.jettys_per_core),
+            "--max-inflight-total", str(args.max_inflight_total),
+            "--warmup", str(args.warmup), "--seed", str(args.seed),
+            "--source-access-pattern", "random", "--output-access-pattern", "contiguous",
+            "--no-sort-input-indices", "--no-kernel-profile",
+            "--contention-control-dir", str(directory),
+            "--contention-result", str(directory / f"device_{device}.json"),
+            "--contention-graph-calls", str(args.graph_calls),
+        ]
+        return command, env
+
+    return run_window(args, devices, directory, worker_command)
+
+
+def run_window(args, devices, directory, worker_command):
+    directory.mkdir()
     children = []
     logs = []
     try:
@@ -108,24 +139,7 @@ def run_group(args, devices, directory):
             log_path = directory / f"device_{device}.log"
             log = log_path.open("w")
             logs.append(log)
-            env = dict(os.environ, DEVICE_ID=str(device),
-                       KVAF_CPU_SERVICE_ADDR=args.peer, PYTHONUNBUFFERED="1")
-            env["KVAF_REMOTE_CPU_PERF_TIMEOUT"] = str(math.ceil(args.ready_timeout + args.seconds + 60))
-            command = [
-                str(runner), str(args.build_dir),
-                "--transport", args.transport,
-                "--request-length", str(args.requests), "--miss-count", str(args.requests),
-                "--table-capacity", str(args.table_capacity),
-                "--token-bytes", str(args.token_bytes), "--tokens-per-block", str(args.tokens_per_block),
-                "--aiv-cores", str(args.aiv_cores), "--jettys-per-core", str(args.jettys_per_core),
-                "--max-inflight-total", str(args.max_inflight_total),
-                "--warmup", str(args.warmup), "--seed", str(args.seed),
-                "--source-access-pattern", "random", "--output-access-pattern", "contiguous",
-                "--no-sort-input-indices", "--no-kernel-profile",
-                "--contention-control-dir", str(directory),
-                "--contention-result", str(directory / f"device_{device}.json"),
-                "--contention-graph-calls", str(args.graph_calls),
-            ]
+            command, env = worker_command(device)
             process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT,
                                        start_new_session=True)
             children.append((device, process, log_path))

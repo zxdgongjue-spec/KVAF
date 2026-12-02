@@ -121,22 +121,32 @@ struct BatchGetTransport::Impl {
   void ReportRangeProfile(std::uint64_t get_id) const {
     const auto* profiles = static_cast<const BatchGetWorkerProfile*>(profile_host);
     auto first = std::numeric_limits<std::uint64_t>::max();
-    std::uint64_t last = 0, read_max = 0, bytes = 0;
+    std::uint64_t last = 0, bytes = 0, read_wqes = 0, post_calls = 0;
+    unsigned slow_worker = 0;
     for (unsigned worker = 0; worker < session.config().workers; ++worker) {
       const auto& profile = profiles[worker];
       if (!profile.enter_ns || profile.exit_ns < profile.enter_ns) return;
       first = std::min(first, profile.enter_ns);
       last = std::max(last, profile.exit_ns);
-      read_max = std::max(read_max, profile.read_ns);
+      if (profile.read_ns > profiles[slow_worker].read_ns) slow_worker = worker;
       bytes += profile.bytes;
+      read_wqes += profile.read_wqes;
+      post_calls += profile.post_calls;
     }
+    const auto& slow = profiles[slow_worker];
     const char* rank = std::getenv("RANK");
     std::fprintf(stderr,
                  "[dynamic-io-debug1] rank=%s stage=kvaf.batch_get_ranges_profile edge=profile "
                  "transport=urma get_id=%llu payload_bytes=%llu device_kernel_us=%.3f "
-                 "device_read_worker_max_us=%.3f\n",
+                 "device_read_worker_max_us=%.3f read_worker=%u "
+                 "device_read_setup_us=%.3f device_wr_build_us=%.3f "
+                 "device_ready_wait_us=%.3f device_post_us=%.3f device_cq_wait_us=%.3f "
+                 "read_wqes=%llu post_calls=%llu\n",
                  rank ? rank : "0", static_cast<unsigned long long>(get_id),
-                 static_cast<unsigned long long>(bytes), (last - first) / 1000.0, read_max / 1000.0);
+                 static_cast<unsigned long long>(bytes), (last - first) / 1000.0, slow.read_ns / 1000.0,
+                 slow_worker, slow.read_setup_ns / 1000.0, slow.wr_build_ns / 1000.0,
+                 slow.ready_wait_ns / 1000.0, slow.post_ns / 1000.0, slow.cq_wait_ns / 1000.0,
+                 static_cast<unsigned long long>(read_wqes), static_cast<unsigned long long>(post_calls));
   }
   Status ValidateStatus() {
     const auto* statuses = static_cast<const GatherReadStatus*>(status_host);
