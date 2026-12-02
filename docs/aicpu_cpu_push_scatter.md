@@ -102,7 +102,7 @@ CPU 端启动同一个服务：
 
 CPU Push 由所属服务线程提交，AICPU worker 数由客户端资源项 `cores` 或
 `--aicpu-workers` 控制。执行后续 Gather 对照时，可按负载设置 `--gather-threads` 和
-`--gather-mode`。这两个参数以及 `--gather-affinity` 不参与此处的 SGL Push 调度。
+`--gather-mode`。这两个参数不参与此处的 SGL Push 调度。
 示例设备号和本机服务地址按部署调整；跨主机时替换为 CPU 服务的可达地址。
 首次准备 Scatter 时的日志应包含：
 

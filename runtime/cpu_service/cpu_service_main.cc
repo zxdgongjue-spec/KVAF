@@ -12,14 +12,15 @@ namespace {
 void PrintUsage(const char* program) {
   std::fprintf(stderr,
                "Usage: %s [--listen ADDRESS] [--port PORT] [--ub-device NAME] [--eid-index N] "
-               "[--gather-threads N] [--gather-mode adaptive|active|passive] [--gather-affinity on|off] "
-               "[--memory-page-mode default|thp|hugetlb-<size>] [--hal-library PATH]\n"
+               "[--gather-threads N] [--gather-mode adaptive|active|passive] "
+               "[--memory-page-mode default|thp|hugetlb-<size>] [--align-capacity on|off] [--hal-library PATH]\n"
                "Default listener is 127.0.0.1:28999. Without --ub-device/--eid-index, all UB EID "
                "candidates in the service CPU affinity scope are discovered automatically. "
-               "Gather threads default to 12, "
+               "Gather threads default to 6, "
                "mode to active; URMA memory page mode defaults to thp.\n"
                "HugeTLB sizes use binary units (k/m/g/t/p/e), e.g. hugetlb-2m, hugetlb-32m, hugetlb-1g. "
                "See /sys/kernel/mm/hugepages for sizes supported by the kernel.\n"
+               "--align-capacity defaults to on and rounds the URMA DDR registration to the HugeTLB mapping.\n"
                "Allocation requests select URMA or UBmem; backend resources are initialized on demand.\n",
                program);
 }
@@ -47,8 +48,8 @@ int main(int argc, char** argv) {
     }
     if ((argument == "--listen" || argument == "--port" || argument == "--ub-device" ||
          argument == "--eid-index" || argument == "--gather-threads" ||
-         argument == "--gather-mode" || argument == "--gather-affinity" ||
-         argument == "--memory-page-mode" || argument == "--hal-library") &&
+         argument == "--gather-mode" ||
+         argument == "--memory-page-mode" || argument == "--align-capacity" || argument == "--hal-library") &&
         index + 1 >= argc) {
       PrintUsage(argv[0]);
       return 2;
@@ -78,13 +79,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "invalid --gather-threads (expected 1..64)\n");
         return 2;
       }
-    } else if (argument == "--gather-affinity") {
-      const std::string value(argv[++index]);
-      if (value != "on" && value != "off") {
-        std::fprintf(stderr, "invalid --gather-affinity (expected on|off)\n");
-        return 2;
-      }
-      cpu_options.gather_affinity = value == "on";
     } else if (argument == "--gather-mode") {
       const std::string value(argv[++index]);
       if (value != "adaptive" && value != "active" && value != "passive") {
@@ -97,6 +91,13 @@ int main(int argc, char** argv) {
 
     } else if (argument == "--hal-library") {
       cpu_options.hal_library = argv[++index];
+    } else if (argument == "--align-capacity") {
+      const std::string value(argv[++index]);
+      if (value != "on" && value != "off") {
+        std::fprintf(stderr, "invalid --align-capacity (expected on|off)\n");
+        return 2;
+      }
+      cpu_options.align_capacity = value == "on";
     } else if (argument == "--memory-page-mode") {
       const char* value = argv[++index];
       if (!kvaf::ParseCpuMemoryPageMode(value, cpu_options.memory_page_mode)) {

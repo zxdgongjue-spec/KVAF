@@ -145,16 +145,20 @@ std::unique_ptr<execution::CacheRegionService> CreateExecutionService(
       auto s = AllocateCpuDdr(options.memory_page_mode, bytes, p->memory, p->mapped_bytes);
       if (!s.ok()) return s;
       p->descriptor.base = reinterpret_cast<std::uintptr_t>(p->memory);
+      const auto registration_bytes = CpuDdrRegistrationBytes(bytes, p->mapped_bytes, options.align_capacity);
       std::fprintf(stderr, "[KVAF_CPU] DDR_ALLOCATED bytes=%" PRIu64 " backing_bytes=%" PRIu64
-                   " page_mode=%s memory=%p\n", bytes,
-                   p->mapped_bytes != 0U ? static_cast<std::uint64_t>(p->mapped_bytes) : bytes,
-                   CpuMemoryPageModeName(options.memory_page_mode).c_str(), p->memory);
+                   " page_mode=%s memory=%p capacity=%" PRIu64 " align_capacity=%s capacity_aligned=%s"
+                   " registration_bytes=%" PRIu64 "\n",
+                   bytes, p->mapped_bytes ? static_cast<std::uint64_t>(p->mapped_bytes) : bytes,
+                   CpuMemoryPageModeName(options.memory_page_mode).c_str(), p->memory,
+                   q.logical_bytes / q.slot_size, options.align_capacity ? "on" : "off",
+                   registration_bytes > bytes ? "yes" : "no", registration_bytes);
     }
     p->descriptor.length = bytes;
 #ifdef KVAF_CPU_HAS_URMA
     if (q.mode != TransportMode::Ubmem)
       p->urma_memory = std::make_shared<CpuUrmaMemoryPool>(options, discovery,
-          reinterpret_cast<void*>(p->descriptor.base), bytes, q.epoch, q.request);
+          reinterpret_cast<void*>(p->descriptor.base), bytes, p->mapped_bytes, q.epoch, q.request);
 #endif
     // Initialize auxiliary controls once, never on each registration of this pool.
     if (q.auxiliary_bytes)

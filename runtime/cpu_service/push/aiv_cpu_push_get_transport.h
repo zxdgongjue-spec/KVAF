@@ -20,8 +20,7 @@ class Transport {
  public:
   ~Transport();
   Status ConfigureGather(void* memory, std::uint64_t base, std::size_t threads,
-                         std::size_t min_bytes, bool affinity, peer::GatherWaitMode mode);
-  void BindWorker() const { if (gather_) gather_->BindWorker(0); }
+                         std::size_t min_bytes, peer::GatherWaitMode mode);
   Status Initialize(urma_context_t*, urma_target_seg_t* source,
                     const peer::OpenAivCpuPushJettyRequest&, urma::GetTpList,
                     urma::ImportJettyEx, std::uint32_t psn, peer::OpenAivCpuPushJettyResponse*, std::uint64_t canonical_base = 0);

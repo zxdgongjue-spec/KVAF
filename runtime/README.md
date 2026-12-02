@@ -71,14 +71,13 @@ cd /path/to/kvaf
 
 统一构建默认使用 `RelWithDebInfo`，可通过 `--build-type` 覆盖。
 
-CPU Gather 默认线程总预算为 12，等待模式为 `active`，内部绑核默认为 `on`。
+CPU Gather 默认线程总预算为 6，等待模式为 `active`。
 `--gather-threads N` 和 `--gather-mode adaptive|active|passive` 适用于 Gather Read 和 AIV Gather→Push。
-`--gather-affinity on|off` 控制这两条 AIV 路径的内部绑核。AICPU Gather Read 的 CPU 线程
-遵循进程亲和性。纯 SGL Push 的执行路径不读取这三个 Gather 参数。
+CPU Gather 线程继承进程亲和性，在允许的 CPU 范围内由系统调度。
+纯 SGL Push 的执行路径不读取这两个 Gather 参数。
 
 需要固定 NUMA 位置时，应在 UB device 所在 node 启动服务，例如
 `numactl --cpunodebind=N --membind=N ...`。也可用 `taskset -c CPU_LIST` 限定允许的 CPU。
-AIV Gather 和 AIV Gather→Push 开启内部绑核时，在这个允许范围内为 worker 选核。
 
 服务启动时记录 CPU 亲和性。普通 URMA 缓存操作使用匹配的 `--cpunodebind N --membind N` 时，通过 Linux CPU topology 确定节点所属的 CPU Chip，只枚举该 Chip 上所有 FE 的非零 EID。
 未绑定时枚举所有 UB 设备。候选按设备名和 EID index 排序。服务端 `--ub-device NAME` 选该设备首项，
@@ -160,7 +159,11 @@ numactl --cpunodebind=1 --membind=1 \
 NPU 客户端照常通过 `initialize(ddr_bytes, slot_size)` 或 `initialize_ddr(ddr_bytes, slot_size)`
 指定缓存容量。客户端申请 DDR 时，CPU 服务才会从页池取页。检查 CPU 服务的 `DDR_ALLOCATED`
 日志确认 `page_mode=hugetlb-1g`，上述示例的映射长度为 `backing_bytes=1073741824`（1 GiB）。
-客户端可用容量和传给 URMA 的注册长度仍以申请值为准。UDMA/IOMMU 的页表粒度取决于驱动和硬件。
+CPU 服务的 `--align-capacity` 默认为 `on`。显式 HugeTLB 模式下，URMA 注册长度向上对齐到
+CPU DDR 池的完整映射长度，客户端可用槽位仍按请求计算。`DDR_ALLOCATED` 日志中的
+`capacity_aligned=yes` 表示本次注册长度有补齐，可对照 `bytes` 和 `registration_bytes`。
+使用 `--align-capacity off` 可按原请求长度注册，HugeTLB 的物理映射仍按整页分配。
+UDMA/IOMMU 的页表粒度取决于驱动和硬件。
 页池不足或内核不支持所选页大小时，显式 HugeTLB 分配会失败。
 
 ### NPU 连接方式
