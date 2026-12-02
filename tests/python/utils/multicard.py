@@ -64,5 +64,6 @@ def run_worker(kvaf, torch, args, runtime, execution, output,
         }
         if args.backend == "aiv":
             result["jettys_per_core"] = args.jettys_per_core
+            result["max_inflight_total"] = args.max_inflight_total
     args.contention_result.write_text(json.dumps(result, indent=2) + "\n")
     print("MULTICARD_RESULT " + " ".join(f"{k}={v}" for k, v in result.items()), flush=True)

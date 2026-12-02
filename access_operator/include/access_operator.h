@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -176,11 +177,11 @@ struct AccessOperatorConfig {
   // not establish a shared Direct-HCCP ABI.
   std::string batch_get_kernel_object_path;
   std::string batch_put_kernel_object_path;
-  // Zero selects the link defaults: local Get 2 x 2, remote Get 4 x 1, Put 2 x 2.
+  // Zero selects the Direct link defaults: local Get 3 x 1, remote Get 4 x 1, Put 2 x 2.
   std::uint32_t npu_core_count{0};
   std::uint32_t jettys_per_core{0};
-  // Per-launch total READ budget; 0 selects automatic SQ/CQ capacity windows.
-  std::uint32_t batch_get_max_inflight_total{2048U};
+  // Absent selects the Direct Get link budget; zero selects SQ/CQ capacity windows.
+  std::optional<std::uint32_t> batch_get_max_inflight_total;
   // Zero inherits an explicit jettys_per_core (capped at 2) or the Put default.
   std::uint32_t batch_put_jettys_per_core{0};
   // Legacy single-EID input. Kept for source compatibility; peer_local_eids

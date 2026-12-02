@@ -376,7 +376,7 @@ def main(argv=None):
             concurrent = run_group(args, args.devices, case / "concurrent")
             case_config = dict(config, **{field: count}, output=str(case))
             if args.backend in ("aiv", *AIV_SEQUENTIAL_BACKENDS):
-                fields = ("aiv_cores", "jettys_per_core") if args.backend == "aiv" else ("aiv_cores",)
+                fields = ("aiv_cores", "jettys_per_core", "max_inflight_total") if args.backend == "aiv" else ("aiv_cores",)
                 for name in fields:
                     values = {result[name] for result in isolated + concurrent}
                     case_config[name] = values.pop() if len(values) == 1 else "per-device"

@@ -44,18 +44,22 @@ struct ExecutionWarmup {
   void* stream{nullptr};
 };
 struct UrmaAivParallelism {
-  std::uint32_t cores, jettys_per_core;
+  std::uint32_t cores, jettys_per_core, max_inflight_total;
 };
-constexpr UrmaAivParallelism DefaultUrmaAivParallelism(bool get, bool peer_local) {
-  return get && !peer_local ? UrmaAivParallelism{4, 1} : UrmaAivParallelism{2, 2};
+constexpr UrmaAivParallelism DefaultUrmaAivParallelism(bool get, bool peer_local,
+                                                       GetAlgorithm algorithm = GetAlgorithm::Direct) {
+  if (!get) return {2, 2, 2048};
+  if (algorithm == GetAlgorithm::Direct)
+    return peer_local ? UrmaAivParallelism{3, 1, 1280} : UrmaAivParallelism{4, 1, 2432};
+  return {peer_local ? 2U : 4U, (peer_local || algorithm == GetAlgorithm::Gather) ? 2U : 1U, 0};
 }
 struct ExecutionResources {
   // Zero cores/Jettys select provider defaults. URMA AIV Direct Get uses
-  // local 2 x 2 or remote 4 x 1. AIV Put uses 2 x 2. UBMEM AIV uses 16 cores,
+  // local 3 x 1 or remote 4 x 1. AIV Put uses 2 x 2. UBMEM AIV uses 16 cores,
   // AICPU Put uses 1 worker and AICPU Get uses 6. AIV Scatter defaults to
   // shared payload Jettys; AIV Gather uses one control and one data Jetty per core.
-  // For URMA AIV Direct Get, an absent in-flight budget uses 2048 and explicit
-  // zero uses SQ/CQ capacity.
+  // An absent URMA AIV Direct Get budget uses 1280 READs locally or 2432 remotely.
+  // Explicit zero uses SQ/CQ capacity.
   // Get derives total capacity from each invocation's buffers; request_capacity
   // is a warmup hint for Get and a provider limit for Put.
   // Empty AIV kernel paths use this build's bin output; AICPU packages resolve through CANN.

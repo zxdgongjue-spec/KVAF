@@ -1139,6 +1139,7 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
             # Scatter reports the configured payload Jettys separately from the session budget.
             if args.backend == "aiv":
                 args.jettys_per_core = resources.jettys
+                args.max_inflight_total = resources.max_inflight_total
             error = validate_workload(args)
             if error:
                 raise ValueError(error)
@@ -1146,6 +1147,7 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
                 report.config["aiv_cores"] = resources.cores
                 if args.backend == "aiv":
                     report.config["jettys_per_core"] = resources.jettys
+                    report.config["max_inflight_total"] = resources.max_inflight_total
         timing = {
             "sync-call": "synchronous_batch_get",
             "async-drain": "async_submit_to_drain",

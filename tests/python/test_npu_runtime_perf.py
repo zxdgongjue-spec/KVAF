@@ -22,6 +22,7 @@ import kvaf
 
 from utils.backend import detect_torch_backend
 from utils.dsa_keys import build_dsa_keys
+from utils.get_options import environment_int
 from utils.npu_eids import parse_npu_eids
 from utils.perf_execution import BenchmarkExecution, add_execution_metadata, default_put_cores
 from utils.statistics import percentile
@@ -87,7 +88,7 @@ def main(batch: int = 16, transport: str = "urma", execution_mode: str = "unifie
     jetty_override = os.environ.get("KVAF_RUNTIME_PERF_JETTYS_PER_CORE", os.environ.get("KVAF_NPU_JETTYS_PER_CORE"))
     put_cores = int(core_override) if core_override is not None else default_put_cores(transport, "aiv")
     put_jettys = int(jetty_override) if jetty_override is not None else 2
-    max_inflight_total = int(os.environ.get("KVAF_BATCH_GET_MAX_INFLIGHT_TOTAL", "2048"))
+    max_inflight_total = environment_int("KVAF_BATCH_GET_MAX_INFLIGHT_TOTAL", None)
     npu_eids = parse_npu_eids(os.environ.get("KVAF_NPU_EIDS"))
     warmup = int(os.environ.get("KVAF_RUNTIME_PERF_WARMUP", str(WARMUP)))
     iterations = int(os.environ.get("KVAF_RUNTIME_PERF_ITERATIONS", str(ITERATIONS)))
@@ -225,6 +226,7 @@ def main(batch: int = 16, transport: str = "urma", execution_mode: str = "unifie
         print("RUNTIME_PERF_PHASE_DONE phase=initialize")
         resources = runtime.get_execution_resources(execution.get_config)
         npu_core_count, jettys_per_core = resources.cores, resources.jettys
+        inflight_field = f"max_inflight_total={resources.max_inflight_total} " if transport == "urma" else ""
         if len(npu_eids) > npu_core_count * jettys_per_core:
             raise ValueError("npu_eids count exceeds the Get Jetty budget")
         print(
@@ -238,6 +240,7 @@ def main(batch: int = 16, transport: str = "urma", execution_mode: str = "unifie
             f"tokens_per_block={tokens_per_block} block_bytes={block_bytes} "
             f"source_stride={source_stride} "
             f"aiv_cores={npu_core_count} jettys_per_core={jettys_per_core} "
+            f"{inflight_field}"
             f"put_aiv_cores={put_cores} put_jettys_per_core={put_jettys} "
             f"eid_paths={len(npu_eids) or 1} "
             f"npu_eids={','.join(npu_eids) or 'auto'} "

@@ -27,7 +27,38 @@ void Write(const fs::path& path, const std::string& contents) {
   CHECK(file.good());
 }
 
+void CheckUrmaAivDefaults() {
+  auto resolve = [](bool local, GetAlgorithm algorithm, const ExecutionResources* overrides = nullptr) {
+    return detail::ResolveExecutionResources(Transport::Urma, Executor::Aiv, true, local, overrides, algorithm);
+  };
+  for (bool local : {true, false}) {
+    const auto direct = resolve(local, GetAlgorithm::Direct);
+    CHECK(direct.cores == (local ? 3U : 4U) && direct.jettys == 1);
+    CHECK(direct.max_inflight_total == (local ? 1280U : 2432U));
+    ExecutionResources overrides;
+    overrides.cores = 7;
+    const auto cores_only = resolve(local, GetAlgorithm::Direct, &overrides);
+    CHECK(cores_only.cores == 7 && cores_only.jettys == 1 && cores_only.max_inflight_total == direct.max_inflight_total);
+    overrides.cores = 0;
+    overrides.jettys = 2;
+    overrides.max_inflight_total = 0;
+    const auto capacity = resolve(local, GetAlgorithm::Direct, &overrides);
+    CHECK(capacity.cores == direct.cores && capacity.jettys == 2 && capacity.max_inflight_total == 0);
+    overrides.max_inflight_total = 2048;
+    CHECK(resolve(local, GetAlgorithm::Direct, &overrides).max_inflight_total == 2048);
+
+    const auto put = detail::ResolveExecutionResources(Transport::Urma, Executor::Aiv, false, local);
+    CHECK(put.cores == 2 && put.jettys == 2);
+    for (auto algorithm : {GetAlgorithm::Gather, GetAlgorithm::Scatter}) {
+      const auto other = resolve(local, algorithm);
+      CHECK(other.cores == (local ? 2U : 4U) && other.max_inflight_total == 0);
+      CHECK(other.jettys == ((local || algorithm == GetAlgorithm::Gather) ? 2U : 1U));
+    }
+  }
+}
+
 int main() {
+  CheckUrmaAivDefaults();
   NpuRuntimeOptions defaults{656, 2};
   CHECK(NormalizeExecutionPolicy(&defaults).ok());
   CHECK((defaults.default_get == GetExecutionConfig{Transport::Urma, Executor::Aiv, GetAlgorithm::Direct}));

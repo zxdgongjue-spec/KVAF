@@ -33,6 +33,22 @@ def workload(backend, count):
 
 
 class WindowOptions(unittest.TestCase):
+    def test_direct_budget_passes_through_to_runtime(self):
+        kvaf = SimpleNamespace(PutExecutionConfig=lambda *a: a, GetExecutionConfig=lambda *a: a,
+                               ExecutionResources=lambda **kw: kw)
+        with patch.dict(os.environ, {}, clear=True):
+            for env, cli, expected in ((None, [], None), ("2048", [], 2048),
+                                       ("2048", ["--max-inflight-total", "0"], 0)):
+                if env is not None:
+                    os.environ["KVAF_BATCH_GET_MAX_INFLIGHT_TOTAL"] = env
+                args = perf.parse_args(["--backend", "aiv", *cli])
+                self.assertIsNone(validate_workload(args))
+                command = workload_command(args)
+                self.assertEqual("--max-inflight-total" in command, expected is not None)
+                child = perf.parse_args(command)
+                run = perf.benchmark_execution(child, kvaf)
+                self.assertEqual(run.runtime_kwargs["get_resources"][0][1]["max_inflight_total"], expected)
+
     def test_gather_read_wave_limits_forwarding_and_csv(self):
         kvaf = SimpleNamespace(PutExecutionConfig=lambda *a: a, GetExecutionConfig=lambda *a: a,
                                ExecutionResources=lambda **kw: kw)
