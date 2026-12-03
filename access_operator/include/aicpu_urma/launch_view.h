@@ -65,6 +65,7 @@ struct GatherLaunchView {
   void* control{};
   bool profiling{false};
   std::uint32_t pull_groups{};
+  bool coalesce_output_sges{};
 };
 struct ScatterLaunchView {
   ExecutionViewCommon common;

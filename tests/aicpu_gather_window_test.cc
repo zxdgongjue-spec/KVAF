@@ -36,6 +36,8 @@ struct Fixture {
   std::atomic<bool> stop{};
   std::array<uint32_t, 8> pending_wrs{}, peak_wrs{}, cq_waits{};
   std::array<uint32_t, 64> queue_wrs{};
+  std::array<uint64_t, 8> destination_sges{};
+  std::array<std::vector<uint32_t>, 8> read_lengths;
   std::array<uint64_t, 8> max_read_bytes{};
   GatherExecutionControl control{};
   UmdkBatchGetArgs args{};
@@ -111,6 +113,8 @@ struct Fixture {
     count = n; ++launches;
     pending_wrs.fill(0); peak_wrs.fill(0); cq_waits.fill(0);
     queue_wrs.fill(0); max_read_bytes.fill(0);
+    destination_sges.fill(0);
+    for (auto& lengths : read_lengths) lengths.clear();
     args.request.indices = direct ? 0 : reinterpret_cast<uint64_t>(indices.data());
     std::fill(output.begin(), output.end(), 0xa5);
     std::vector<std::thread> tasks;
@@ -126,6 +130,14 @@ struct Fixture {
       CHECK(reports[w].failed_request == UINT64_MAX);
       CHECK(reports[w].prepared_mode_stamp ==
           (args.gather.pull_groups == kGatherPreparedPullEnabled ? kGatherPreparedPullMagic : 0U));
+      CHECK(reports[w].sge_mode_stamp == (kGatherDstSgeModeCookie | control.coalesce_output_sges));
+      CHECK(reports[w].destination_sges == destination_sges[w]);
+      if (const auto progress = GatherPullProgress(reports[w], profiles[w])) {
+        CHECK(progress->read_sges && *progress->read_sges == destination_sges[w]);
+        auto legacy = reports[w];
+        legacy.sge_mode_stamp = 0;
+        CHECK(!GatherPullProgress(legacy, profiles[w])->read_sges);
+      }
       const auto windows = calls[w] - before_calls[w];
       const auto identity = GatherProfileCorrelation(reports[w], profiles[w], 17,
           args.gather.remote_notify + w * sizeof(peer::GatherControl), w, 31, 52);
@@ -190,6 +202,8 @@ bool PostBatch(Queue& queue, urma_jfs_wr_t* first, urma_jfs_wr_t* tail, UmdkCont
     CHECK(wr->tjetty == queue.target);
     auto source = wr->rw.src.sge[0].addr;
     const auto bytes = wr->rw.src.sge[0].len;
+    current->destination_sges[worker] += wr->rw.dst.num_sge;
+    current->read_lengths[worker].push_back(bytes);
     current->max_read_bytes[worker] = std::max<uint64_t>(current->max_read_bytes[worker], bytes);
     CHECK(peer::GatherRange(reinterpret_cast<uint64_t>(current->remote.data()), current->remote.size() * 64, source, bytes));
     uint64_t copied = 0;
@@ -270,6 +284,51 @@ bool PostOrderedWrites(Queue& q, const UmdkTransfer* transfers, std::uint32_t co
 }
 
 int main() {
+  // Compare identical READ payloads/counts/posts while changing destination
+  // descriptor count only. Cover live and prepared requests and tail WRs.
+  for (auto workers : {2U, 6U}) for (bool prepared : {false, true})
+    for (bool contiguous : {false, true}) {
+      std::array<std::vector<uint32_t>, 8> baseline_lengths;
+      std::array<uint64_t, 8> baseline_posts{}, baseline_wrs{};
+      for (auto coalesce : {0U, 1U}) {
+        Fixture f(8192, workers, 65536, 656, 2);
+        f.control.coalesce_output_sges = coalesce;
+        if (prepared) f.args.gather.pull_groups = kGatherPreparedPullEnabled;
+        if (contiguous) for (uint32_t i = 0; i < f.capacity; ++i) f.rows[i] = i;
+        for (unsigned replay = 0; replay < 2; ++replay) {
+          f.Run(8192);
+          for (uint32_t w = 0; w < workers; ++w) {
+            CHECK(f.destination_sges[w] ==
+                (coalesce && contiguous ? f.profiles[w].read_wqes : f.profiles[w].spans));
+            if (!coalesce) {
+              baseline_lengths[w] = f.read_lengths[w];
+              baseline_posts[w] = f.profiles[w].post_calls;
+              baseline_wrs[w] = f.profiles[w].read_wqes;
+            } else {
+              CHECK(f.read_lengths[w] == baseline_lengths[w]);
+              CHECK(f.profiles[w].post_calls == baseline_posts[w]);
+              CHECK(f.profiles[w].read_wqes == baseline_wrs[w]);
+            }
+          }
+        }
+      }
+    }
+  { Fixture f(12, 1, 4096, 656);
+    const std::array<uint32_t, 6> permutation{0, 1, 4, 5, 2, 3};
+    for (uint32_t i = 0; i < f.capacity; ++i) f.rows[i] = i / 6 * 6 + permutation[i % 6];
+    f.control.coalesce_output_sges = 1;
+    f.Run(12);
+    CHECK(f.profiles[0].read_wqes == 2 && f.destination_sges[0] == 6);
+    CHECK(f.read_lengths[0] == std::vector<uint32_t>({3936, 3936}));
+  }
+  { Fixture f(7, 1, 4096, 656);
+    for (uint32_t i = 0; i < f.capacity; ++i) f.rows[i] = i;
+    f.control.coalesce_output_sges = 1;
+    f.Run(7);
+    CHECK(f.destination_sges[0] == 2);
+    CHECK(f.read_lengths[0] == std::vector<uint32_t>({3936, 656}));
+  }
+  { Fixture f(1, 1, 4096); f.control.coalesce_output_sges = 2; f.Run(1, false); }
   // The first request prepares real token data; replays preserve output
   // mapping while the CPU performs no source copies or address waits.
   for (auto jettys : {1U, 2U}) {

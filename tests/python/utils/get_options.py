@@ -136,6 +136,9 @@ def add_backend_arguments(parser, *, sweep=False):
     group.add_argument("--gather-data-mode", choices=("live", "prepared"), default="live",
                        help="Gather diagnostic: snapshot staging during preflight and skip later CPU copies; "
                             "implies --fixed-request-plan and retains the ready protocol")
+    group.add_argument("--gather-dst-sge-mode", choices=("token", "coalesced"), default="token",
+                       help="AICPU Gather output SGEs: token keeps one per token; coalesced merges adjacent "
+                            "destinations without changing READ payload sizes/counts")
     group.add_argument("--scatter-hbm-bytes", type=int,
                        default=environment_int("KVAF_BATCH_GET_SCATTER_HBM_BYTES", 0),
                        help="Scatter contiguous HBM budget including metadata; 0 keeps the 65536-row layout")
@@ -245,6 +248,8 @@ def validate_workload(args):
     error = validate_workload_shape(args)
     if error:
         return error
+    if getattr(args, "gather_dst_sge_mode", "token") != "token" and args.backend != "gather_read":
+        return "gather-dst-sge-mode coalesced requires --backend gather_read"
     if getattr(args, "gather_data_mode", "live") == "prepared":
         if args.backend != "gather_read":
             return "gather-data-mode prepared requires --backend gather_read"
@@ -317,6 +322,8 @@ def workload_command(args):
         command.append("--fixed-request-plan")
     if getattr(args, "gather_data_mode", "live") != "live":
         command += ["--gather-data-mode", args.gather_data_mode]
+    if getattr(args, "gather_dst_sge_mode", "token") != "token":
+        command += ["--gather-dst-sge-mode", args.gather_dst_sge_mode]
     if args.backend in ("aiv", "aiv_scatter") and args.jettys_per_core is not None:
         command += ["--jettys-per-core", str(args.jettys_per_core)]
     if args.backend == "aiv" and args.max_inflight_total is not None:
@@ -362,7 +369,7 @@ def configure_backend_help(parser, argv=None):
     if backend not in AIV_SEQUENTIAL_BACKENDS:
         hidden.add("trusted_get_inputs")
     if backend != "gather_read":
-        hidden.update(("gather_ddr_bytes", "gather_read_wave_wrs", "gather_data_mode"))
+        hidden.update(("gather_ddr_bytes", "gather_read_wave_wrs", "gather_data_mode", "gather_dst_sge_mode"))
     if backend != "cpu_push_scatter":
         hidden.add("scatter_hbm_bytes")
     if backend == "ubmem":

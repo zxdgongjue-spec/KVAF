@@ -61,8 +61,11 @@ int main() {
   CheckUrmaAivDefaults();
   ExecutionResources prepared;
   prepared.gather_prepared = true;
+  prepared.gather_coalesce_output_sges = true;
   CHECK(detail::ResolveExecutionResources(Transport::Urma, Executor::Aicpu, true, false,
       &prepared, GetAlgorithm::Gather).gather_prepared);
+  CHECK(detail::ResolveExecutionResources(Transport::Urma, Executor::Aicpu, true, false,
+      &prepared, GetAlgorithm::Gather).gather_coalesce_output_sges);
   NpuRuntimeOptions defaults{656, 2};
   CHECK(NormalizeExecutionPolicy(&defaults).ok());
   CHECK((defaults.default_get == GetExecutionConfig{Transport::Urma, Executor::Aiv, GetAlgorithm::Direct}));

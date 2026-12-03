@@ -131,6 +131,7 @@ def write_summary(directory, isolated, concurrent, config=None):
             "device": solo["device"], "graphs": config.get("graphs", 1),
             "profiling_enabled": config.get("kernel_profile", False),
             "gather_data_mode": config.get("gather_data_mode", "live"),
+            "gather_dst_sge_mode": config.get("gather_dst_sge_mode", "token"),
             "fixed_request_plan": config.get("fixed_request_plan", False),
             "isolated_GBps": solo["bandwidth_GBps"],
             "concurrent_GBps": shared["bandwidth_GBps"],
@@ -179,7 +180,7 @@ def write_summary(directory, isolated, concurrent, config=None):
         "backend", "transport", "execution_mode", "aiv_cores", "aicpu_workers", "requests", "request_length", "miss_count", "token_bytes", "table_capacity", "tokens_per_block",
         "seconds", "graphs", "graph_calls", "graph_api", "graph_replays", "warmup", "seed", "source_access_pattern", "output_access_pattern", "sort_input_indices", "peer", "ddr_bytes_per_device", "peak_concurrent_ddr_bytes",
         "jettys_per_core", "max_inflight_total", "gather_ddr_bytes", "scatter_hbm_bytes", "gather_read_wave_wrs",
-        "gather_data_mode", "fixed_request_plan",
+        "gather_data_mode", "gather_dst_sge_mode", "fixed_request_plan",
         "jettys_per_worker",
         "kernel_profile", "kernel_profile_clock_mhz", "profile_scope", "linked_profile_scope",
     ) if key in config}
@@ -217,6 +218,7 @@ def write_summary(directory, isolated, concurrent, config=None):
             ("访问模式 / 随机种子", f"source={config.get('source_access_pattern', 'random')} output={config.get('output_access_pattern', 'contiguous')} sort={config.get('sort_input_indices', False)} seed={config['seed']}"),
             ("CPU service", config["peer"]),
             ("Gather 数据模式 / 固定请求计划", f"{config.get('gather_data_mode', 'live')} / {config.get('fixed_request_plan', False)}"),
+            ("Gather 目标 SGE 模式", config.get("gather_dst_sge_mode", "token")),
             ("设备 profiling", "开启，吞吐包含打点开销；窗口外回读末次回放的末节点"
              if config.get("kernel_profile") else "关闭"),
         ]

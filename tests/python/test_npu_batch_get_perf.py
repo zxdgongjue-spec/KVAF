@@ -263,6 +263,11 @@ def print_aicpu_details(args, execution, samples, details=None):
         if args.backend == "gather_read":
             for count in ("ready_queries", "read_wqes", "post_calls"):
                 metrics[f"{count}_mean"] = f"{statistics.mean(stage[count] for stage in worker_stages):.3f}"
+            if all("read_sges" in stage for stage in worker_stages):
+                metrics["read_sges_mean"] = f"{statistics.mean(stage['read_sges'] for stage in worker_stages):.3f}"
+                wrs = sum(stage["read_wqes"] for stage in worker_stages)
+                if wrs:
+                    metrics["sges_per_read"] = f"{sum(stage['read_sges'] for stage in worker_stages) / wrs:.3f}"
             posts = sum(stage["post_calls"] for stage in worker_stages)
             if posts:
                 wrs = sum(stage["read_wqes"] for stage in worker_stages)
@@ -1153,6 +1158,7 @@ def benchmark_execution(args, kvaf, kernel="", batch_put_kernel=""):
         gather_ddr_bytes=getattr(args, "gather_ddr_bytes", 0), scatter_hbm_bytes=getattr(args, "scatter_hbm_bytes", 0),
         gather_read_wave_wrs=getattr(args, "gather_read_wave_wrs", None),
         gather_prepared=getattr(args, "gather_data_mode", "live") == "prepared",
+        gather_coalesce_output_sges=getattr(args, "gather_dst_sge_mode", "token") == "coalesced",
         gather_sgl_size=args.gather_sgl_size, trusted_get_inputs=args.trusted_get_inputs,
     )
 
@@ -1236,6 +1242,7 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
             f"iterations={args.iterations} seed={args.seed} "
             f"sort_input_indices={int(args.sort_input_indices)} "
             f"fixed_request_plan={int(args.fixed_request_plan)} gather_data_mode={args.gather_data_mode} "
+            f"gather_dst_sge_mode={args.gather_dst_sge_mode} "
             f"kernel_profile={int(args.kernel_profile)} "
             f"kernel_profile_clock_mhz={args.kernel_profile_clock_mhz} "
             f"get_timing={args.get_timing} timing={timing}"

@@ -21,7 +21,8 @@ class BenchmarkExecution:
                  get_cores=0, get_jettys=0, put_cores=0, put_jettys=0, get_kernel="", put_kernel="",
                  max_inflight_total=None, gather_ddr_bytes=0, scatter_hbm_bytes=0,
                  gather_read_wave_wrs=None, gather_data_jettys=DEFAULT_GATHER_DATA_JETTYS,
-                 gather_sgl_size=None, trusted_get_inputs=False, gather_prepared=False):
+                 gather_sgl_size=None, trusted_get_inputs=False, gather_prepared=False,
+                 gather_coalesce_output_sges=False):
         if not 1 <= put_capacity <= 65536:
             raise ValueError("Put request capacity must be in [1, 65536]")
         get_max = (1 << 31) - 1
@@ -40,6 +41,8 @@ class BenchmarkExecution:
                 raise ValueError("gather_read_wave_wrs requires AICPU Gather Get")
         if gather_prepared and (transport, executor, algorithm) != ("urma", "aicpu", "gather"):
             raise ValueError("gather_prepared requires AICPU Gather Get")
+        if gather_coalesce_output_sges and (transport, executor, algorithm) != ("urma", "aicpu", "gather"):
+            raise ValueError("gather_coalesce_output_sges requires AICPU Gather Get")
         sequential_aiv = (transport, executor) == ("urma", "aiv") and algorithm in ("gather", "scatter")
         if gather_sgl_size is not None:
             if not sequential_aiv or algorithm != "gather":
@@ -74,6 +77,8 @@ class BenchmarkExecution:
             get_budget["gather_read_wave_wrs"] = gather_read_wave_wrs
         if gather_prepared:
             get_budget["gather_prepared"] = True
+        if gather_coalesce_output_sges:
+            get_budget["gather_coalesce_output_sges"] = True
         if executor == "aicpu" and algorithm == "gather":
             get_budget["jettys"] = gather_data_jettys
         if executor == "aiv":

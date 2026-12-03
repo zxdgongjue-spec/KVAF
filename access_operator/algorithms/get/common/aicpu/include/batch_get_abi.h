@@ -43,10 +43,13 @@ struct alignas(64) GatherReadStatus {
   std::uint64_t profile_first_sequence{}, profile_last_sequence{}, profile_windows{};
   // Confirms that the loaded device package implements snapshot mode.
   std::uint64_t prepared_mode_stamp{};
+  // Uses remaining status padding; counts are valid when sge_mode_stamp matches.
+  std::uint64_t destination_sges{}, sge_mode_stamp{};
 };
 static_assert(sizeof(GatherReadStatus) == 128, "Gather worker status stride changed");
 constexpr std::uint64_t kGatherReadyProgressCookie = 0xa7b18d3252504731ULL;
 constexpr std::uint64_t kGatherPullProfileCookie = 0xb3a3d0ba50554c31ULL;
+constexpr std::uint64_t kGatherDstSgeModeCookie = 0x4b56414653474530ULL;
 inline std::optional<GatherProfileLink> GatherProfileCorrelation(
     const GatherReadStatus& status, const BatchGetWorkerProfile& sample,
     std::uint64_t session, std::uint64_t control_address, std::uint32_t lane,
@@ -77,13 +80,17 @@ inline std::optional<GatherPullObservation> GatherPullProgress(const GatherReadS
                                                               const BatchGetWorkerProfile& sample) {
   if (status.magic != kGatherStatusMagic || status.result || !sample.enter_ns || !sample.ready_queries ||
       status.ready_profile_stamp != (sample.enter_ns ^ kGatherPullProfileCookie)) return std::nullopt;
-  return GatherPullObservation{status.ready_profile_first, status.ready_profile_second};
+  GatherPullObservation result{status.ready_profile_first, status.ready_profile_second, std::nullopt};
+  if (status.sge_mode_stamp == kGatherDstSgeModeCookie ||
+      status.sge_mode_stamp == (kGatherDstSgeModeCookie | 1U))
+    result.read_sges = status.destination_sges;
+  return result;
 }
 struct alignas(64) GatherExecutionControl {
   std::uint64_t claimed{}, failed{};
   GatherChunkConfig chunks{};
   std::uint64_t profile_trace{};
-  std::uint32_t address_groups_per_post{kGatherDefaultAddressGroupsPerPost}, reserved32{};
+  std::uint32_t address_groups_per_post{kGatherDefaultAddressGroupsPerPost}, coalesce_output_sges{};
   std::uint64_t reserved[3]{};
   alignas(64) std::uint64_t window_sequence[kGatherMaxWorkers]{};
 };

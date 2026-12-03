@@ -30,6 +30,8 @@ struct GatherReadyObservation {
 
 struct GatherPullObservation {
   std::uint32_t ready_advances{}, planned_groups{};
+  // Snapshot only; per-window trace entries do not carry this status counter.
+  std::optional<std::uint64_t> read_sges{};
 };
 
 struct GatherProfileLink {

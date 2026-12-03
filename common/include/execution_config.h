@@ -83,6 +83,8 @@ struct ExecutionResources {
   // Diagnostic AICPU Gather snapshot. One immutable request plan, one window;
   // source payload changes are deliberately not observed after the first Get.
   bool gather_prepared{false};
+  // AICPU Gather: merge adjacent output SGEs without changing READ sizes/counts.
+  bool gather_coalesce_output_sges{false};
 };
 struct ExecutionPolicy {
   TransportMode transport_mode{TransportMode::Urma};

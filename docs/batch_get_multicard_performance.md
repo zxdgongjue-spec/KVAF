@@ -155,6 +155,52 @@ done
 不能当作网络裸带宽。ready 提前到达还会改变查询次数及地址流水，因此两组时延差不是纯 memcpy 时间；
 固定工作集也可能改变缓存行为，应与原来的逐节点计划结果分别比较。
 
+### 目标 SGE 合并对照（AICPU Gather）
+
+`--gather-dst-sge-mode token|coalesced` 控制一条 READ 内的目标描述符：
+
+| 模式 | 连续输出、656 B/token 时的一条完整 READ |
+| --- | --- |
+| `token`（默认） | 6 个目标 SGE，各 656 B |
+| `coalesced` | 1 个目标 SGE，3936 B |
+
+两组每条 READ 仍处理最多 6 个 token，CPU staging 源范围、READ 字节数、WR 数、批量提交大小和
+wave 策略保持一致；尾部按实际 token 数处理。合并仅发生在一条 READ 内，不跨 WR。
+目标地址不连续时保留对应分段；混合布局只合并其中相邻且顺序一致的段，不改变输出映射。
+此选项与仅用于 AIV Gather 的 `--gather-sgl-size` 不同，后者会改变每 READ 的 token 数。
+
+建议先用 prepared 排除逐请求 CPU 汇聚，并固定 worker 数（例如两组均为 2）、
+`--output-access-pattern contiguous --no-sort-input-indices`，确保目标确实相邻：
+
+```bash
+for mode in token coalesced; do
+  ./tests/run_remote_cpu_batch_get_multicard_perf.sh "$PWD/build-npu" \
+    --backend gather_read --devices 6 7 --peer 141.62.38.71:21110 \
+    --requests 8192 --token-bytes 656 --table-capacity 8192 --tokens-per-block 128 \
+    --aicpu-workers 2 --jettys-per-worker 1 --graph-calls 256 --seconds 5 \
+    --gather-data-mode prepared --fixed-request-plan \
+    --output-access-pattern contiguous --no-sort-input-indices \
+    --gather-dst-sge-mode "$mode" --kernel-profile \
+    --output "reports/gather-sges-$mode"
+done
+```
+
+重编 NPU Host/Python 和 AICPU 设备包，重新安装设备包并重启客户端。CPU 服务无新增参数，
+使用 prepared 时仍需具备上一节的快照支持。设备状态/控制仍为 128 B，worker profile 仍为 192 B；
+Host 检查合并模式标记，旧设备包不能静默忽略此选项。
+
+配置、设备结果、CSV 和报告记录 `gather_dst_sge_mode`。开启 profile 后，末节点 `snapshot` 的
+`stages.read_sges` 是该次 Get 每个 lane 实际构建的目标 SGE 总数，
+`read_wqes` 是数据 READ 数；对应快照 CSV 包含 `read_sges_mean` 和 `sges_per_read`。
+连续输出时，`read_sges/read_wqes` 在 token 模式接近 6（尾部可能不足 6），合并模式为 1。
+单卡详细输出另有 `sges_per_read`。此计数不写入历史 `gather_trace/linked_samples`，
+不要将末节点的计数当成全部采样请求的统计。默认日志条数不变。
+
+先比较同配置的带宽和 Get 时延，再检查 `wr_build_us`、`post_us`、`cq_wait_us`。
+合并路径保留原来的 token 描述符构建，再做相邻段压缩；因此比较包含软件合并检查、
+驱动处理和设备目标写入的综合影响，不能仅凭带宽提升就断言瓶颈在硬件 scatter。
+准备模式与 live 模式均支持此选项；两组的 profiling 开关应保持一致。
+
 ### CPU/NPU 联动采集（Gather）
 
 `--backend gather_read --kernel-profile` 还会在 `device_N.profile.json` 中生成

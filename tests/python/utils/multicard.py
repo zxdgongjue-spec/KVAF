@@ -77,6 +77,7 @@ def run_worker(kvaf, torch, args, runtime, execution, output,
             parallelism_field(args.backend): args.parallelism,
             "profiling_enabled": args.kernel_profile,
             "gather_data_mode": getattr(args, "gather_data_mode", "live"),
+            "gather_dst_sge_mode": getattr(args, "gather_dst_sge_mode", "token"),
             "fixed_request_plan": getattr(args, "fixed_request_plan", False),
             "execution_mode": args.execution_mode,
         }

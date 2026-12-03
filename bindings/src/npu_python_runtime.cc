@@ -378,6 +378,7 @@ py::dict BatchGetProfileDict(const BatchGetProfile& profile) {
       if (const auto& progress = profile.gather_pull_progress[index]) {
         worker["ready_advances"] = progress->ready_advances;
         worker["planned_groups"] = progress->planned_groups;
+        if (progress->read_sges) worker["read_sges"] = *progress->read_sges;
       }
       if (const auto& link = profile.gather_links[index]) {
         py::dict identity;

@@ -33,6 +33,7 @@ struct GatherBuildLayout {
   std::uint64_t output, staging;
   std::uint32_t sgl_size, token_bytes;
   const std::int32_t* rows;
+  bool coalesce_output_sges;
   urma_target_seg_t* local_segment;
   urma_target_seg_t* remote_segment;
   urma_jfs_wr_t prototype{};
@@ -45,6 +46,8 @@ struct GatherBuildLayout {
         sgl_size(std::min(args.sgl_size, kvaf::kGatherMaxSglSize)),
         token_bytes(request.token_bytes),
         rows(reinterpret_cast<const std::int32_t*>(request.output_indices)),
+        coalesce_output_sges(reinterpret_cast<const GatherExecutionControl*>(
+            args.execution_control)->coalesce_output_sges != 0U),
         local_segment(LocalSegment(args.output, args.output_extent)),
         remote_segment(worker.route->remote.handle()) {
     prototype.opcode = URMA_OPC_READ;
@@ -55,8 +58,8 @@ struct GatherBuildLayout {
   }
 };
 
-template <std::uint32_t FixedSgl = 0>
-void BuildReadBatch(Queue& worker, const GatherBuildLayout& layout, std::uint32_t& span_index,
+template <std::uint32_t FixedSgl = 0, bool CoalesceOutput = false>
+std::uint64_t BuildReadBatch(Queue& worker, const GatherBuildLayout& layout, std::uint32_t& span_index,
                     std::uint32_t last, std::uint64_t& source_offset,
                     std::uint32_t batch_wrs, std::uint32_t wave_wrs, std::uint32_t& local_index,
                     urma_target_jetty_t* target) {
@@ -71,6 +74,7 @@ void BuildReadBatch(Queue& worker, const GatherBuildLayout& layout, std::uint32_
   const auto wr_limit = wr_count + std::min(batch_wrs, wave_wrs - wr_count);
   auto prototype = layout.prototype;
   prototype.tjetty = target;
+  std::uint64_t destination_sges = 0;
   while (index < last && wr_count < wr_limit) {
     const auto wr_index = wr_count++;
     const auto local_begin = local_index;
@@ -84,6 +88,23 @@ void BuildReadBatch(Queue& worker, const GatherBuildLayout& layout, std::uint32_
       const auto target = layout.output + std::uint64_t(layout.rows[index + row]) * layout.token_bytes;
       local[local_begin + row] = {target, layout.token_bytes, layout.local_segment, nullptr};
     }
+    auto destination_count = local_count;
+    if constexpr (CoalesceOutput) {
+      destination_count = 0;
+      // Build the same token descriptors first, then compact only adjacent
+      // destinations. Source bytes, row order and READ boundaries stay intact.
+      for (std::uint32_t row = 0; row < local_count; ++row) {
+        const auto current = local[local_begin + row];
+        if (destination_count &&
+            local[local_begin + destination_count - 1U].addr +
+                local[local_begin + destination_count - 1U].len == current.addr) {
+          local[local_begin + destination_count - 1U].len += current.len;
+        } else {
+          local[local_begin + destination_count++] = current;
+        }
+      }
+    }
+    destination_sges += destination_count;
     index += local_count;
     local_index += local_count;
     source_position += bytes;
@@ -93,7 +114,7 @@ void BuildReadBatch(Queue& worker, const GatherBuildLayout& layout, std::uint32_
     wr.user_ctx = ++sequence;
     wr.rw.src.sge = reinterpret_cast<urma_sge_t*>(&remote[wr_index]);
     wr.rw.dst.sge = reinterpret_cast<urma_sge_t*>(local + local_begin);
-    wr.rw.dst.num_sge = local_count;
+    wr.rw.dst.num_sge = destination_count;
     wr.next = requests + wr_index + 1U;
   }
   if (wr_count != 0U) {
@@ -107,6 +128,7 @@ void BuildReadBatch(Queue& worker, const GatherBuildLayout& layout, std::uint32_
   worker.sequence = sequence;
   span_index = index;
   source_offset = source_position;
+  return destination_sges;
 }
 
 struct GroupedRequest {
@@ -471,13 +493,21 @@ bool ReadBatches(Queue& worker, GroupedRequest& grouped, const AicpuBatchGetInpu
               ((next_jetty + ahead) % jettys) * args.worker_count).target;
         }
         const auto build_wrs = std::min<std::size_t>(args.sq_batch_wqes, wave_wrs - queue.wr_count);
-        if (layout.sgl_size == kGatherMaxSglSize &&
-            last - first >= build_wrs * kGatherMaxSglSize)
-          BuildReadBatch<kGatherMaxSglSize>(worker, layout, first, last, remote_offset,
-                                           args.sq_batch_wqes, wave_wrs, local_index, target);
-        else
-          BuildReadBatch(worker, layout, first, last, remote_offset,
-                         args.sq_batch_wqes, wave_wrs, local_index, target);
+        const bool full = layout.sgl_size == kGatherMaxSglSize &&
+                          last - first >= build_wrs * kGatherMaxSglSize;
+        if (layout.coalesce_output_sges) {
+          status.destination_sges += full ?
+              BuildReadBatch<kGatherMaxSglSize, true>(worker, layout, first, last, remote_offset,
+                  args.sq_batch_wqes, wave_wrs, local_index, target) :
+              BuildReadBatch<0, true>(worker, layout, first, last, remote_offset,
+                  args.sq_batch_wqes, wave_wrs, local_index, target);
+        } else {
+          status.destination_sges += full ?
+              BuildReadBatch<kGatherMaxSglSize>(worker, layout, first, last, remote_offset,
+                  args.sq_batch_wqes, wave_wrs, local_index, target) :
+              BuildReadBatch(worker, layout, first, last, remote_offset,
+                  args.sq_batch_wqes, wave_wrs, local_index, target);
+        }
       }
       if (query) {
         const auto end = grouped.chunked ? addresses.BuildNext(args, request, lane_first, profile)
@@ -750,6 +780,10 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
     return 1U;
   auto args = launch->gather;
   auto& control = *reinterpret_cast<GatherExecutionControl*>(args.execution_control);
+  if (control.coalesce_output_sges > 1U) {
+    __atomic_store_n(&control.failed, std::uint64_t{1}, __ATOMIC_RELEASE);
+    return 1U;
+  }
   if (__atomic_load_n(&control.failed, __ATOMIC_ACQUIRE)) return 1U;
   BatchGetWorkerProfile measured{};
   auto* profile = args.profile ? &measured : nullptr;
@@ -778,6 +812,7 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
   status = {};
   status.magic = kGatherStatusMagic;
   status.prepared_mode_stamp = args.pull_groups == kGatherPreparedPullEnabled ? kGatherPreparedPullMagic : 0U;
+  status.sge_mode_stamp = kGatherDstSgeModeCookie | control.coalesce_output_sges;
   status.sequence = args.sequence;
   status.failed_request = UINT64_MAX;
   if (session->state.queue_profile == UmdkQueueProfile::Put ||
