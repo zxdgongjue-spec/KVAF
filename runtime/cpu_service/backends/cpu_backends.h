@@ -34,6 +34,7 @@ class UrmaCpuBackend {
                     std::shared_ptr<CpuUrmaMemoryPool> memory_pool = {});
   Status AttachRegion(void* memory, std::uint64_t bytes, std::uint64_t slot_size,
                       std::uint32_t candidate, peer::PeerRegion* binding);
+  void SetProfileIdentity(std::uint64_t epoch, std::uint64_t region);
   Status Call(const std::vector<std::uint8_t>& request, std::vector<std::uint8_t>* response);
   Status ServeConnection(int fd, const peer::MessageHeader& header);
   Status ReleaseLink(LinkId id);

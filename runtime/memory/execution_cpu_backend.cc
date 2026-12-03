@@ -75,9 +75,11 @@ class UrmaSession final : public execution::Session {
     if (!allocation || !allocation->urma_memory)
       return Status::InvalidState("allocation has no shared CPU URMA memory owner");
     auto s = backend_.Initialize(options_, next_, discovery_, allocation->urma_memory);
-    if (s.ok())
+    if (s.ok()) {
+      backend_.SetProfileIdentity(q.epoch, q.region);
       s = backend_.AttachRegion(reinterpret_cast<void*>(pool.descriptor.base),
                                 pool.descriptor.length, 1, q.candidate, out);
+    }
     if (s.ok() && !q.payload.empty() && std::memcmp(q.payload.data(), out->eid.data(), out->eid.size()) != 0)
       return Status::InvalidState("CPU cache registration differs from the selected EID");
     return s;

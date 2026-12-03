@@ -825,6 +825,23 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
     }
     args.sequence = previous + 1U;
     __atomic_store_n(&wire_sequence, args.sequence, __ATOMIC_RELEASE);
+    if (profile) {
+      if (!status.profile_windows) status.profile_first_sequence = args.sequence;
+      status.profile_last_sequence = args.sequence;
+      ++status.profile_windows;
+    }
+    GatherProfileTraceEntry* trace_entry = nullptr;
+    if (profile && control.profile_trace && GatherProfileSelected(args.sequence)) {
+      auto* entries = reinterpret_cast<GatherProfileTraceEntry*>(control.profile_trace);
+      auto* entry = &entries[worker * kGatherProfileCapacity + GatherProfileSlot(args.sequence)];
+      if (GatherProfileShouldStore(args.sequence, entry->sequence)) trace_entry = entry;
+    }
+    std::optional<BatchGetWorkerProfile> trace_before;
+    std::uint64_t trace_begin = 0U;
+    if (trace_entry) {
+      trace_before = *profile;
+      trace_begin = BatchGetProfileNowNs();
+    }
     args.bytes = args.source_span_count = 0U;
     status.ack_seen = status.cqe_word = 0U;
     GroupedRequest grouped{};
@@ -850,6 +867,10 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
         updates += grouped.updates;
         groups += grouped.plan.GroupCount();
       }
+    }
+    if (trace_entry) {
+      *trace_entry = {args.sequence, ticket.sequence, base,
+                     GatherProfileDelta(*trace_before, *profile, trace_begin, BatchGetProfileNowNs())};
     }
     if (status.result) { status.failed_request = first; break; }
     status.completed_requests += last - first;

@@ -6,6 +6,7 @@
 #include "gather_workspace.h"
 #include "gather_pull_plan.h"
 #include "batch_get_profile.h"
+#include "gather_profile_trace.h"
 #include "batch_get_ticket.h"
 #include "aicpu_urma/control_abi.h"
 #include "cpu_push_get_layout.h"
@@ -38,17 +39,32 @@ struct alignas(64) GatherReadStatus {
   std::uint64_t ready_profile_stamp;
   std::uint32_t ready_profile_first, ready_profile_second;
   std::uint64_t completed_requests, failed_request;
+  // These fields occupy existing padding; the status stride remains 128 B.
+  std::uint64_t profile_first_sequence{}, profile_last_sequence{}, profile_windows{};
 };
 static_assert(sizeof(GatherReadStatus) == 128, "Gather worker status stride changed");
-// Tag the paired profile timestamp. Previous status formats stored the untagged timestamp here.
 constexpr std::uint64_t kGatherReadyProgressCookie = 0xa7b18d3252504731ULL;
+constexpr std::uint64_t kGatherPullProfileCookie = 0xb3a3d0ba50554c31ULL;
+inline std::optional<GatherProfileLink> GatherProfileCorrelation(
+    const GatherReadStatus& status, const BatchGetWorkerProfile& sample,
+    std::uint64_t session, std::uint64_t control_address, std::uint32_t lane,
+    std::uint64_t epoch = 0U, std::uint64_t region = 0U) {
+  if (!session || !control_address || status.magic != kGatherStatusMagic || status.result || !sample.enter_ns ||
+      !status.profile_first_sequence || status.profile_last_sequence < status.profile_first_sequence ||
+      status.profile_windows != status.profile_last_sequence - status.profile_first_sequence + 1U ||
+      (status.ready_profile_stamp != (sample.enter_ns ^ kGatherReadyProgressCookie) &&
+       status.ready_profile_stamp != (sample.enter_ns ^ kGatherPullProfileCookie)))
+    return std::nullopt;
+  return GatherProfileLink{session, control_address, status.sequence,
+      status.profile_first_sequence, status.profile_last_sequence, status.profile_windows, lane, epoch, region};
+}
+// Tag the paired profile timestamp. Previous status formats stored the untagged timestamp here.
 inline std::optional<GatherReadyObservation> GatherReadyProgress(const GatherReadStatus& status,
                                                                  const BatchGetWorkerProfile& sample) {
   if (status.magic != kGatherStatusMagic || status.result || !sample.enter_ns || !sample.ready_queries ||
       status.ready_profile_stamp != (sample.enter_ns ^ kGatherReadyProgressCookie)) return std::nullopt;
   return GatherReadyObservation{status.ready_profile_first, status.ready_profile_second};
 }
-constexpr std::uint64_t kGatherPullProfileCookie = 0xb3a3d0ba50554c31ULL;
 inline void StampGatherPullPlan(GatherReadStatus& status, const BatchGetWorkerProfile& sample,
                                std::uint32_t advances, std::uint32_t groups) {
   status.ready_profile_first = advances;
@@ -64,7 +80,7 @@ inline std::optional<GatherPullObservation> GatherPullProgress(const GatherReadS
 struct alignas(64) GatherExecutionControl {
   std::uint64_t claimed{}, failed{};
   GatherChunkConfig chunks{};
-  std::uint64_t reserved64{};
+  std::uint64_t profile_trace{};
   std::uint32_t address_groups_per_post{kGatherDefaultAddressGroupsPerPost}, reserved32{};
   std::uint64_t reserved[3]{};
   alignas(64) std::uint64_t window_sequence[kGatherMaxWorkers]{};

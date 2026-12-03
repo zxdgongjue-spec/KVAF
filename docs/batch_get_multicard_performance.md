@@ -117,9 +117,54 @@ bash tests/run_remote_cpu_batch_get_multicard_perf.sh "$PWD/build-npu" \
 它代表一个 Get 节点，不是整张图的 256 次 Get 合计，也不是测量窗口的平均或 p99。
 `config.json`、设备原始结果和汇总报告均记录是否开启 profiling，避免混用两种带宽结果。
 
-CPU 服务的 `KVAF_GATHER_PROFILE=1` 独立开启，仍按 lane 保存前 512 个请求并在会话释放时
-输出；它是早期样本，不能与 NPU 末节点快照按序号逐请求配对。需要逐次采样时使用
-[单卡 Gather 定界入口](aicpu_gather_read.md#跨机-ak--多-fe-性能定界)。
+### CPU/NPU 联动采集（Gather）
+
+`--backend gather_read --kernel-profile` 还会在 `device_N.profile.json` 中生成
+`linked_samples` 和 `linked_sampling`。此数据来自共享的、有界 AICPU trace 缓冲，覆盖
+多次 Get 和内部分窗；末节点 `snapshot` 仍作为辅助诊断保留。
+
+两端使用完全相同的关联键：
+
+```text
+(CPU epoch, CPU region, CPU session, CPU control_address, lane, wire sequence)
+```
+
+epoch/region 区分 CPU 服务生命周期和缓存池，避免不同卡或不同阶段复用 session ID、
+地址时误配。CPU 和 AICPU 每 16 个 wire 请求选一个候选，以相同的确定性哈希优先级保留每 lane 最多
+512 条记录，避免仅保留运行初期或末尾。NPU 从预热完成时的 launch/请求序号建立水位，
+通过图节点数恢复每条样本所属的 replay 和节点；只导出整轮回放都位于公共测量窗口
+中间 80% 区间的样本。回放循环仅增加本机时间边界记录，不执行设备 profile 回读。
+没有稳定区间样本时明确报错，可增加 `--seconds` 或减少 `--graph-calls`。
+
+需要用同一版本重编 **CPU 服务、NPU Host/Python 和 AICPU 设备包**，并重启进程。
+状态和执行控制结构的 stride 保持不变，但新字段需配套更新；旧包缺少关联信息时会报错。
+CPU 服务启动时独立启用：
+
+```bash
+KVAF_GATHER_PROFILE=1 ./build-cpu/runtime/kvaf_cpu_service \
+  --listen 0.0.0.0 --port 21110 --gather-threads 6 --gather-mode active \
+  > cpu-gather.log 2>&1
+```
+
+CPU 数据在会话释放时输出 `CPU_GATHER_PROFILE` 和 `CPU_GATHER_THREAD_PROFILE`，
+需等待 NPU Runtime 正常 shutdown 后收集。`CPU_GATHER_PROFILE_BUFFER` 中的 `dropped`
+是有界采样未保留的候选数；NPU 的 `unretained_timed_samples` 单独统计测量区间内的候选损失。
+这些计数用于判断样本覆盖，未保留的请求仍然正常执行。
+
+将同次运行的 CPU 日志放到 NPU 结果主机，按键合并：
+
+```bash
+python tests/python/join_gather_profiles.py \
+  --cpu cpu-gather.log --npu reports/gather-profile-6-7 \
+  --output reports/gather-linked-6-7
+```
+
+- `joined.csv`：一行是同一个 wire 窗口，包含 CPU 拷贝/地址等待/线程协调及 NPU 查询/提交/CQ 等待。
+- `joined.json`：完整配对数据、CPU helper 线程信息和 coverage；保留设备、阶段、replay 和图节点标识。
+
+工具校验请求 ID、数据量、CPU 完成状态和线程记录完整性。缺失或不一致的样本计入 coverage，
+返回非零状态；重复关联键明确报错，不拼接或推测匹配。全部保留样本匹配成功不代表记录了
+全部 Get，请同时查看采样数量和候选损失。两端绝对时间戳不对齐，合并只比较各自的持续时间。
 
 ## 查看帮助和结果
 

@@ -6,12 +6,16 @@ from functools import partial
 
 from .get_graph import captured_get_nodes
 from .get_options import parallelism_field
+from .gather_profile_link import PROFILE_EDGE_FRACTION
 
 
 def run_worker(kvaf, torch, args, runtime, execution, output,
-               make_plan, submit, check_output, collect_profile=None):
+               make_plan, submit, check_output, collect_profile=None, begin_profile=None):
     if args.kernel_profile and collect_profile is None:
         raise ValueError("profiled multi-card worker requires a profile collector")
+    linked = args.kernel_profile and args.backend == "gather_read"
+    if linked and begin_profile is None:
+        raise ValueError("linked Gather profiling requires a pre-measurement watermark")
     control = args.contention_control_dir
     device = args.device_id
     stream = torch.npu.current_stream()
@@ -29,6 +33,8 @@ def run_worker(kvaf, torch, args, runtime, execution, output,
             graph.replay()
             graph.synchronize()
 
+        profile_start = begin_profile(leases[-1]) if linked else None
+        stable = dict(first=0, last=0)
         print(f"MULTICARD_READY device={device}", flush=True)
         (control / f"ready_{device}").touch()
         while not (control / "start.json").exists():
@@ -36,17 +42,25 @@ def run_worker(kvaf, torch, args, runtime, execution, output,
                 raise RuntimeError("multi-card run aborted before start")
             time.sleep(0.02)
         window = json.loads((control / "start.json").read_text())
+        margin = (window["stop"] - window["start"]) * PROFILE_EDGE_FRACTION
+        stable_begin, stable_end = window["start"] + margin, window["stop"] - margin
         remaining = window["start"] - time.monotonic()
         if remaining > 0:
             time.sleep(remaining)
         begin = time.monotonic()
         batches = 0
-        while time.monotonic() < window["stop"]:
+        while (replay_begin := time.monotonic()) < window["stop"]:
             if (control / "abort").exists():
                 raise RuntimeError("multi-card run aborted during measurement")
             graph.replay()
             graph.synchronize()
             batches += 1
+            if linked:
+                replay_end = time.monotonic()
+                if replay_begin >= stable_begin and replay_end <= stable_end:
+                    if not stable["first"]:
+                        stable.update(first=batches, host_start=replay_begin)
+                    stable.update(last=batches, host_end=replay_end)
         end = time.monotonic()
         if not batches:
             raise RuntimeError("worker missed the measurement window")
@@ -70,6 +84,11 @@ def run_worker(kvaf, torch, args, runtime, execution, output,
         if args.kernel_profile:
             # Keep the timed replay loop free of Host readback. The final
             # node's lease is still alive and no later replay overwrites it.
-            result.update(collect_profile(leases[-1]))
+            if linked:
+                measurement = dict(profile_start=profile_start, stable_replays=stable,
+                                   window=window, batches=batches)
+                result.update(collect_profile(leases[-1], measurement=measurement))
+            else:
+                result.update(collect_profile(leases[-1]))
     args.contention_result.write_text(json.dumps(result, indent=2) + "\n")
     print("MULTICARD_RESULT " + " ".join(f"{k}={v}" for k, v in result.items()), flush=True)

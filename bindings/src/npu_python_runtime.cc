@@ -379,6 +379,19 @@ py::dict BatchGetProfileDict(const BatchGetProfile& profile) {
         worker["ready_advances"] = progress->ready_advances;
         worker["planned_groups"] = progress->planned_groups;
       }
+      if (const auto& link = profile.gather_links[index]) {
+        py::dict identity;
+        identity["session"] = link->session;
+        identity["epoch"] = link->epoch;
+        identity["region"] = link->region;
+        identity["control_address"] = link->control_address;
+        identity["lane"] = link->lane;
+        identity["launch_sequence"] = link->launch_sequence;
+        identity["first_sequence"] = link->first_sequence;
+        identity["last_sequence"] = link->last_sequence;
+        identity["windows"] = link->windows;
+        worker["gather_link"] = std::move(identity);
+      }
     }
     worker["scatter_copies"] = sample.scatter_copies;
     workers.append(worker);
@@ -961,11 +974,41 @@ class NpuPythonRuntime final {
         detailed.workers.push_back(profile.aicpu_profile);
         detailed.gather_ready_progress[0] = profile.gather_ready_progress;
         detailed.gather_pull_progress[0] = profile.gather_pull_progress;
+        detailed.gather_links[0] = profile.gather_link;
         auto fields = BatchGetProfileDict(detailed);
         auto workers = fields["workers"].cast<py::list>();
         auto stages = workers[0].cast<py::dict>();
         stages["worker"] = core;
         item["stages"] = stages;
+        if (profile.gather_link) {
+          item["gather_link"] = stages["gather_link"];
+          item["gather_trace_stride"] = kGatherProfileStride;
+          item["gather_trace_capacity"] = kGatherProfileCapacity;
+          py::list trace;
+          for (const auto& entry : profile.gather_trace) {
+            auto link = *profile.gather_link;
+            link.launch_sequence = entry.launch_sequence;
+            link.first_sequence = link.last_sequence = entry.sequence;
+            link.windows = 1U;
+            BatchGetProfile measured{};
+            measured.worker_count = 1;
+            measured.workers.push_back(entry.profile);
+            measured.gather_links[0] = link;
+            auto fields = BatchGetProfileDict(measured);
+            auto record = fields["workers"].cast<py::list>()[0].cast<py::dict>();
+            record["worker"] = core;
+            py::dict sample;
+            sample["gather_link"] = record["gather_link"];
+            sample["sequence"] = entry.sequence;
+            sample["launch_sequence"] = entry.launch_sequence;
+            sample["window_base"] = entry.window_base;
+            sample["device_start_ns"] = entry.profile.enter_ns;
+            sample["device_finish_ns"] = entry.profile.exit_ns;
+            sample["stages"] = std::move(record);
+            trace.append(std::move(sample));
+          }
+          item["gather_trace"] = std::move(trace);
+        }
       }
       item["kernel_start_cycle"] = profile.kernel_start_cycle;
       item["setup_done_cycle"] = profile.setup_done_cycle;

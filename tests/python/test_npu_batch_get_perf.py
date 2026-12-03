@@ -47,6 +47,7 @@ from utils.backend import detect_torch_backend
 from utils.batch_get_csv import BatchGetCsv, write_csv
 from utils.batch_get_workload import generate_request_plan, sort_request_plan_prefix, token_pattern
 from utils.dsa_keys import build_dsa_keys
+from utils.gather_profile_link import profile_watermark, select_linked_samples
 from utils.get_graph import (GraphInputs, captured_get, captured_get_nodes,
                              captured_get_resources, validate_aiv_gather_scatter_graphs, validate_graph_inputs)
 from utils.get_options import (
@@ -467,7 +468,7 @@ def gather_worker_timeline(execution, profiles):
     return rows
 
 
-def write_contention_profile(args, runtime, lease):
+def write_contention_profile(args, runtime, lease, measurement=None):
     """Read the last completed graph node outside the sustained timing window."""
     snapshot = profile_snapshot(args, runtime, graph_lease=lease)
     metadata = dict(device=args.device_id, backend=args.backend, execution="graph",
@@ -476,6 +477,15 @@ def write_contention_profile(args, runtime, lease):
     print("MULTICARD_PROFILE_CONTRACT " + format_fields(metadata), flush=True)
     details = []
     record = dict(metadata, snapshot=snapshot)
+    linked_metadata = {}
+    if args.backend == "gather_read":
+        if measurement is None:
+            raise RuntimeError("Gather profiling requires a linked measurement window")
+        record["linked_samples"], record["linked_sampling"] = select_linked_samples(
+            snapshot, measurement, args.contention_graph_calls)
+        linked_metadata = dict(linked_profile_scope=record["linked_sampling"]["scope"],
+                               linked_samples=len(record["linked_samples"]))
+        print("MULTICARD_GATHER_LINKED " + format_fields(record["linked_sampling"]), flush=True)
     if uses_aicpu(args):
         print_aicpu_details(args, "graph", [snapshot], details)
         if args.backend == "gather_read":
@@ -496,7 +506,8 @@ def write_contention_profile(args, runtime, lease):
     write_csv(csv_path, (*labels, "kind", "name", "metric", "value"),
               [dict(labels, kind=kind, name=name, metric=metric, value=value)
                for kind, name, metric, value in details])
-    return dict(profile_scope=metadata["profile_scope"], profile_json=str(json_path), profile_csv=str(csv_path))
+    return dict(profile_scope=metadata["profile_scope"], profile_json=str(json_path), profile_csv=str(csv_path),
+                **linked_metadata)
 
 
 def check_multiple_graphs(args, runtime, torch, kvaf, make_plan, device_table,
@@ -1369,7 +1380,8 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
 
             run_worker(kvaf, torch, args, runtime, execution, output,
                        create_request_plan, submit, check,
-                       collect_profile=lambda lease: write_contention_profile(args, runtime, lease))
+                       collect_profile=lambda lease, **kwargs: write_contention_profile(args, runtime, lease, **kwargs),
+                       begin_profile=lambda lease: profile_watermark(profile_snapshot(args, runtime, graph_lease=lease)))
             return 0
 
         kernel_contract = ("kernel=first_worker_entry_to_last_worker_exit kernel_includes_cpu_and_network_waits=1 "

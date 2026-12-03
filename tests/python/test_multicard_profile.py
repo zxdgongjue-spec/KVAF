@@ -91,7 +91,8 @@ class MulticardProfile(unittest.TestCase):
                 ])
                 graph = Mock(validated=False)
                 torch = SimpleNamespace(npu=SimpleNamespace(current_stream=lambda: "stream"))
-                clock = Mock(side_effect=[1.0, 1.0, 1.1, 1.5, 2.1, 2.1])
+                clock = Mock(side_effect=([1.0, 1.0, 1.1, 1.2, 1.5, 1.6, 2.1, 2.1] if enabled else
+                                          [1.0, 1.0, 1.1, 1.5, 2.1, 2.1]))
                 active = []
 
                 @contextmanager
@@ -102,18 +103,23 @@ class MulticardProfile(unittest.TestCase):
                     finally:
                         active.clear()
 
-                def collect(lease):
+                def collect(lease, measurement=None):
                     self.assertTrue(active)
                     self.assertTrue(graph.validated)
                     self.assertEqual(lease, 43)
-                    self.assertEqual(clock.call_count, 6)
+                    self.assertEqual(clock.call_count, 8 if enabled else 6)
+                    if enabled:
+                        self.assertEqual(measurement["batches"], 2)
+                        self.assertEqual(measurement["stable_replays"],
+                                         dict(first=1, last=2, host_start=1.1, host_end=1.6))
                     return dict(profile_scope="last_node_last_replay")
 
                 collector = Mock(side_effect=collect)
                 with (patch.object(multicard, "captured_get_nodes", side_effect=capture),
                       patch.object(multicard.time, "monotonic", clock), redirect_stdout(StringIO())):
                     multicard.run_worker(object(), torch, args, Mock(), Mock(get_kwargs={}), "output",
-                                         Mock(side_effect=["plan0", "plan1"]), Mock(), Mock(), collector)
+                                         Mock(side_effect=["plan0", "plan1"]), Mock(), Mock(), collector,
+                                         begin_profile=Mock(return_value=dict(stride=16, capacity=512)))
                 result = json.loads(args.contention_result.read_text())
                 self.assertEqual(result["profiling_enabled"], enabled)
                 self.assertEqual(result["batches"], 2)
@@ -137,10 +143,23 @@ class MulticardProfile(unittest.TestCase):
             snapshot = [dict(device_start_ns=1000, device_finish_ns=21000, stages=stages),
                         dict(device_start_ns=2000, device_finish_ns=24000,
                              stages=dict(stages, ready_queries=10))]
+            lanes = {}
+            for lane, worker in enumerate(snapshot):
+                identity = dict(epoch=101, region=5, session=17, control_address=4096 + lane * 64, lane=lane,
+                                launch_sequence=116, first_sequence=16, last_sequence=16, windows=1)
+                worker.update(gather_link=identity, gather_trace_stride=16, gather_trace_capacity=512)
+                worker["gather_trace"] = [dict(
+                    gather_link=dict(identity, launch_sequence=104), launch_sequence=104,
+                    sequence=16, window_base=0, stages=worker["stages"],
+                    device_start_ns=1000, device_finish_ns=21000)]
+                lanes[lane] = dict(identity, launch_sequence=100, last_sequence=0)
+            measurement = dict(profile_start=dict(launch_sequence=100, stride=16, capacity=512, lanes=lanes),
+                               batches=2, window=dict(start=1, stop=3),
+                               stable_replays=dict(first=1, last=2, host_start=1.3, host_end=2.5))
             runtime = Mock()
             runtime.batch_get_kernel_profile.return_value = snapshot
             with redirect_stdout(StringIO()):
-                paths = perf.write_contention_profile(args, runtime, 43)
+                paths = perf.write_contention_profile(args, runtime, 43, measurement=measurement)
             runtime.batch_get_kernel_profile.assert_called_once_with(graph_lease=43)
             record = json.loads(Path(paths["profile_json"]).read_text())
             self.assertEqual(record["snapshot"], snapshot)
@@ -149,6 +168,8 @@ class MulticardProfile(unittest.TestCase):
             self.assertIsNone(record["kernel_profile_clock_mhz"])
             self.assertEqual(record["kernel_breakdown"]["last_worker"], 1)
             self.assertEqual(record["kernel_breakdown"]["kernel_ns"], 23000)
+            self.assertEqual(len(record["linked_samples"]), 2)
+            self.assertEqual(record["linked_samples"][0]["graph_node"], 3)
             with Path(paths["profile_csv"]).open() as source:
                 rows = list(csv.DictReader(source))
             counts = {row["name"]: row["value"] for row in rows

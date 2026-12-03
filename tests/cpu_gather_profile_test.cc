@@ -1,4 +1,5 @@
 #include "cpu_gather_executor.h"
+#include "gather_profile_trace.h"
 
 #include <algorithm>
 #include <atomic>
@@ -149,11 +150,32 @@ void TestMissingAddressesAndRecovery() {
   CHECK(recovered.address_wait_ns == 0U && recovered.address_waits == 0U);
 }
 
+void TestDistributedSamplingPolicy() {
+  std::vector<std::uint64_t> ascending(kGatherProfileCapacity), descending(kGatherProfileCapacity);
+  constexpr auto kCandidates = kGatherProfileStride * kGatherProfileCapacity * 4U;
+  const auto keep = [](auto& retained, std::uint64_t sequence) {
+    if (!GatherProfileSelected(sequence)) return;
+    const auto slot = GatherProfileSlot(sequence);
+    CHECK(slot < retained.size());
+    if (GatherProfileShouldStore(sequence, retained[slot])) retained[slot] = sequence;
+  };
+  for (std::uint64_t sequence = 0; sequence <= kCandidates; ++sequence) keep(ascending, sequence);
+  for (auto sequence = kCandidates; sequence > 0; --sequence) keep(descending, sequence);
+  CHECK(ascending == descending);
+  CHECK(std::any_of(ascending.begin(), ascending.end(), [](auto sequence) {
+    return sequence && sequence < kCandidates / 4U;
+  }));
+  CHECK(std::any_of(ascending.begin(), ascending.end(), [](auto sequence) {
+    return sequence > kCandidates * 3U / 4U;
+  }));
+}
+
 }  // namespace
 
 int main() {
   TestCopyAndReset();
   TestGroupedHelpers();
   TestMissingAddressesAndRecovery();
+  TestDistributedSamplingPolicy();
   std::cout << "CPU Gather: copy/wait attribution, helpers, disabled profiling and replay reset passed\n";
 }

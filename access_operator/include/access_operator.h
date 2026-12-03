@@ -11,6 +11,7 @@
 #include "requests.h"
 #include "execution_resources.h"
 #include "batch_get_profile.h"
+#include "gather_profile_trace.h"
 #include "status.h"
 #include "scatter_batch_get_profile.h"
 #include "types.h"
@@ -233,6 +234,8 @@ struct BatchGetKernelProfile {
   std::uint64_t ubmem_drain_cycles{0};
   std::optional<GatherReadyObservation> gather_ready_progress{};
   std::optional<GatherPullObservation> gather_pull_progress{};
+  std::optional<GatherProfileLink> gather_link{};
+  std::vector<GatherProfileTraceEntry> gather_trace;
 };
 
 // Gather timeline; CPU wait and payload READ overlap when chunk mode is active.

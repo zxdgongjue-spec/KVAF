@@ -28,6 +28,8 @@ struct Fixture {
   std::vector<int32_t> indices, offsets, rows;
   std::vector<GatherReadStatus> reports;
   std::vector<BatchGetWorkerProfile> profiles;
+  std::vector<GatherProfileTraceEntry> trace;
+  std::vector<uint64_t> trace_sequences, trace_launches;
   std::vector<std::unique_ptr<peer::CpuGatherExecutor>> cpu;
   std::array<uint64_t, 8> last{}, calls{};
   std::array<std::thread, 8> cpu_tasks;
@@ -43,7 +45,8 @@ struct Fixture {
       : capacity(n), workers(w), window(c), token(bytes),
         local(GatherWorkspaceBytes(w, c) / 64), remote(GatherRemoteWorkspaceBytes(bytes, w, c) / 64),
         source(std::size_t(n) * bytes), output(source.size()), addresses(n), indices(n), offsets(n), rows(n),
-        reports(w), profiles(w) {
+        reports(w), profiles(w), trace(w * kGatherProfileCapacity),
+        trace_sequences(trace.size()), trace_launches(trace.size()) {
     current = this;
     session->state.worker_count = w;
     session->state.data_jettys = jettys;
@@ -72,6 +75,7 @@ struct Fixture {
     g.output = reinterpret_cast<uint64_t>(output.data()); g.output_extent = output.size();
     g.core_status = reinterpret_cast<uint64_t>(reports.data()); g.profile = reinterpret_cast<uint64_t>(profiles.data());
     g.execution_control = reinterpret_cast<uint64_t>(&control); g.scratch = reinterpret_cast<uint64_t>(local.data());
+    control.profile_trace = reinterpret_cast<uint64_t>(trace.data());
     g.source_descriptor = g.scratch + kGatherDescriptorOffset;
     g.remote_staging = reinterpret_cast<uint64_t>(remote.data());
     g.remote_descriptor = g.remote_staging + GatherStagingBytes(token, workers, window);
@@ -81,6 +85,13 @@ struct Fixture {
   void Gather(uint32_t worker) {
     auto* c = reinterpret_cast<peer::GatherControl*>(args.gather.remote_notify) + worker;
     CHECK(c->notify > last[worker]); last[worker] = c->notify; ++calls[worker];
+    if (GatherProfileSelected(c->notify)) {
+      const auto slot = worker * kGatherProfileCapacity + GatherProfileSlot(c->notify);
+      if (GatherProfileShouldStore(c->notify, trace_sequences[slot])) {
+        trace_sequences[slot] = c->notify;
+        trace_launches[slot] = launches;
+      }
+    }
     auto* descriptor = reinterpret_cast<peer::GatherDescriptorHeader*>(c->command);
     CHECK(descriptor->sequence == c->notify);
     CHECK(descriptor->span_count <= GatherLaneCapacity(workers, window));
@@ -95,6 +106,8 @@ struct Fixture {
     peer::FinishGatherCopy(*c, c->notify, success, descriptor);
   }
   void Run(int32_t n, bool success = true, bool direct = false) {
+    const auto before_sequences = last;
+    const auto before_calls = calls;
     count = n; ++launches;
     pending_wrs.fill(0); peak_wrs.fill(0); cq_waits.fill(0);
     queue_wrs.fill(0); max_read_bytes.fill(0);
@@ -111,6 +124,29 @@ struct Fixture {
     for (uint32_t w = 0; w < workers; ++w) {
       CHECK(reports[w].magic == kGatherStatusMagic && reports[w].sequence == launches && reports[w].result == 0);
       CHECK(reports[w].failed_request == UINT64_MAX);
+      const auto windows = calls[w] - before_calls[w];
+      const auto identity = GatherProfileCorrelation(reports[w], profiles[w], 17,
+          args.gather.remote_notify + w * sizeof(peer::GatherControl), w, 31, 52);
+      CHECK(identity.has_value() == (windows != 0));
+      if (identity) {
+        CHECK(identity->first_sequence == before_sequences[w] + 1);
+        CHECK(identity->last_sequence == last[w] && identity->windows == windows);
+        CHECK(identity->launch_sequence == launches && identity->session == 17 && identity->lane == w);
+        CHECK(identity->epoch == 31 && identity->region == 52);
+        for (std::size_t i = 0; i < kGatherProfileCapacity; ++i) {
+          const auto slot = w * kGatherProfileCapacity + i;
+          const auto& entry = trace[slot];
+          CHECK(entry.sequence == trace_sequences[slot]);
+          if (!entry.sequence) continue;
+          CHECK(entry.launch_sequence == trace_launches[slot]);
+          if (entry.launch_sequence != launches) continue;
+          CHECK(entry.window_base < uint32_t(n) && entry.profile.spans > 0);
+          CHECK(entry.profile.bytes == entry.profile.spans * token);
+          CHECK(entry.profile.exit_ns >= entry.profile.enter_ns);
+          const auto& p = entry.profile;
+          CHECK(p.request_ns + p.source_write_ns + p.notify_ns + p.read_ns + p.ack_ns <= p.exit_ns - p.enter_ns);
+        }
+      }
       completed += reports[w].completed_requests; spans += profiles[w].spans;
       CHECK(pending_wrs[w] == 0 &&
             peak_wrs[w] <= ResolveGatherReadWaveWrs(args.gather.read_wave_wrs, uint32_t(n)));
@@ -232,6 +268,17 @@ bool PostOrderedWrites(Queue& q, const UmdkTransfer* transfers, std::uint32_t co
 }
 
 int main() {
+  // A configured trace buffer must remain untouched by unprofiled launches.
+  { Fixture f(64, 1, 4096);
+    f.args.gather.profile = 0;
+    f.count = 64;
+    for (uint64_t launch = 0; launch < kGatherProfileStride; ++launch) {
+      CHECK(ExecuteGatherRead(&f.args) == 0);
+      for (auto& task : f.cpu_tasks) if (task.joinable()) task.join();
+    }
+    CHECK(f.reports[0].completed_requests == 64 && f.reports[0].profile_windows == 0);
+    CHECK(std::all_of(f.trace.begin(), f.trace.end(), [](const auto& entry) { return !entry.sequence; }));
+  }
   for (uint32_t workers : {1U, 5U, 8U}) for (uint32_t window : {4096U, 65536U, 131072U}) {
     Fixture f(270001, workers, window);
     for (int32_t n : {0, 1, 31, 32, 4095, 4096, 4097, 65537, 270001, 0, 1}) f.Run(n);

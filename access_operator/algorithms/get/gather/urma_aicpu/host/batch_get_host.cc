@@ -39,6 +39,12 @@ struct BatchGetTransport::Impl {
   void* status_host{nullptr};
   void* profile_device{nullptr};
   void* profile_host{nullptr};
+  void* trace_device{nullptr};
+  void* trace_host{nullptr};
+  std::uint64_t cpu_session{}, cpu_epoch{}, cpu_region{};
+  std::size_t TraceBytes() const {
+    return session.config().workers * kGatherProfileCapacity * sizeof(GatherProfileTraceEntry);
+  }
   using Invocation = AicpuGetInvocation;
   ExecutionViewState views;
   Invocation default_invocation{this};
@@ -247,7 +253,19 @@ Status BatchGetTransport::SetKernelProfiling(bool enabled) {
     ready = kvaf::detail::AllocateAicpuProfiles(&impl_->profile_device, &impl_->profile_host,
         impl_->ProfileBytes());
     if (!ready.ok()) return ready;
+    if (!impl_->trace_device && aclrtMalloc(&impl_->trace_device, impl_->TraceBytes(),
+                                           ACL_MEM_MALLOC_NORMAL_ONLY) != ACL_SUCCESS)
+      return Internal("cannot allocate Gather correlation trace");
+    if (!impl_->trace_host && aclrtMallocHost(&impl_->trace_host, impl_->TraceBytes()) != ACL_SUCCESS)
+      return Internal("cannot allocate Gather correlation trace Host buffer");
+    if (aclrtMemset(impl_->trace_device, impl_->TraceBytes(), 0, impl_->TraceBytes()) != ACL_SUCCESS)
+      return Internal("cannot reset Gather correlation trace");
   }
+  const auto trace_address = enabled ? reinterpret_cast<std::uint64_t>(impl_->trace_device) : 0U;
+  auto* trace_control = static_cast<std::uint8_t*>(impl_->control) + offsetof(GatherExecutionControl, profile_trace);
+  if (aclrtMemcpy(trace_control, sizeof(trace_address), &trace_address, sizeof(trace_address),
+                  ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS)
+    return Internal("cannot configure Gather correlation trace");
   impl_->profiling = enabled;
   impl_->invocation->profile_submitted = impl_->invocation->profile_complete = false;
   return Status::OK();
@@ -269,9 +287,25 @@ Status BatchGetTransport::CopyKernelProfiles(std::vector<BatchGetKernelProfile>*
                   view.completion.bytes, ACL_MEMCPY_DEVICE_TO_HOST) != ACL_SUCCESS)
     return Internal("cannot read Gather ready progress counters");
   const auto* reports = static_cast<const GatherReadStatus*>(view.completion.host);
+  if (impl_->trace_device && aclrtMemcpy(impl_->trace_host, impl_->TraceBytes(), impl_->trace_device,
+                                       impl_->TraceBytes(), ACL_MEMCPY_DEVICE_TO_HOST) != ACL_SUCCESS)
+    return Internal("cannot read Gather correlation trace");
+  const auto controls = view.remote_workspace.base +
+      GatherStagingBytes(view.options.token_bytes, view.options.workers, view.options.window_capacity) +
+      view.options.workers * GatherLaneDescriptorBytes(view.options.workers, view.options.window_capacity);
   for (unsigned w = 0; w < view.options.workers; ++w) {
     (*profiles)[w].gather_ready_progress = GatherReadyProgress(reports[w], (*profiles)[w].aicpu_profile);
     (*profiles)[w].gather_pull_progress = GatherPullProgress(reports[w], (*profiles)[w].aicpu_profile);
+    (*profiles)[w].gather_link = GatherProfileCorrelation(reports[w], (*profiles)[w].aicpu_profile,
+        impl_->cpu_session, controls + w * sizeof(peer::GatherControl), w, impl_->cpu_epoch, impl_->cpu_region);
+    (*profiles)[w].gather_trace.clear();
+    if (impl_->trace_host) {
+      const auto* entries = static_cast<const GatherProfileTraceEntry*>(impl_->trace_host) + w * kGatherProfileCapacity;
+      for (std::size_t i = 0; i < kGatherProfileCapacity; ++i)
+        if (entries[i].sequence) (*profiles)[w].gather_trace.push_back(entries[i]);
+      auto& trace = (*profiles)[w].gather_trace;
+      std::sort(trace.begin(), trace.end(), [](const auto& a, const auto& b) { return a.sequence < b.sequence; });
+    }
   }
   return Status::OK();
 }
@@ -310,6 +344,9 @@ Status BatchGetTransport::Initialize(const RemoteRegionDesc& region) {
         "read_wave_mode=fixed window_capacity=%u address_groups_per_post=%u\n",
         workers, impl_->read_wave_wrs, impl_->window_capacity, initial.address_groups_per_post);
   impl_->region = region;
+  impl_->cpu_session = workspace.session_id;
+  impl_->cpu_epoch = workspace.epoch;
+  impl_->cpu_region = workspace.region_id;
   impl_->remote_workspace = {workspace.base, workspace.length, 0, DeviceKind::kCpu};
   auto& state = impl_->execution;
   state.status_bytes = impl_->session.config().workers * sizeof(GatherReadStatus);
@@ -338,9 +375,14 @@ Status BatchGetTransport::Shutdown() {
   if (impl_->status_host) (void)aclrtFreeHost(impl_->status_host);
   if (impl_->profile_device) (void)aclrtFree(impl_->profile_device);
   if (impl_->profile_host) (void)aclrtFreeHost(impl_->profile_host);
+  if (impl_->trace_device) (void)aclrtFree(impl_->trace_device);
+  if (impl_->trace_host) (void)aclrtFreeHost(impl_->trace_host);
   if (impl_->execution.status) (void)aclrtFree(impl_->execution.status);
   impl_->workspace = impl_->status_host = nullptr;
   impl_->profile_device = impl_->profile_host = nullptr;
+  impl_->trace_device = impl_->trace_host = nullptr;
+  impl_->cpu_session = 0U;
+  impl_->cpu_epoch = impl_->cpu_region = 0U;
   impl_->execution = {};
   impl_->remote_workspace = {};
   impl_->control = nullptr;
@@ -527,6 +569,9 @@ Status BatchGetTransport::LaunchPrepared(const BatchGetExecRequest& exec,
     for (unsigned w = 0; w < workers; ++w) {
       profile->gather_ready_progress[w] = GatherReadyProgress(reports[w], profile->workers[w]);
       profile->gather_pull_progress[w] = GatherPullProgress(reports[w], profile->workers[w]);
+      const auto& owner = *static_cast<const Impl*>(call.owner);
+      profile->gather_links[w] = GatherProfileCorrelation(reports[w], profile->workers[w],
+          owner.cpu_session, controls + w * sizeof(peer::GatherControl), w, owner.cpu_epoch, owner.cpu_region);
     }
     const auto end = BatchGetProfileNowNs();
     profile->finish_ns = end - stamp;

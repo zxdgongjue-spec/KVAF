@@ -96,8 +96,8 @@ read   = read_setup + wr_build + ready_wait + post + cq_wait + read_other
 ## 跨机 A+K / 多 FE 性能定界
 
 本节命令使用单卡 `run_remote_cpu_batch_get_perf.sh`。多卡控制器也支持
-`--kernel-profile`，但只在窗口结束后读取末次回放的末节点，见
-[多卡设备打点](batch_get_multicard_performance.md#多卡设备打点)。
+`--kernel-profile`，可在稳定测量区间按请求标识关联 CPU/NPU 样本，见
+[CPU/NPU 联动采集](batch_get_multicard_performance.md#cpunpu-联动采集gather)。
 
 先固定请求数、随机种子、源/输出分布、worker 和线程预算，分别测单 FE A、单 FE B、
 双 FE A+B。双 FE 不一定缩短整个请求：完成时间由最后完成的 worker 决定，CPU 内存、
@@ -137,10 +137,12 @@ bash tests/run_remote_cpu_batch_get_perf.sh build-npu \
 正式带宽再单独测去掉 `--kernel-profile`、CPU 不设置 `KVAF_GATHER_PROFILE` 的结果，
 评估打点开销；诊断耗时包含计时本身的开销。
 
-CPU 侧不在请求热路径打印日志，每个 lane 预分配保存前 512 个样本，在会话释放或服务
+CPU 侧不在请求热路径打印日志。CPU 与 NPU 使用相同策略：每 16 个 wire 请求选一个候选，
+通过确定性哈希优先级在每个 lane 的 512 个槽位中保留分布在运行期的样本。在会话释放或服务
 正常关闭时输出 `CPU_GATHER_PROFILE` 和 `CPU_GATHER_THREAD_PROFILE`。
 压测退出并正常释放 Runtime 后再收集日志；强制杀进程可能丢失尚未输出的样本。
-检查 `CPU_GATHER_PROFILE_BUFFER` 的 `dropped`，必要时缩短运行。一次 Get 有多个内存窗时，
+检查 `CPU_GATHER_PROFILE_BUFFER` 的 `samples`、`stride` 和 `dropped`；`dropped` 是未保留的
+采样候选数。一次 Get 有多个内存窗时，
 每个窗都会产生 CPU 请求，CPU `sequence` 不能直接当作压测的 sample 编号。
 
 ### 如何判读
@@ -172,7 +174,7 @@ python tests/python/analyze_gather_cpu_profile.py cpu-gather-two-fe.log --sgl 6 
   -o reports/gather-two-fe/cpu-summary.csv
 ```
 
-CPU 按 `(session, lane, sequence)` 查原始线程日志；NPU 先看 `kernel_breakdown.csv`
+CPU 按 `(epoch, region, session, control_address, lane, sequence)` 查原始线程日志；NPU 先看 `kernel_breakdown.csv`
 的 `last_worker` 和 `worker_timeline.csv` 的起止偏移，再对照
 `BATCH_GET_PROFILE_WORKER`。该日志和 `profile.csv` 还按 worker 输出
 `ready_queries_mean`、`ready_no_advance_mean`（grouped 有效样本）、`read_wqes_mean`、

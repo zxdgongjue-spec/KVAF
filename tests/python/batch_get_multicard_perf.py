@@ -178,7 +178,7 @@ def write_summary(directory, isolated, concurrent, config=None):
         "seconds", "graphs", "graph_calls", "graph_api", "graph_replays", "warmup", "seed", "source_access_pattern", "output_access_pattern", "sort_input_indices", "peer", "ddr_bytes_per_device", "peak_concurrent_ddr_bytes",
         "jettys_per_core", "max_inflight_total", "gather_ddr_bytes", "scatter_hbm_bytes", "gather_read_wave_wrs",
         "jettys_per_worker",
-        "kernel_profile", "kernel_profile_clock_mhz", "profile_scope",
+        "kernel_profile", "kernel_profile_clock_mhz", "profile_scope", "linked_profile_scope",
     ) if key in config}
     if config.get("backend") == "gather_read":
         metadata.update(gather_read_wave_settings(argparse.Namespace(**config)))
@@ -252,6 +252,10 @@ def write_summary(directory, isolated, concurrent, config=None):
                    "各阶段目录的 device_N.profile.json 保存最后一轮回放末节点的原始快照，",
                    "device_N.profile.csv 保存分段和 worker/core 指标，详细文本见 device_N.log。",
                    "快照在测量窗口结束后、图租约释放前回读；不是整个测量窗口的分位数统计。", ""]
+        if config.get("backend") == "gather_read":
+            report += ["Gather 的 linked_samples 保存稳定测量区间内按请求标识抽样的窗口，",
+                       "用 join_gather_profiles.py 与同次运行的 CPU 服务日志逐请求合并。",
+                       "linked_sampling 记录采样范围、样本数及有界缓冲未保留的候选数。", ""]
     (directory / "report.md").write_text("\n".join(report))
     print("MULTICARD_AGGREGATE " + " ".join(f"{k}={v:.3f}" for k, v in aggregate.items()))
     print(f"MULTICARD_REPORT path={directory / 'report.md'}")
@@ -360,7 +364,9 @@ def main(argv=None):
     directory.mkdir(parents=True)
     config = vars(args).copy()
     config.update(graph_api="acl", graphs=1,
-                  profile_scope="last_node_last_replay" if args.kernel_profile else "off")
+                  profile_scope="last_node_last_replay" if args.kernel_profile else "off",
+                  linked_profile_scope="linked_stable_window_samples"
+                  if args.kernel_profile and args.backend == "gather_read" else "off")
     config.pop("summarize")
     config.pop("parallelism")
     config.pop("aicpu_workers" if field == "aiv_cores" else "aiv_cores")

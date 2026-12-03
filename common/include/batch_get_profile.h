@@ -32,6 +32,13 @@ struct GatherPullObservation {
   std::uint32_t ready_advances{}, planned_groups{};
 };
 
+struct GatherProfileLink {
+  std::uint64_t session{}, control_address{}, launch_sequence{};
+  std::uint64_t first_sequence{}, last_sequence{}, windows{};
+  std::uint32_t lane{};
+  std::uint64_t epoch{}, region{};
+};
+
 // Caller-owned result, valid after a successful synchronous AICPU BatchGet.
 struct BatchGetProfile {
   std::uint64_t prepare_ns{}, launch_ns{}, status_enqueue_ns{};
@@ -41,6 +48,7 @@ struct BatchGetProfile {
   // Only Gather uses these diagnostics, with at most eight workers.
   std::array<std::optional<GatherReadyObservation>, 8> gather_ready_progress{};
   std::array<std::optional<GatherPullObservation>, 8> gather_pull_progress{};
+  std::array<std::optional<GatherProfileLink>, 8> gather_links{};
 };
 
 // Host-only trace for one Python BatchGet call. RuntimeCore borrows this only

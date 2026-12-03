@@ -11,6 +11,7 @@
 #include "cpu_gather.h"
 #include "cpu_gather_executor.h"
 #include "gather_workspace.h"
+#include "gather_profile_trace.h"
 #include "cpu_service/push/cpu_push_get_worker.h"
 #include "cpu_service/push/aiv_cpu_push_get_worker.h"
 #include "cpu_pull_urma.h"
@@ -458,7 +459,8 @@ class CpuGatherWorker {
                   void* workspace_memory = nullptr, uint64_t workspace_base = 0U,
                   uint64_t workspace_bytes = 0U, uint64_t session_id = 0U,
                   uint32_t lane = 0U,
-                  peer::GatherReadMode read_mode = peer::GatherReadMode::kAicpu)
+                  peer::GatherReadMode read_mode = peer::GatherReadMode::kAicpu,
+                  uint64_t profile_epoch = 0U, uint64_t profile_region = 0U)
       : memory_(static_cast<std::uint8_t*>(workspace_memory ? workspace_memory : memory)),
         base_(workspace_memory ? workspace_base : base),
         bytes_(workspace_memory ? workspace_bytes : bytes),
@@ -466,13 +468,13 @@ class CpuGatherWorker {
             (control_address ? control_address - base_ : peer::GatherControlOffset(bytes_)))),
         executor_(memory, base, threads, min_bytes, ToGatherWaitMode(mode), memory_, base_,
                   read_mode), mode_(mode),
-        session_id_(session_id), lane_(lane),
+        session_id_(session_id), profile_epoch_(profile_epoch), profile_region_(profile_region), lane_(lane),
         max_spans_(read_mode == peer::GatherReadMode::kAiv ? peer::kMaxGatherSpans : UINT32_MAX) {
     const char* profile = std::getenv("KVAF_GATHER_PROFILE");
     profile_enabled_ = profile && std::strcmp(profile, "1") == 0;
     if (profile_enabled_) {
       executor_.EnableProfiling();
-      profile_samples_.resize(512U);
+      profile_samples_.resize(kGatherProfileCapacity);
       for (auto& sample : profile_samples_) sample.threads.resize(executor_.MaxThreads());
     }
     std::memset(control_, 0, sizeof(*control_));
@@ -498,10 +500,14 @@ class CpuGatherWorker {
   void DumpProfiles() const {
     if (!profile_enabled_) return;
     Log("CPU_GATHER_PROFILE_BUFFER session=%" PRIu64 " lane=%u samples=%zu capacity=%zu"
-        " dropped=%zu\n", session_id_, lane_, profile_count_, profile_samples_.size(),
-        profile_dropped_);
-    for (std::size_t index = 0U; index < profile_count_; ++index) {
-      const auto& sample = profile_samples_[index];
+        " dropped=%zu stride=%" PRIu64 " policy=deterministic_reservoir epoch=%" PRIu64 " region=%" PRIu64 "\n",
+        session_id_, lane_, profile_count_, profile_samples_.size(), profile_dropped_, kGatherProfileStride,
+        profile_epoch_, profile_region_);
+    std::vector<const ProfileSample*> ordered;
+    for (const auto& sample : profile_samples_) if (sample.sequence) ordered.push_back(&sample);
+    std::sort(ordered.begin(), ordered.end(), [](const auto* a, const auto* b) { return a->sequence < b->sequence; });
+    for (const auto* item : ordered) {
+      const auto& sample = *item;
       const auto& copy = sample.copy;
       uint64_t source_copy_max_ns = 0U, address_wait_max_ns = 0U, group_wait_max_ns = 0U;
       uint64_t memcpy_calls = 0U, address_waits = 0U;
@@ -521,7 +527,8 @@ class CpuGatherWorker {
           " notify_poll_window_valid=%u dispatch_to_copy_ns=%" PRIu64
           " join_wait_ns=%" PRIu64 " source_copy_max_ns=%" PRIu64
           " address_wait_max_ns=%" PRIu64 " group_wait_max_ns=%" PRIu64
-          " memcpy_calls=%" PRIu64 " address_waits=%" PRIu64 " result=%s\n",
+          " memcpy_calls=%" PRIu64 " address_waits=%" PRIu64
+          " control_address=%" PRIu64 " epoch=%" PRIu64 " region=%" PRIu64 " result=%s\n",
           session_id_, lane_, sample.sequence, sample.header.span_count, sample.header.total_bytes,
           sample.active_threads, sample.prepare_ns, sample.copy_ns, sample.ack_ns,
           sample.done_ns - sample.observed_ns, sample.observed_ns, sample.done_ns,
@@ -530,6 +537,8 @@ class CpuGatherWorker {
           sample.valid ? copy.begin_ns - copy.publish_ns : 0U,
           sample.valid ? copy.done_ns - copy.coordinator_done_ns : 0U,
           source_copy_max_ns, address_wait_max_ns, group_wait_max_ns, memcpy_calls, address_waits,
+          base_ + (reinterpret_cast<const std::uint8_t*>(control_) - memory_),
+          profile_epoch_, profile_region_,
           sample.valid ? "ok" : "error");
       for (std::size_t worker = 0U; worker < sample.active_threads; ++worker) {
         const auto& thread = sample.threads[worker];
@@ -540,7 +549,8 @@ class CpuGatherWorker {
             " copy_ns=%" PRIu64 " barrier_ns=%" PRIu64 " work_ns=%" PRIu64
             " thread_cpu_ns=%" PRIu64 " cpu_time_valid=%u progress_publications=%" PRIu64
             " source_copy_ns=%" PRIu64 " address_wait_ns=%" PRIu64 " group_wait_ns=%" PRIu64
-            " copy_ranges=%" PRIu64 " memcpy_calls=%" PRIu64 " address_waits=%" PRIu64 "\n",
+            " copy_ranges=%" PRIu64 " memcpy_calls=%" PRIu64 " address_waits=%" PRIu64
+            " control_address=%" PRIu64 " epoch=%" PRIu64 " region=%" PRIu64 "\n",
             session_id_, lane_, sample.sequence, worker, thread.tid, thread.cpu,
             thread.wait_path ? 1U : 0U, thread.bytes, thread.ready_ns, thread.start_ns, thread.done_ns,
             thread.ready_ns - copy.publish_ns, thread.start_ns - copy.begin_ns,
@@ -548,7 +558,8 @@ class CpuGatherWorker {
             thread.done_ns - thread.start_ns, thread.thread_cpu_ns,
             thread.cpu_time_valid ? 1U : 0U, thread.progress_publications,
             thread.source_copy_ns, thread.address_wait_ns, thread.group_wait_ns,
-            thread.copy_ranges, thread.memcpy_calls, thread.address_waits);
+            thread.copy_ranges, thread.memcpy_calls, thread.address_waits,
+            base_ + (reinterpret_cast<const std::uint8_t*>(control_) - memory_), profile_epoch_, profile_region_);
       }
     }
   }
@@ -619,8 +630,11 @@ class CpuGatherWorker {
         const auto service_end = BatchGetProfileNowNs();
         // Preallocated, bounded storage: logging here could delay observation
         // of the next notify. Flush only when this lane is stopped/released.
-        if (profile_count_ < profile_samples_.size()) {
-          auto& sample = profile_samples_[profile_count_++];
+        if (GatherProfileSelected(sequence)) {
+          auto& sample = profile_samples_[GatherProfileSlot(sequence)];
+          if (sample.sequence) ++profile_dropped_;
+          if (!GatherProfileShouldStore(sequence, sample.sequence)) continue;
+          if (!sample.sequence) ++profile_count_;
           sample.sequence = sequence;
           sample.observed_ns = service_start;
           sample.done_ns = service_end;
@@ -637,8 +651,6 @@ class CpuGatherWorker {
             sample.copy = executor_.CopyProfile();
             std::copy_n(executor_.ThreadProfiles().begin(), active_threads, sample.threads.begin());
           }
-        } else {
-          ++profile_dropped_;
         }
       }
     }
@@ -648,7 +660,7 @@ class CpuGatherWorker {
   peer::GatherControl* control_;
   peer::CpuGatherExecutor executor_;
   CpuGatherMode mode_;
-  uint64_t session_id_;
+  uint64_t session_id_, profile_epoch_, profile_region_;
   uint32_t lane_, max_spans_;
   bool profile_enabled_{false};
   std::vector<ProfileSample> profile_samples_;
@@ -738,6 +750,8 @@ class CpuService {
                 candidate.device_name.size());
     return Result::kOk;
   }
+
+  void SetProfileIdentity(uint64_t epoch, uint64_t region) { profile_epoch_ = epoch; profile_region_ = region; }
 
   Result Allocate(uint64_t bytes, uint64_t slot_size, uint32_t candidate_id,
                   AllocateRegionResponse* response, void* borrowed = nullptr) {
@@ -1059,7 +1073,8 @@ class CpuService {
           region.memory, region.base, region.bytes, gather_threads_,
           min_bytes_per_thread_, gather_mode_, 0U,
           workspace ? workspace->memory : nullptr, workspace ? workspace->base : 0U,
-          workspace ? workspace->bytes : 0U, session_id);
+          workspace ? workspace->bytes : 0U, session_id, 0U, peer::GatherReadMode::kAicpu,
+          profile_epoch_, profile_region_);
     } catch (const std::exception& error) {
       Log("[KVAF_CPU] GATHER_DIRECT_ENABLE_FAILED reason=%s\n", error.what());
       return Result::kResourceError;
@@ -1090,7 +1105,7 @@ class CpuService {
             gather_mode_, control_address + lane * sizeof(peer::GatherControl),
             workspace ? workspace->memory : nullptr, workspace_base, workspace_bytes,
             session_id, lane,
-            aiv ? peer::GatherReadMode::kAiv : peer::GatherReadMode::kAicpu));
+            aiv ? peer::GatherReadMode::kAiv : peer::GatherReadMode::kAicpu, profile_epoch_, profile_region_));
       }
     } catch (const std::exception& error) {
       Log("[KVAF_CPU] GATHER_LANE_SETUP_FAILED reason=%s\n", error.what());
@@ -1344,6 +1359,7 @@ class CpuService {
   bool align_capacity_{true};
   bool device_filter_applied_{false};
   uint64_t& next_region_id_;
+  uint64_t profile_epoch_{}, profile_region_{};
   uint32_t next_token_ = 1U;
   uint32_t next_psn_ = 1U;
   std::unordered_map<uint64_t, std::unique_ptr<Region>> regions_;
@@ -1667,6 +1683,9 @@ Status UrmaCpuBackend::Initialize(const CpuRuntimeOptions& options, uint64_t& ne
   return Status::OK();
 }
 
+void UrmaCpuBackend::SetProfileIdentity(std::uint64_t epoch, std::uint64_t region) {
+  if (impl_) impl_->service->SetProfileIdentity(epoch, region);
+}
 Status UrmaCpuBackend::AttachRegion(void* memory, std::uint64_t bytes, std::uint64_t slot_size,
                                     std::uint32_t candidate, peer::PeerRegion* binding) {
   if (!impl_ || !memory || !binding) return Status::InvalidArgument("invalid borrowed region");
