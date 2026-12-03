@@ -90,6 +90,8 @@ class CpuGatherExecutor {
                             const std::atomic<bool>* stop = nullptr);
 
   bool Copy();
+  bool PreparedData() const { return prepared_data_; }
+  bool PreparedReuse() const { return prepared_reuse_; }
   // Enable before the first PrepareDirect. Disabled execution reads no clocks.
   void EnableProfiling() { thread_profiles_.resize(max_threads_); }
   std::size_t MaxThreads() const { return max_threads_; }
@@ -210,6 +212,12 @@ class CpuGatherExecutor {
   GatherPullPlan group_plan_{};
   bool pull_groups_{};
   bool chunked_addresses_{};
+  bool prepared_data_{}, prepared_reuse_{};
+  struct PreparedStaging {
+    std::uint64_t address{};
+    std::uint32_t rows{}, token_bytes{}, bytes{};
+    bool valid{};
+  } prepared_staging_;
   std::uint64_t sequence_{}, head_bytes_{};
   std::atomic<bool> suffix_failed_{false};
   std::uint64_t first_chunk_bytes_{};

@@ -124,6 +124,8 @@ struct Fixture {
     for (uint32_t w = 0; w < workers; ++w) {
       CHECK(reports[w].magic == kGatherStatusMagic && reports[w].sequence == launches && reports[w].result == 0);
       CHECK(reports[w].failed_request == UINT64_MAX);
+      CHECK(reports[w].prepared_mode_stamp ==
+          (args.gather.pull_groups == kGatherPreparedPullEnabled ? kGatherPreparedPullMagic : 0U));
       const auto windows = calls[w] - before_calls[w];
       const auto identity = GatherProfileCorrelation(reports[w], profiles[w], 17,
           args.gather.remote_notify + w * sizeof(peer::GatherControl), w, 31, 52);
@@ -268,6 +270,28 @@ bool PostOrderedWrites(Queue& q, const UmdkTransfer* transfers, std::uint32_t co
 }
 
 int main() {
+  // The first request prepares real token data; replays preserve output
+  // mapping while the CPU performs no source copies or address waits.
+  for (auto jettys : {1U, 2U}) {
+    Fixture f(8192, 6, 65536, 656, jettys);
+    f.args.gather.pull_groups = kGatherPreparedPullEnabled;
+    for (auto& cpu : f.cpu) cpu->EnableProfiling();
+    f.Run(8192);
+    for (auto& cpu : f.cpu) CHECK(cpu->PreparedData() && !cpu->PreparedReuse());
+    for (unsigned replay = 0; replay < 3; ++replay) {
+      f.Run(8192);
+      for (auto& cpu : f.cpu) {
+        CHECK(cpu->PreparedReuse());
+        CHECK(cpu->ThreadProfiles()[0].source_copy_ns == 0);
+        CHECK(cpu->ThreadProfiles()[0].memcpy_calls == 0);
+      }
+    }
+  }
+  { Fixture f(8192, 6, 4096);
+    f.args.gather.pull_groups = kGatherPreparedPullEnabled;
+    f.Run(8192, false);  // A snapshot cannot represent multiple source windows.
+    for (auto calls : f.calls) CHECK(calls == 0);
+  }
   // A configured trace buffer must remain untouched by unprofiled launches.
   { Fixture f(64, 1, 4096);
     f.args.gather.profile = 0;

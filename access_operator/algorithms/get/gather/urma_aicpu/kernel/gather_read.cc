@@ -640,7 +640,7 @@ bool StartGather(const AicpuBatchGetInput& request, GatherReadArgs& args, Gather
   const auto count = last - first;
   const auto sgl = std::min(args.sgl_size, kGatherMaxSglSize);
   if (args.pipeline_chunk_bytes && !chunks.enabled()) {
-    if (args.pull_groups == kGatherChunkedPullEnabled) {
+    if (args.pull_groups == kGatherChunkedPullEnabled || args.pull_groups == kGatherPreparedPullEnabled) {
       grouped.chunked = true;
       grouped.plan = GatherPullPlan::MakeChunked(count, request.token_bytes, sgl, args.sq_batch_wqes);
     } else if (args.pull_groups == kGatherPullEnabled) {
@@ -680,7 +680,8 @@ bool StartGather(const AicpuBatchGetInput& request, GatherReadArgs& args, Gather
         profile->tail_chunk_bytes = args.pipeline_chunk_bytes;
       }
     }
-    const auto magic = grouped.chunked ? kGatherChunkedPullMagic :
+    const auto magic = args.pull_groups == kGatherPreparedPullEnabled ? kGatherPreparedPullMagic :
+                       grouped.chunked ? kGatherChunkedPullMagic :
                        grouped.enabled() ? kGatherPullPlanMagic : chunks.enabled() ? peer::kGatherSizedChunksMagic :
                        early ? peer::kGatherHead256Magic : peer::kGatherDescriptorMagic;
     *header = {magic, args.sequence,
@@ -776,6 +777,7 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
   auto& status = *reinterpret_cast<GatherReadStatus*>(args.core_status);
   status = {};
   status.magic = kGatherStatusMagic;
+  status.prepared_mode_stamp = args.pull_groups == kGatherPreparedPullEnabled ? kGatherPreparedPullMagic : 0U;
   status.sequence = args.sequence;
   status.failed_request = UINT64_MAX;
   if (session->state.queue_profile == UmdkQueueProfile::Put ||
@@ -800,6 +802,13 @@ std::uint32_t ExecuteGatherRead(UmdkBatchGetArgs* launch) {
     return 1U;
   }
   const auto count = static_cast<std::uint32_t>(active);
+  // A prepared snapshot occupies one staging window. Reusing it for another
+  // window would return the first window's payload for different source rows.
+  if (args.pull_groups == kGatherPreparedPullEnabled && count > args.window_capacity) {
+    status.result = kInvalidGatherRequest;
+    __atomic_store_n(&control.failed, std::uint64_t{1}, __ATOMIC_RELEASE);
+    return 1U;
+  }
   std::uint32_t updates = 0, groups = 0;
   // Resolve from this launch's total active count, independently of tensor
   // capacity, worker slices and memory windows. The captured args retain auto.

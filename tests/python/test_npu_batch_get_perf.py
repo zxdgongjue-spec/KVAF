@@ -45,7 +45,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from utils.backend import detect_torch_backend
 from utils.batch_get_csv import BatchGetCsv, write_csv
-from utils.batch_get_workload import generate_request_plan, sort_request_plan_prefix, token_pattern
+from utils.batch_get_workload import (generate_request_plan, request_plan_factory,
+                                      sort_request_plan_prefix, token_pattern)
 from utils.dsa_keys import build_dsa_keys
 from utils.gather_profile_link import profile_watermark, select_linked_samples
 from utils.get_graph import (GraphInputs, captured_get, captured_get_nodes,
@@ -109,6 +110,8 @@ def validate_args(args: argparse.Namespace) -> str | None:
     error = validate_workload(args)
     if error:
         return error
+    if args.gather_data_mode == "prepared" and args.multi_graph_check:
+        return "gather-data-mode prepared requires immutable inputs; multi-graph-check changes request sizes"
     if args.device_id < 0:
         return "device-id must be non-negative"
     if args.graph_replays <= 0:
@@ -674,7 +677,8 @@ def run_graph_benchmark(args, runtime, torch, kvaf, make_plan, device_table,
         def check_captured(plan, count):
             check(plan, count, graph.leases[0])
 
-        validate_graph_inputs(graph, inputs, check_captured, args.miss_count, args.graph_replays)
+        validate_graph_inputs(graph, inputs, check_captured, args.miss_count, args.graph_replays,
+                              fixed_count=args.gather_data_mode == "prepared")
         if args.graph_api == "acl":
             timed_replay = graph.replay_timed
             timing_source = "acl_event_native"
@@ -706,7 +710,9 @@ def run_graph_benchmark(args, runtime, torch, kvaf, make_plan, device_table,
         graph.validated = True
         print_measurements(args, "graph", durations, profiles, report, e2e_timing_source=timing_source)
         print(f"BATCH_GET_GRAPH_PASS backend={args.backend} api={args.graph_api} "
-              "mutable_inputs=1 partial_and_empty_prefixes=1 verification=every_replay_full_output", flush=True)
+              f"mutable_inputs={int(not args.fixed_request_plan)} "
+              f"partial_and_empty_prefixes={int(args.gather_data_mode != 'prepared')} "
+              "verification=every_replay_full_output", flush=True)
 
 
 def check_graph_resource_scopes(args, runtime, torch, kvaf, make_plan, device_table,
@@ -1146,6 +1152,7 @@ def benchmark_execution(args, kvaf, kernel="", batch_put_kernel=""):
         max_inflight_total=args.max_inflight_total,
         gather_ddr_bytes=getattr(args, "gather_ddr_bytes", 0), scatter_hbm_bytes=getattr(args, "scatter_hbm_bytes", 0),
         gather_read_wave_wrs=getattr(args, "gather_read_wave_wrs", None),
+        gather_prepared=getattr(args, "gather_data_mode", "live") == "prepared",
         gather_sgl_size=args.gather_sgl_size, trusted_get_inputs=args.trusted_get_inputs,
     )
 
@@ -1228,6 +1235,7 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
             f"peer_ub_device={args.peer_ub_device or 'auto'} "
             f"iterations={args.iterations} seed={args.seed} "
             f"sort_input_indices={int(args.sort_input_indices)} "
+            f"fixed_request_plan={int(args.fixed_request_plan)} gather_data_mode={args.gather_data_mode} "
             f"kernel_profile={int(args.kernel_profile)} "
             f"kernel_profile_clock_mhz={args.kernel_profile_clock_mhz} "
             f"get_timing={args.get_timing} timing={timing}"
@@ -1287,6 +1295,10 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
         # prefix and the untouched suffix before collecting timing samples.
         print("BATCH_GET_PERF_PHASE_BEGIN phase=correctness_preflight")
         request_ids = torch.arange(request_length, dtype=torch.int64, device=device)
+        contiguous_source_token_ids = request_ids % total_tokens
+        create_request_plan = request_plan_factory(
+            lambda: generate_request_plan(torch, args, device, request_ids, device_table.addresses,
+                                          contiguous_source_token_ids), fixed=args.fixed_request_plan)
         preflight_token_ids = request_ids % total_tokens
         preflight_indices = (preflight_token_ids // tokens_per_block).to(torch.int32)
         preflight_token_slots = preflight_token_ids % tokens_per_block
@@ -1305,6 +1317,8 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
                 preflight_output_indices,
                 miss_count_value,
             )
+        if args.fixed_request_plan:
+            preflight_indices, preflight_offsets, preflight_output_indices = create_request_plan()
         output.zero_()
         runtime.batch_get(
             device_table,
@@ -1316,15 +1330,14 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
             **execution.get_kwargs,
         )
         execution.complete_async_get(runtime)
-        if miss_count_value > 0 and not torch.equal(
-            output[:miss_count_value],
-            token_pattern(torch, preflight_token_ids[:miss_count_value], token_byte_indices),
-        ):
+        preflight_ids = (preflight_indices[:miss_count_value].to(torch.int64) * tokens_per_block +
+                         preflight_offsets[:miss_count_value].to(torch.int64) // token_bytes)
+        preflight_expected = torch.zeros_like(output)
+        if miss_count_value:
+            preflight_expected.index_copy_(0, preflight_output_indices[:miss_count_value].to(torch.int64),
+                                           token_pattern(torch, preflight_ids, token_byte_indices))
+        if not torch.equal(output, preflight_expected):
             raise AssertionError("BatchGet preflight payload validation failed")
-        if miss_count_value < request_length and bool(
-            torch.count_nonzero(output[miss_count_value:]).item()
-        ):
-            raise AssertionError("BatchGet modified rows outside miss_count prefix")
         print(
             "BATCH_GET_PERF_CORRECTNESS_PASS "
             f"request_length={request_length} miss_count={miss_count_value}"
@@ -1335,12 +1348,6 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
         # adjacent remote CPU addresses.
         # shuffled-contiguous changes only their submission order and keeps the
         # exact same remote working set as contiguous.
-        contiguous_source_token_ids = request_ids % total_tokens
-
-        def create_request_plan():
-            return generate_request_plan(torch, args, device, request_ids, device_table.addresses,
-                                         contiguous_source_token_ids)
-
         def check_output(plan, count, full=True, *, result=output):
             if not count:
                 if bool(torch.count_nonzero(result).item()):

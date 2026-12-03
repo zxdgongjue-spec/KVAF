@@ -39,6 +39,7 @@ ExecutionResources ResolveExecutionResources(Transport transport, Executor execu
     resources.scatter_hbm_bytes = configured->scatter_hbm_bytes;
     resources.gather_read_wave_wrs = configured->gather_read_wave_wrs;
     resources.gather_address_groups_per_post = configured->gather_address_groups_per_post;
+    resources.gather_prepared = configured->gather_prepared;
     resources.gather_sgl_size = configured->gather_sgl_size;
     resources.trusted_get_inputs = configured->trusted_get_inputs;
     if (!configured->kernel_path.empty()) resources.kernel_path = configured->kernel_path;

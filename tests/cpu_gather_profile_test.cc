@@ -45,7 +45,7 @@ struct Fixture {
     auto& header = *Header();
     header = {magic, header.sequence + 1U, Base(), kRows, kRows * kTokenBytes,
               magic == kGatherDescriptorMagic ? 0U : kChunkBytes, kTokenBytes, 0U};
-    const bool grouped = magic == kGatherChunkedPullMagic;
+    const bool grouped = magic == kGatherChunkedPullMagic || magic == kGatherPreparedPullMagic;
     if (grouped) {
       const auto plan = GatherPullPlan::MakeChunked(kRows, kTokenBytes, 6U, 32U);
       std::memcpy(reinterpret_cast<void*>(Descriptor() + sizeof(header)), &plan, sizeof(plan));
@@ -170,9 +170,76 @@ void TestDistributedSamplingPolicy() {
   }));
 }
 
+void TestPreparedSnapshot(std::size_t threads, bool profiling) {
+  Fixture f;
+  CpuGatherExecutor executor(f.source.data(), reinterpret_cast<std::uint64_t>(f.source.data()),
+      threads, 1U, GatherWaitMode::kActive, f.workspace.data(), f.Base());
+  if (profiling) executor.EnableProfiling();
+  auto prepare = [&](std::uint64_t magic) {
+    f.Prepare(magic, true);
+    return executor.PrepareDirect(f.WorkspaceBytes(), f.Descriptor(), f.Header()->sequence, kRows,
+                                  &f.control, &f.stop);
+  };
+  CHECK(prepare(kGatherPreparedPullMagic) == threads);
+  CHECK(executor.PreparedData() && !executor.PreparedReuse());
+  CHECK(executor.Copy());
+  f.CheckOutput(true);
+  const auto* staging = reinterpret_cast<const std::uint8_t*>(f.workspace.data());
+  const std::vector<std::uint8_t> snapshot(staging, staging + f.source.size());
+
+  std::fill(f.source.begin(), f.source.end(), 0x7b);
+  for (unsigned replay = 0; replay < 3U; ++replay) {
+    CHECK(prepare(kGatherPreparedPullMagic) == threads);
+    CHECK(executor.PreparedReuse());
+    f.control.suffix_sequence = 0U;  // Snapshot reuse must not wait for tail addresses.
+    CHECK(executor.Copy());
+    FinishGatherCopy(f.control, f.Header()->sequence, true, f.Header());
+    CHECK(f.control.ack == f.Header()->sequence);
+    CHECK(f.Header()->ready_bytes == snapshot.size());
+    CHECK(std::equal(snapshot.begin(), snapshot.end(), staging));
+    if (profiling) {
+      std::uint64_t bytes = 0;
+      for (std::size_t worker = 0; worker < threads; ++worker) {
+        const auto& profile = executor.ThreadProfiles()[worker];
+        CHECK(profile.memcpy_calls == 0 && profile.source_copy_ns == 0 && profile.address_waits == 0);
+        bytes += profile.bytes;
+      }
+      CHECK(bytes == snapshot.size());
+    }
+  }
+
+  f.Prepare(kGatherPreparedPullMagic);
+  f.Header()->span_bytes = kTokenBytes / 2;
+  f.Header()->total_bytes = kRows * f.Header()->span_bytes;
+  const auto resized = GatherPullPlan::MakeChunked(kRows, f.Header()->span_bytes, 6U, 32U);
+  std::memcpy(f.Header() + 1, &resized, sizeof(resized));
+  CHECK(executor.PrepareDirect(f.WorkspaceBytes(), f.Descriptor(), f.Header()->sequence, kRows,
+                              &f.control, &f.stop) == 0U);
+
+  CHECK(prepare(kGatherPreparedPullMagic) == threads);
+  f.stop.store(true);
+  CHECK(!executor.Copy());
+  f.stop.store(false);
+  CHECK(prepare(kGatherPreparedPullMagic) == threads);
+  CHECK(!executor.PreparedReuse());  // A failed request invalidates the snapshot.
+  CHECK(executor.Copy());
+  f.CheckOutput(true);
+
+  std::iota(f.source.begin(), f.source.end(), std::uint8_t{0});
+  CHECK(prepare(kGatherChunkedPullMagic) == threads);
+  CHECK(!executor.PreparedData() && !executor.PreparedReuse());
+  CHECK(executor.Copy());
+  f.CheckOutput(true);
+  CHECK(prepare(kGatherPreparedPullMagic) == threads);
+  CHECK(!executor.PreparedReuse());
+  CHECK(executor.Copy());
+}
+
 }  // namespace
 
 int main() {
+  for (bool profiling : {false, true})
+    for (auto threads : {std::size_t{1}, kThreads}) TestPreparedSnapshot(threads, profiling);
   TestCopyAndReset();
   TestGroupedHelpers();
   TestMissingAddressesAndRecovery();

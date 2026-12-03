@@ -74,3 +74,11 @@ def generate_request_plan(torch, args, device, request_ids, address_table,
 def refresh_request_buffers(plan, fixed_inputs):
     for destination, source in zip(fixed_inputs, plan):
         destination.copy_(source)
+
+
+def request_plan_factory(generate, *, fixed=False):
+    """A snapshot run uses its preflight plan for every eager/graph Get."""
+    if fixed:
+        plan = generate()
+        return lambda: plan
+    return generate

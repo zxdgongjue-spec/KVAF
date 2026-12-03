@@ -10,6 +10,7 @@ namespace kvaf {
 inline constexpr std::uint64_t kGatherPullPlanMagic = 0x4b56414650554c31ULL;
 inline constexpr std::uint32_t kGatherPullEnabled = 0x50554c31U;
 inline constexpr std::uint32_t kGatherChunkedPullEnabled = 0x50554c32U;
+inline constexpr std::uint32_t kGatherPreparedPullEnabled = 0x50525031U;
 inline constexpr std::uint32_t kGatherMaxPullGroups = 8;
 
 // Same group boundaries as the SEND experiment. Each completed group is

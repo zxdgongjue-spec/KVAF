@@ -117,6 +117,44 @@ bash tests/run_remote_cpu_batch_get_multicard_perf.sh "$PWD/build-npu" \
 它代表一个 Get 节点，不是整张图的 256 次 Get 合计，也不是测量窗口的平均或 p99。
 `config.json`、设备原始结果和汇总报告均记录是否开启 profiling，避免混用两种带宽结果。
 
+### 预先汇聚数据对照（Gather）
+
+`--backend gather_read --gather-data-mode prepared` 在计时前的正确性预检中真正汇聚一次，
+随后复用每个 lane 的 staging 快照。计时阶段仍执行地址/通知、ready 查询、数据 READ 和 ACK
+协议，CPU 不再读源数据或改写 staging；校验仍使用真实 token 内容和输出行映射。
+CPU 服务不需要额外启动参数，但须重编 CPU 服务、NPU Host/Python 和 AICPU 设备包，
+重新安装设备包并重启进程。旧 CPU 服务拒绝新描述符；旧设备包缺少模式标记时检查报错。
+
+准备模式自动启用 `--fixed-request-plan`：预检、全部图节点和后续回放共用同一请求计划。
+普通模式默认仍为逐节点生成计划。做对照时，普通模式也加 `--fixed-request-plan`，
+保持源/输出地址、随机种子、worker、Jetty、页模式及 profiling 开关相同：
+
+```bash
+for mode in live prepared; do
+  ./tests/run_remote_cpu_batch_get_multicard_perf.sh "$PWD/build-npu" \
+    --backend gather_read --devices 6 7 --peer 141.62.38.71:21110 \
+    --requests 8192 --token-bytes 656 --table-capacity 8192 \
+    --tokens-per-block 128 --aicpu-workers 6 --jettys-per-worker 1 \
+    --graph-calls 256 --warmup 3 --seconds 5 \
+    --fixed-request-plan --gather-data-mode "$mode" \
+    --output "reports/gather-$mode"
+done
+```
+
+`config.json`、设备结果、CSV 和报告记录数据模式及固定计划设置。无需打开 profile 即可对比带宽；
+若要定界，两组都添加 `--kernel-profile`，CPU 服务两组均开启 `KVAF_GATHER_PROFILE=1`。
+准备模式的稳态 CPU 样本应为 `prepared_data=1 prepared_reuse=1`，
+`source_copy_max_ns=0 memcpy_calls=0`。默认保留条数不变，没有新增逐请求打印。
+
+此模式仅用于诊断，要求源数据、请求计划和请求数保持不变；目前脚本限 `miss-count <= 65536`、
+`gather-ddr-bytes=0`，不支持会改变请求形状的 `--multi-graph-check`。
+内核拒绝跨窗口复用，CPU 拒绝改变 staging 地址、行数或 token 大小。
+快照不会跟随后续源数据更新，也不扫描后续完整源地址清单。相同形状下修改输入地址不属于此模式的契约。
+
+结果表示固定、可复用 staging 数据下，去掉逐请求 CPU 汇聚后的性能，仍包含控制、提交和完成开销，
+不能当作网络裸带宽。ready 提前到达还会改变查询次数及地址流水，因此两组时延差不是纯 memcpy 时间；
+固定工作集也可能改变缓存行为，应与原来的逐节点计划结果分别比较。
+
 ### CPU/NPU 联动采集（Gather）
 
 `--backend gather_read --kernel-profile` 还会在 `device_N.profile.json` 中生成

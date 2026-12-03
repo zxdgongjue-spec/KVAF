@@ -494,7 +494,7 @@ class CpuGatherWorker {
     peer::GatherDescriptorHeader header{};
     peer::CpuGatherCopyProfile copy{};
     std::vector<peer::CpuGatherThreadProfile> threads;
-    bool valid{}, notify_poll_window_valid{};
+    bool valid{}, notify_poll_window_valid{}, prepared_data{}, prepared_reuse{};
   };
 
   void DumpProfiles() const {
@@ -528,7 +528,8 @@ class CpuGatherWorker {
           " join_wait_ns=%" PRIu64 " source_copy_max_ns=%" PRIu64
           " address_wait_max_ns=%" PRIu64 " group_wait_max_ns=%" PRIu64
           " memcpy_calls=%" PRIu64 " address_waits=%" PRIu64
-          " control_address=%" PRIu64 " epoch=%" PRIu64 " region=%" PRIu64 " result=%s\n",
+          " control_address=%" PRIu64 " epoch=%" PRIu64 " region=%" PRIu64
+          " prepared_data=%u prepared_reuse=%u result=%s\n",
           session_id_, lane_, sample.sequence, sample.header.span_count, sample.header.total_bytes,
           sample.active_threads, sample.prepare_ns, sample.copy_ns, sample.ack_ns,
           sample.done_ns - sample.observed_ns, sample.observed_ns, sample.done_ns,
@@ -538,7 +539,7 @@ class CpuGatherWorker {
           sample.valid ? copy.done_ns - copy.coordinator_done_ns : 0U,
           source_copy_max_ns, address_wait_max_ns, group_wait_max_ns, memcpy_calls, address_waits,
           base_ + (reinterpret_cast<const std::uint8_t*>(control_) - memory_),
-          profile_epoch_, profile_region_,
+          profile_epoch_, profile_region_, sample.prepared_data ? 1U : 0U, sample.prepared_reuse ? 1U : 0U,
           sample.valid ? "ok" : "error");
       for (std::size_t worker = 0U; worker < sample.active_threads; ++worker) {
         const auto& thread = sample.threads[worker];
@@ -646,6 +647,8 @@ class CpuGatherWorker {
           sample.ack_ns = service_end - ack_start;
           sample.header = profile_header;
           sample.valid = valid;
+          sample.prepared_data = valid && executor_.PreparedData();
+          sample.prepared_reuse = valid && executor_.PreparedReuse();
           sample.active_threads = valid ? active_threads : 0U;
           if (valid) {
             sample.copy = executor_.CopyProfile();

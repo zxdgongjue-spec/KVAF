@@ -76,6 +76,8 @@ def run_worker(kvaf, torch, args, runtime, execution, output,
             "request_length": args.request_length, "miss_count": args.miss_count,
             parallelism_field(args.backend): args.parallelism,
             "profiling_enabled": args.kernel_profile,
+            "gather_data_mode": getattr(args, "gather_data_mode", "live"),
+            "fixed_request_plan": getattr(args, "fixed_request_plan", False),
             "execution_mode": args.execution_mode,
         }
         if args.backend == "aiv":

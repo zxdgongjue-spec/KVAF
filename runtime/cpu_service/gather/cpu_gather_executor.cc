@@ -23,7 +23,8 @@ std::uint64_t ThreadCpuNs() {
 }
 
 bool IsPullGroupFormat(std::uint64_t magic) {
-  return magic == kGatherPullPlanMagic || magic == kGatherChunkedPullMagic;
+  return magic == kGatherPullPlanMagic || magic == kGatherChunkedPullMagic ||
+      magic == kGatherPreparedPullMagic;
 }
 
 bool ValidateEnvelope(std::uint64_t base, std::uint64_t bytes, std::uint64_t descriptor_address,
@@ -63,7 +64,8 @@ std::size_t CpuGatherExecutor::PrepareDirect(std::uint64_t region_bytes,
   cooperative_ = configured || bootstrap || (aiv && header.magic == kGatherCooperativeMagic);
   const bool sized = !aiv && header.magic == kGatherSizedChunksMagic;
   const bool head256 = !aiv && header.magic == kGatherHead256Magic;
-  chunked_addresses_ = header.magic == kGatherChunkedPullMagic;
+  const bool prepared = !aiv && header.magic == kGatherPreparedPullMagic;
+  chunked_addresses_ = header.magic == kGatherChunkedPullMagic || prepared;
   pull_groups_ = chunked_addresses_ || (!aiv && IsPullGroupFormat(header.magic));
   const bool extended = configured || sized || head256 || pull_groups_;
   if (header.sequence != sequence || header.span_count > max_spans ||
@@ -78,6 +80,18 @@ std::size_t CpuGatherExecutor::PrepareDirect(std::uint64_t region_bytes,
     if (!valid || group_plan_.total_rows != header.span_count ||
         group_plan_.token_bytes != header.span_bytes) return 0U;
   }
+  // Snapshot mode deliberately ignores subsequent source content/addresses.
+  // Its caller must keep one immutable request plan and a single window.
+  // Never silently refresh a snapshot inside a timed run after a shape change.
+  if (prepared && prepared_staging_.valid &&
+      (prepared_staging_.address != header.staging_address ||
+       prepared_staging_.rows != header.span_count ||
+       prepared_staging_.token_bytes != header.span_bytes ||
+       prepared_staging_.bytes != header.total_bytes))
+    return 0U;
+  if (!prepared) prepared_staging_.valid = false;
+  prepared_data_ = prepared;
+  prepared_reuse_ = prepared && prepared_staging_.valid;
   first_chunk_bytes_ = 0U;
   if (sized) {
     GatherChunkConfig config{};
@@ -163,6 +177,10 @@ bool CpuGatherExecutor::Copy() {
     if (publish_tasks) PublishTaskReady();
     if (pipeline_ready_ && !pull_groups_ && read_mode_ == GatherReadMode::kAicpu)
       __atomic_store_n(pipeline_ready_, total_bytes_, __ATOMIC_RELEASE);
+  }
+  if (prepared_data_) {
+    prepared_staging_ = {workspace_base_ + static_cast<std::uint64_t>(staging_ - workspace_memory_),
+        span_count_, span_bytes_, static_cast<std::uint32_t>(total_bytes_), ok};
   }
   if (!thread_profiles_.empty()) copy_profile_.done_ns = NowNs();
   return ok;
@@ -279,6 +297,9 @@ std::uint64_t CpuGatherExecutor::CopyPublishedRange(std::uint64_t offset, std::u
 
 std::uint64_t CpuGatherExecutor::ProcessSource(std::size_t worker) {
   auto* profile = thread_profiles_.empty() ? nullptr : &thread_profiles_[worker];
+  // FinishGatherCopy publishes the final ACK/ready after all helpers return.
+  // No payload reads, writes or suffix-address waits occur on snapshot replays.
+  if (prepared_reuse_) return Boundary(worker + 1U) - Boundary(worker);
   if (pull_groups_) return CopyGroups(worker);
   if (pipeline_ready_ == nullptr) {
     return CopyRange(Boundary(worker), Boundary(worker + 1U), profile);

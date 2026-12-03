@@ -41,6 +41,8 @@ struct alignas(64) GatherReadStatus {
   std::uint64_t completed_requests, failed_request;
   // These fields occupy existing padding; the status stride remains 128 B.
   std::uint64_t profile_first_sequence{}, profile_last_sequence{}, profile_windows{};
+  // Confirms that the loaded device package implements snapshot mode.
+  std::uint64_t prepared_mode_stamp{};
 };
 static_assert(sizeof(GatherReadStatus) == 128, "Gather worker status stride changed");
 constexpr std::uint64_t kGatherReadyProgressCookie = 0xa7b18d3252504731ULL;

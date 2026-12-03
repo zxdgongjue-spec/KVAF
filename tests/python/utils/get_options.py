@@ -12,6 +12,7 @@ BACKENDS = ("aiv", "ubmem", "gather_read", "cpu_push_scatter", *AIV_SEQUENTIAL_B
 DEFAULT_PARALLELISM = {"aiv": None, "ubmem": 16, "gather_read": 6, "cpu_push_scatter": 6,
                        "aiv_gather": None, "aiv_scatter": None}
 DEFAULT_GATHER_DATA_JETTYS = 1
+DEFAULT_GATHER_WINDOW_ROWS = 65536
 MAX_JETTYS_PER_CORE = 64
 MAX_SCATTER_JETTYS = 32
 MAX_INT32 = (1 << 31) - 1
@@ -95,6 +96,8 @@ def add_workload_arguments(parser, *, defaults=None, request_aliases=()):
     group.set_defaults(sort_input_indices=environment_bool("KVAF_BATCH_GET_PERF_SORT_INPUT_INDICES"))
     group.add_argument("--warmup", type=int, default=default("warmup", 3))
     group.add_argument("--seed", type=int, default=default("seed", 20260903))
+    group.add_argument("--fixed-request-plan", action="store_true",
+                       help="reuse one source/output request plan for preflight and every Get")
     group.add_argument("--populate-chunk-entries", type=int, default=default("populate_chunk_entries", 128),
                        help="setup-only Put chunk size; does not change the Get workload")
 
@@ -130,6 +133,9 @@ def add_backend_arguments(parser, *, sweep=False):
                        default=environment_int("KVAF_BATCH_GET_GATHER_READ_WAVE_WRS", None),
                        help="Gather data READ WR limit per worker/wave (1..4096); default auto: "
                             "miss-count <= 8192 uses 512, otherwise 64")
+    group.add_argument("--gather-data-mode", choices=("live", "prepared"), default="live",
+                       help="Gather diagnostic: snapshot staging during preflight and skip later CPU copies; "
+                            "implies --fixed-request-plan and retains the ready protocol")
     group.add_argument("--scatter-hbm-bytes", type=int,
                        default=environment_int("KVAF_BATCH_GET_SCATTER_HBM_BYTES", 0),
                        help="Scatter contiguous HBM budget including metadata; 0 keeps the 65536-row layout")
@@ -215,6 +221,8 @@ def resolve_backend(args, parser, *, default_backend="aiv", sweep=False):
         parser.error("--jettys-per-worker must be in [1, 8]")
     if args.miss_count is None:
         args.miss_count = args.request_length
+    if args.gather_data_mode == "prepared":
+        args.fixed_request_plan = True
 
 
 def validate_workload_shape(args):
@@ -237,6 +245,13 @@ def validate_workload(args):
     error = validate_workload_shape(args)
     if error:
         return error
+    if getattr(args, "gather_data_mode", "live") == "prepared":
+        if args.backend != "gather_read":
+            return "gather-data-mode prepared requires --backend gather_read"
+        if args.miss_count > DEFAULT_GATHER_WINDOW_ROWS or getattr(args, "gather_ddr_bytes", 0):
+            return "gather-data-mode prepared requires miss-count <= 65536 and gather-ddr-bytes 0"
+        if not args.fixed_request_plan:
+            return "gather-data-mode prepared requires a fixed request plan"
     sequential = args.backend in AIV_SEQUENTIAL_BACKENDS
     minimum = 0 if sequential else 1
     maximum = {"aiv_gather": 8, "aiv_scatter": 8, "gather_read": 8,
@@ -298,6 +313,10 @@ def workload_command(args):
     if args.parallelism is not None:
         command.extend(("--" + field.replace("_", "-"), str(args.parallelism)))
     command.append("--sort-input-indices" if args.sort_input_indices else "--no-sort-input-indices")
+    if getattr(args, "fixed_request_plan", False):
+        command.append("--fixed-request-plan")
+    if getattr(args, "gather_data_mode", "live") != "live":
+        command += ["--gather-data-mode", args.gather_data_mode]
     if args.backend in ("aiv", "aiv_scatter") and args.jettys_per_core is not None:
         command += ["--jettys-per-core", str(args.jettys_per_core)]
     if args.backend == "aiv" and args.max_inflight_total is not None:
@@ -343,7 +362,7 @@ def configure_backend_help(parser, argv=None):
     if backend not in AIV_SEQUENTIAL_BACKENDS:
         hidden.add("trusted_get_inputs")
     if backend != "gather_read":
-        hidden.update(("gather_ddr_bytes", "gather_read_wave_wrs"))
+        hidden.update(("gather_ddr_bytes", "gather_read_wave_wrs", "gather_data_mode"))
     if backend != "cpu_push_scatter":
         hidden.add("scatter_hbm_bytes")
     if backend == "ubmem":

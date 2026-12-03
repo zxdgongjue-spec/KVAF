@@ -21,15 +21,16 @@ using kvaf::detail::PointerValue;
 }  // namespace
 struct BatchGetTransport::Impl {
   Impl(UmdkSession& shared, std::uint32_t token, bool direct, std::uint64_t budget,
-       std::uint32_t wave_wrs, std::optional<std::uint32_t> address_groups)
+       std::uint32_t wave_wrs, std::optional<std::uint32_t> address_groups, bool prepared)
       : session(shared), token_bytes(token), direct_addresses(direct), ddr_bytes(budget),
-        read_wave_wrs(wave_wrs), address_groups_per_post(address_groups) {}
+        read_wave_wrs(wave_wrs), address_groups_per_post(address_groups), prepared_data(prepared) {}
   UmdkSession& session;
   std::uint32_t token_bytes;
   bool direct_addresses;
   std::uint64_t ddr_bytes;
   std::uint32_t read_wave_wrs;
   std::optional<std::uint32_t> address_groups_per_post;
+  bool prepared_data;
   std::uint32_t window_capacity{};
   RemoteRegionDesc region;
   RemoteRegionDesc remote_workspace;
@@ -71,9 +72,13 @@ static Status ValidateGather(const GatherLaunchView& view, AicpuGetInvocation& c
           " failed: sequence=" + std::to_string(reports[worker].sequence) +
           " phase=" + std::to_string(reports[worker].phase) +
           " result=" + std::to_string(reports[worker].result));
-  for (unsigned worker = 0; worker < view.options.workers; ++worker)
+  for (unsigned worker = 0; worker < view.options.workers; ++worker) {
     if (reports[worker].magic != kGatherStatusMagic || !sequence || reports[worker].sequence != sequence)
       return call.failure = Internal("GatherRead worker status is stale or incomplete");
+    if (view.pull_groups == kGatherPreparedPullEnabled &&
+        reports[worker].prepared_mode_stamp != kGatherPreparedPullMagic)
+      return call.failure = Internal("loaded AICPU package does not support prepared Gather; rebuild and reinstall it");
+  }
   call.sequence = sequence;
   return Status::OK();
 }
@@ -107,9 +112,9 @@ static Status DrainGather(const GatherLaunchView& view, AicpuGetInvocation& call
 BatchGetTransport::BatchGetTransport(UmdkSession& session, std::uint32_t token_bytes,
                                      bool direct_addresses, std::uint64_t ddr_bytes,
                                      std::uint32_t read_wave_wrs,
-                                     std::optional<std::uint32_t> address_groups_per_post)
+                                     std::optional<std::uint32_t> address_groups_per_post, bool prepared_data)
     : impl_(std::make_unique<Impl>(session, token_bytes, direct_addresses, ddr_bytes, read_wave_wrs,
-                                 address_groups_per_post)) {}
+                                   address_groups_per_post, prepared_data)) {}
 BatchGetTransport::~BatchGetTransport() = default;
 std::unique_ptr<ExecutionState> BatchGetTransport::CreateExecutionState() {
   return std::make_unique<Impl::Invocation>(impl_.get());
@@ -135,11 +140,13 @@ GatherLaunchView BatchGetTransport::View() const {
       {profile ? profile->device : impl_->profile_device,
        profile ? profile->host : impl_->profile_host,
        impl_->ProfileBytes()},
-      impl_->control, impl_->profiling, impl_->cpu_enabled ? kGatherChunkedPullEnabled : 0U};
+      impl_->control, impl_->profiling, impl_->cpu_enabled ?
+          (impl_->prepared_data ? kGatherPreparedPullEnabled : kGatherChunkedPullEnabled) : 0U};
 }
 Status BatchGetTransport::Impl::Drain(const char* stage, bool check_status) {
   GatherLaunchView view;
   view.options.workers = session.config().workers; view.direct_addresses = direct_addresses;
+  view.pull_groups = prepared_data ? kGatherPreparedPullEnabled : 0U;
   const auto* report = invocation->graph_completion.get();
   view.completion = {report ? report->device : execution.status,
                      report ? report->host : status_host, execution.status_bytes};
@@ -337,12 +344,13 @@ Status BatchGetTransport::Initialize(const RemoteRegionDesc& region) {
   if (impl_->read_wave_wrs == kGatherDefaultReadWaveWrs)
     std::fprintf(stderr, "[KVAF] GATHER_READ_CONFIG workers=%u read_wave_wrs=auto "
         "miss_count_threshold=8192 small_wave_wrs=512 large_wave_wrs=64 window_capacity=%u "
-        "address_groups_per_post=%u\n",
-        workers, impl_->window_capacity, initial.address_groups_per_post);
+        "address_groups_per_post=%u prepared_data=%u\n",
+        workers, impl_->window_capacity, initial.address_groups_per_post, impl_->prepared_data ? 1U : 0U);
   else
     std::fprintf(stderr, "[KVAF] GATHER_READ_CONFIG workers=%u read_wave_wrs=%u "
-        "read_wave_mode=fixed window_capacity=%u address_groups_per_post=%u\n",
-        workers, impl_->read_wave_wrs, impl_->window_capacity, initial.address_groups_per_post);
+        "read_wave_mode=fixed window_capacity=%u address_groups_per_post=%u prepared_data=%u\n",
+        workers, impl_->read_wave_wrs, impl_->window_capacity, initial.address_groups_per_post,
+        impl_->prepared_data ? 1U : 0U);
   impl_->region = region;
   impl_->cpu_session = workspace.session_id;
   impl_->cpu_epoch = workspace.epoch;

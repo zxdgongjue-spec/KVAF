@@ -239,9 +239,9 @@ def validate_aiv_gather_scatter_graphs(runtime, torch, kvaf, config, stream, tab
     print("AIV_GET_MULTI_GRAPH_CORRECTNESS_PASS", flush=True)
 
 
-def validate_graph_inputs(graph, inputs, check, count, replays):
+def validate_graph_inputs(graph, inputs, check, count, replays, *, fixed_count=False):
     """Exercise full, partial and zero prefixes before either timing mode."""
-    counts = (count, count // 2, 0, min(1, count), count)
+    counts = (count,) if fixed_count else (count, count // 2, 0, min(1, count), count)
     for iteration in range(max(5, replays)):
         active = counts[iteration % len(counts)]
         inputs.prepare(active)

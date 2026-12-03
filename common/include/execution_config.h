@@ -80,6 +80,9 @@ struct ExecutionResources {
   // URMA AIV Gather only, defaults to 6. Trusted input is opt-in per Gather/Scatter Get.
   std::optional<std::uint32_t> gather_sgl_size;
   bool trusted_get_inputs{false};
+  // Diagnostic AICPU Gather snapshot. One immutable request plan, one window;
+  // source payload changes are deliberately not observed after the first Get.
+  bool gather_prepared{false};
 };
 struct ExecutionPolicy {
   TransportMode transport_mode{TransportMode::Urma};

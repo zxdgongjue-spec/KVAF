@@ -8,7 +8,7 @@ from .get_options import gather_read_wave_settings
 
 METRICS = ("mean_us", "p50_us", "p90_us", "p99_us", "mean_GBps", "p50_GBps", "p99_GBps", "mean_GiBps")
 SUMMARY_FIELDS = (
-    "backend", "transport", "execution",
+    "backend", "transport", "execution", "gather_data_mode", "fixed_request_plan",
     "request_length", "table_capacity", "miss_count", "token_bytes", "tokens_per_block",
     "payload_bytes_per_call", "aiv_cores", "aicpu_workers", "jettys_per_core", "max_inflight_total",
     "gather_ddr_bytes", "scatter_hbm_bytes", "gather_read_wave_wrs", "gather_read_wave_wrs_mode",
@@ -45,6 +45,8 @@ class BatchGetCsv:
             "aiv_cores", "aicpu_workers",
         )}
         self.config.update(
+            gather_data_mode=getattr(args, "gather_data_mode", "live"),
+            fixed_request_plan=getattr(args, "fixed_request_plan", False),
             jettys_per_worker=args.jettys_per_worker if args.backend == "gather_read" else None,
             payload_bytes_per_call=args.miss_count * args.token_bytes,
             jettys_per_core=args.jettys_per_core if args.backend in ("aiv", "aiv_scatter") else None,
