@@ -44,7 +44,7 @@ struct CpuPushTransport::Impl {
   std::uint64_t mailbox_remote{};
   Layout layout;
   std::uint32_t window_capacity{}, payload_jettys{kJettyCount};
-  bool head_start{};
+  std::uint32_t scatter_options{};
   using Invocation = aicpu_urma::AicpuGetInvocation;
   ExecutionViewState views;
   Invocation default_invocation{this};
@@ -123,7 +123,7 @@ aicpu_urma::ScatterLaunchView CpuPushTransport::View() const {
        s.config.workers * sizeof(BatchGetWorkerProfile)}, &s.health, s.profiling,
       s.mailbox_session ? aicpu_urma::UmdkContext{s.mailbox_session->session(), s.mailbox_session->owner_pid()} :
                           aicpu_urma::UmdkContext{},
-      s.mailbox_source, s.mailbox_remote, s.payload_jettys, s.head_start};
+      s.mailbox_source, s.mailbox_remote, s.payload_jettys, s.scatter_options};
 }
 Status CpuPushTransport::Impl::Drain() {
   aicpu_urma::ScatterLaunchView view;
@@ -287,7 +287,7 @@ Status CpuPushTransport::Initialize(const RemoteRegionDesc& source) {
         (known_worker_limit ? "" : " (device AICPU core count unavailable)"));
   }
   s.payload_jettys = kJettyCount;
-  s.head_start = false;
+  s.scatter_options = 0;
   if (const auto* value = std::getenv("KVAF_AICPU_SCATTER_PAYLOAD_JETTYS")) {
     const auto end = value + std::strlen(value);
     const auto parsed = std::from_chars(value, end, s.payload_jettys);
@@ -298,7 +298,12 @@ Status CpuPushTransport::Initialize(const RemoteRegionDesc& source) {
   if (const auto* value = std::getenv("KVAF_AICPU_SCATTER_HEAD_START")) {
     if (std::strcmp(value, "0") && std::strcmp(value, "1"))
       return Status::InvalidArgument("KVAF_AICPU_SCATTER_HEAD_START must be 0 or 1");
-    s.head_start = value[0] == '1';
+    if (value[0] == '1') s.scatter_options |= kScatterLaunchHeadStart;
+  }
+  if (const auto* value = std::getenv("KVAF_SCATTER_BENCH_WAIT_DONE")) {
+    if (std::strcmp(value, "0") && std::strcmp(value, "1"))
+      return Status::InvalidArgument("KVAF_SCATTER_BENCH_WAIT_DONE must be 0 or 1");
+    if (value[0] == '1') s.scatter_options |= kScatterLaunchWaitDone;
   }
   s.window_capacity = ScatterWindowCapacity(s.config.token_bytes, s.config.workers,
                                             s.config.hbm_bytes, s.payload_jettys);
@@ -309,10 +314,12 @@ Status CpuPushTransport::Initialize(const RemoteRegionDesc& source) {
       !aicpu_urma::LoadUmdkKernel(s.config.kernel_json.c_str()))
     return Status::InvalidArgument("CPU push requires kernel JSON, PeerLink, local EID and valid shape");
   std::fprintf(stderr, "[KVAF] SCATTER_WINDOW capacity=%u budget=%llu bytes=%llu request_control=mailbox_write"
-      " workers=%u worker_limit=%lld device_aicpu_cores_known=%u payload_jettys=%u head_start=%u\n",
+      " workers=%u worker_limit=%lld device_aicpu_cores_known=%u payload_jettys=%u head_start=%u bench_wait_done=%u\n",
       s.window_capacity, static_cast<unsigned long long>(s.config.hbm_bytes),
       static_cast<unsigned long long>(s.layout.bytes + s.layout.staging), s.config.workers,
-      static_cast<long long>(worker_limit), unsigned(known_worker_limit), s.payload_jettys, unsigned(s.head_start));
+      static_cast<long long>(worker_limit), unsigned(known_worker_limit), s.payload_jettys,
+      unsigned((s.scatter_options & kScatterLaunchHeadStart) != 0),
+      unsigned((s.scatter_options & kScatterLaunchWaitDone) != 0));
   s.source = source;
   peer::PeerRegion region;
   auto result = s.config.peer_link->LookupRegion(source.base, &region);
@@ -494,7 +501,7 @@ Status CpuPushTransport::LaunchPrepared(const BatchGetExecRequest& exec,
   args.mailbox_source = detail::PointerValue(view.mailbox_source);
   args.mailbox_remote = view.mailbox_remote;
   args.payload_jettys = view.payload_jettys;
-  args.head_start = view.head_start;
+  args.options = view.scatter_options;
   const auto stream = static_cast<aclrtStream>(exec.execution.stream);
   call.completion_checked = false;
   call.pending = call.last_stream = stream;

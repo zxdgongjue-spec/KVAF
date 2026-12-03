@@ -63,7 +63,7 @@ void CheckDeviceKernel(const std::vector<std::uint64_t>& addresses,
   args.sequence = 1;
   args.workers = workers;
   args.payload_jettys = jettys;
-  args.head_start = head_start;
+  args.options = head_start ? kScatterLaunchHeadStart : 0U;
   args.timeout_ms = 5000;
   std::vector<std::thread> threads;
   for (std::uint32_t w = 0; w < workers; ++w)

@@ -112,6 +112,10 @@ struct UmdkBatchGetArgs {
 }  // namespace kvaf::aicpu_urma
 
 namespace kvaf::cpu_push {
+// Device launch options, separate from the mailbox Request flags.
+constexpr std::uint32_t kScatterLaunchHeadStart = 1U;
+constexpr std::uint32_t kScatterLaunchWaitDone = 2U;
+
 struct KernelArgs {
   aicpu_urma::AicpuBatchGetInput request;
   std::uint64_t workspace{}, output{}, output_bytes{}, coordination{}, status{}, profile{};
@@ -121,6 +125,6 @@ struct KernelArgs {
   std::uint64_t window_base{};
   aicpu_urma::UmdkContext mailbox_context{};
   std::uint64_t mailbox_source{}, mailbox_remote{};
-  std::uint32_t payload_jettys{kJettyCount}, head_start{};
+  std::uint32_t payload_jettys{kJettyCount}, options{};
 };
 }  // namespace kvaf::cpu_push

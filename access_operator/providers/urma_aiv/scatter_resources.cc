@@ -215,6 +215,16 @@ Status ScatterResources::Initialize(const RemoteRegionDesc& region) {
   if (overlap_option && std::strcmp(overlap_option, "0") && std::strcmp(overlap_option, "1"))
     return Status::InvalidArgument("KVAF_SCATTER_OVERLAP_HEAD_CQ must be 0 or 1");
   const bool overlap_head_cq = overlap_option && overlap_option[0] == '1';
+  const auto* wait_done_option = std::getenv("KVAF_SCATTER_BENCH_WAIT_DONE");
+  if (wait_done_option && std::strcmp(wait_done_option, "0") && std::strcmp(wait_done_option, "1"))
+    return Status::InvalidArgument("KVAF_SCATTER_BENCH_WAIT_DONE must be 0 or 1");
+  const bool bench_wait_done = wait_done_option && wait_done_option[0] == '1';
+  const auto* serial_ub_option = std::getenv("KVAF_SCATTER_BENCH_SERIAL_UB");
+  if (serial_ub_option && std::strcmp(serial_ub_option, "0") && std::strcmp(serial_ub_option, "1"))
+    return Status::InvalidArgument("KVAF_SCATTER_BENCH_SERIAL_UB must be 0 or 1");
+  const bool bench_serial_ub = serial_ub_option && serial_ub_option[0] == '1';
+  if ((bench_wait_done || bench_serial_ub) && !pipeline)
+    return Status::InvalidArgument("Scatter benchmark controls require KVAF_SCATTER_PIPELINE=1");
   const char* cpu_gather_option = std::getenv("KVAF_SCATTER_CPU_GATHER");
   if (cpu_gather_option && std::strcmp(cpu_gather_option, "0") && std::strcmp(cpu_gather_option, "1"))
     return Status::InvalidArgument("KVAF_SCATTER_CPU_GATHER must be 0 or 1");
@@ -237,6 +247,8 @@ Status ScatterResources::Initialize(const RemoteRegionDesc& region) {
   s.args.reserved = kScatterOptionsV1 | (pipeline ? kScatterPipeline : 0U) |
       (jetty_cursors ? kScatterJettyCursors : 0U) |
       (overlap_head_cq ? kScatterOverlapHeadCq : 0U) |
+      (bench_wait_done ? kScatterBenchWaitDone : 0U) |
+      (bench_serial_ub ? kScatterBenchSerialUb : 0U) |
       (s.payload_jettys != cpu_push::kJettyCount ? kScatterConfiguredJettys : 0U);
   s.region = region;
   if (s.config.peer_local_eids.size() == 1) s.config.peer_local_eid = s.config.peer_local_eids.front();
@@ -264,8 +276,10 @@ Status ScatterResources::Initialize(const RemoteRegionDesc& region) {
   s.initialized = true;
   s.views.Initialize(region);
   s.views.Bind(s.active);
-  std::fprintf(stderr, "[KVAF_AIV] SCATTER_OPTIONS pipeline=%u cpu_gather=%u payload_jettys=%u\n",
-               unsigned(pipeline), unsigned(cpu_gather), s.payload_jettys);
+  std::fprintf(stderr, "[KVAF_AIV] SCATTER_OPTIONS pipeline=%u cpu_gather=%u payload_jettys=%u"
+               " bench_wait_done=%u bench_serial_ub=%u\n",
+               unsigned(pipeline), unsigned(cpu_gather), s.payload_jettys,
+               unsigned(bench_wait_done), unsigned(bench_serial_ub));
   return Status::OK();
 }
 

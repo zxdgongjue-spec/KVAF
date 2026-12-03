@@ -71,14 +71,16 @@ struct Execution {
   Result Status() {
     return static_cast<Result>(Load(coordination.result));
   }
-  Result CompletionStatus() {
+  Result CompletionStatus(bool accept_success = false) {
     Barrier();
     auto* done = reinterpret_cast<volatile Completion*>(Memory() + layout.done);
     RefreshWindowMemory(const_cast<const Completion*>(done), sizeof(Completion));
     const auto token = __atomic_load_n(&done->token, __ATOMIC_ACQUIRE), sequence = token >> 32;
     if (sequence > args.sequence) return Result::kSequenceError;
-    if (sequence == args.sequence && static_cast<Result>(std::uint32_t(token)) != Result::kOk)
-      return static_cast<Result>(std::uint32_t(token));
+    if (sequence == args.sequence) {
+      const auto result = static_cast<Result>(std::uint32_t(token));
+      if (accept_success || result != Result::kOk) return result;
+    }
     return Result::kPending;
   }
   Result Check(bool check_remote = true) {
@@ -97,6 +99,17 @@ struct Execution {
       Relax(check_remote);
     }
     return true;
+  }
+  Result WaitDone() {
+    BatchGetProfileScope timer(profile ? &profile->ack_ns : nullptr);
+    for (;;) {
+      if (const auto result = Status(); result != Result::kPending) return result;
+      const auto result = CompletionStatus(true);
+      if (result != Result::kPending && result != Result::kOk) return result;
+      if (Now() - start >= timeout) return Result::kTimeout;
+      if (result == Result::kOk) return result;
+      Relax(false);
+    }
   }
   ReadySnapshot ReadReady(std::uint32_t w) {
     Barrier();
@@ -216,6 +229,8 @@ std::uint32_t ExecuteCpuPushScatter(KernelArgs* args, MailboxTransfer mailbox_tr
   const auto count = Load(c.launch_count);
   const auto windows = count ? count / args->window_capacity + (count % args->window_capacity != 0U) : 1U;
   const auto first_window = Load(c.launch_first_window);
+  const bool head_start = (args->options & kScatterLaunchHeadStart) != 0;
+  const bool wait_done = (args->options & kScatterLaunchWaitDone) != 0;
   std::uint64_t consumed = 0, completed = 0, failed_request = UINT64_MAX;
   for (std::uint64_t window = 0; window < windows && io.Status() == Result::kPending; ++window) {
     current.sequence = first_window + window;
@@ -225,8 +240,8 @@ std::uint32_t ExecuteCpuPushScatter(KernelArgs* args, MailboxTransfer mailbox_tr
     const auto target = current.sequence * args->workers;
     io.start = CounterNow(); io.idle_polls = 0;
     Range range{};
-    const auto head = args->head_start && window_count > kChunkRows ? kChunkRows : 0U;
-    if (args->head_start) {
+    const auto head = head_start && window_count > kChunkRows ? kChunkRows : 0U;
+    if (head_start) {
       if (head && !io.Build(worker, window_count, &range, {0, head}, head))
         Fail(c, Result::kInvalidRequest);
       // The counter follows the window sequence, including unsplit windows.
@@ -246,24 +261,20 @@ std::uint32_t ExecuteCpuPushScatter(KernelArgs* args, MailboxTransfer mailbox_tr
     } else io.Wait(c.published, current.sequence, false);
     std::uint32_t window_consumed = 0;
     if (io.Status() == Result::kPending && range.begin < range.end) {
-      BatchGetProfileScope timer(profile ? &profile->read_ns : nullptr);
-      const auto result = Consume(window_count, args->request.token_bytes, args->workers, worker,
-                                  current.sequence, io.start, io.timeout, io, &window_consumed, args->payload_jettys);
+      auto result = wait_done ? io.WaitDone() : Result::kOk;
+      if (result == Result::kOk) {
+        BatchGetProfileScope timer(profile ? &profile->read_ns : nullptr);
+        result = Consume(window_count, args->request.token_bytes, args->workers, worker,
+                         current.sequence, io.start, io.timeout, io, &window_consumed, args->payload_jettys);
+      }
       if (result != Result::kOk) Fail(c, result);
     }
     consumed += window_consumed;
     __atomic_fetch_add(&c.arrivals.value, 1, __ATOMIC_ACQ_REL);
     if (!worker) {
-      if (io.Wait(c.arrivals, target) && Load(c.result) == 0 && window_count) {
-        BatchGetProfileScope timer(profile ? &profile->ack_ns : nullptr);
-        for (;;) {
-          const auto result = io.Check();
-          if (result != Result::kPending) { Fail(c, result); break; }
-          const auto token = __atomic_load_n(
-              &reinterpret_cast<volatile Completion*>(io.Memory() + layout.done)->token, __ATOMIC_ACQUIRE);
-          if ((token >> 32) == current.sequence) break;
-          io.Relax();
-        }
+      if (io.Wait(c.arrivals, target) && Load(c.result) == 0 && window_count && !wait_done) {
+        const auto result = io.WaitDone();
+        if (result != Result::kOk) Fail(c, result);
       }
       Store(c.finished, current.sequence);
     } else io.Wait(c.finished, current.sequence);
