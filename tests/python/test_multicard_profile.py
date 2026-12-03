@@ -119,7 +119,7 @@ class MulticardProfile(unittest.TestCase):
                       patch.object(multicard.time, "monotonic", clock), redirect_stdout(StringIO())):
                     multicard.run_worker(object(), torch, args, Mock(), Mock(get_kwargs={}), "output",
                                          Mock(side_effect=["plan0", "plan1"]), Mock(), Mock(), collector,
-                                         begin_profile=Mock(return_value=dict(stride=16, capacity=512)))
+                                         begin_profile=Mock(return_value=dict(stride=16, capacity=64)))
                 result = json.loads(args.contention_result.read_text())
                 self.assertEqual(result["profiling_enabled"], enabled)
                 self.assertEqual(result["batches"], 2)
@@ -147,13 +147,13 @@ class MulticardProfile(unittest.TestCase):
             for lane, worker in enumerate(snapshot):
                 identity = dict(epoch=101, region=5, session=17, control_address=4096 + lane * 64, lane=lane,
                                 launch_sequence=116, first_sequence=16, last_sequence=16, windows=1)
-                worker.update(gather_link=identity, gather_trace_stride=16, gather_trace_capacity=512)
+                worker.update(gather_link=identity, gather_trace_stride=16, gather_trace_capacity=64)
                 worker["gather_trace"] = [dict(
                     gather_link=dict(identity, launch_sequence=104), launch_sequence=104,
                     sequence=16, window_base=0, stages=worker["stages"],
                     device_start_ns=1000, device_finish_ns=21000)]
                 lanes[lane] = dict(identity, launch_sequence=100, last_sequence=0)
-            measurement = dict(profile_start=dict(launch_sequence=100, stride=16, capacity=512, lanes=lanes),
+            measurement = dict(profile_start=dict(launch_sequence=100, stride=16, capacity=64, lanes=lanes),
                                batches=2, window=dict(start=1, stop=3),
                                stable_replays=dict(first=1, last=2, host_start=1.3, host_end=2.5))
             runtime = Mock()

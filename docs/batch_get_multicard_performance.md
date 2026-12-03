@@ -131,7 +131,8 @@ bash tests/run_remote_cpu_batch_get_multicard_perf.sh "$PWD/build-npu" \
 
 epoch/region 区分 CPU 服务生命周期和缓存池，避免不同卡或不同阶段复用 session ID、
 地址时误配。CPU 和 AICPU 每 16 个 wire 请求选一个候选，以相同的确定性哈希优先级保留每 lane 最多
-512 条记录，避免仅保留运行初期或末尾。NPU 从预热完成时的 launch/请求序号建立水位，
+64 条记录，避免仅保留运行初期或末尾。默认 6 个 lane、每 lane 1 个 CPU 线程时，每个
+Runtime 的 CPU profile 日志最多约 774 行（含请求、线程和缓冲汇总）。NPU 从预热完成时的 launch/请求序号建立水位，
 通过图节点数恢复每条样本所属的 replay 和节点；只导出整轮回放都位于公共测量窗口
 中间 80% 区间的样本。回放循环仅增加本机时间边界记录，不执行设备 profile 回读。
 没有稳定区间样本时明确报错，可增加 `--seconds` 或减少 `--graph-calls`。

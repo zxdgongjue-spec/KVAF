@@ -138,7 +138,7 @@ bash tests/run_remote_cpu_batch_get_perf.sh build-npu \
 评估打点开销；诊断耗时包含计时本身的开销。
 
 CPU 侧不在请求热路径打印日志。CPU 与 NPU 使用相同策略：每 16 个 wire 请求选一个候选，
-通过确定性哈希优先级在每个 lane 的 512 个槽位中保留分布在运行期的样本。在会话释放或服务
+通过确定性哈希优先级在每个 lane 的 64 个槽位中保留分布在运行期的样本。在会话释放或服务
 正常关闭时输出 `CPU_GATHER_PROFILE` 和 `CPU_GATHER_THREAD_PROFILE`。
 压测退出并正常释放 Runtime 后再收集日志；强制杀进程可能丢失尚未输出的样本。
 检查 `CPU_GATHER_PROFILE_BUFFER` 的 `samples`、`stride` 和 `dropped`；`dropped` 是未保留的

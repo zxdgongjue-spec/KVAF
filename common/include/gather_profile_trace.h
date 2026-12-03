@@ -5,7 +5,7 @@
 namespace kvaf {
 
 inline constexpr std::uint64_t kGatherProfileStride = 16U;
-inline constexpr std::size_t kGatherProfileCapacity = 512U;
+inline constexpr std::size_t kGatherProfileCapacity = 64U;
 
 inline bool GatherProfileSelected(std::uint64_t sequence) {
   return sequence && sequence % kGatherProfileStride == 0U;

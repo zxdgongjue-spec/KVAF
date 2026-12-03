@@ -16,7 +16,7 @@ from utils.gather_profile_link import profile_watermark, select_linked_samples
 def fixture():
     link = dict(epoch=101, region=5, session=17, control_address=4096, lane=0, launch_sequence=100,
                 first_sequence=112, last_sequence=112, windows=1)
-    worker = dict(gather_link=link, gather_trace_stride=16, gather_trace_capacity=512, active_requests=1)
+    worker = dict(gather_link=link, gather_trace_stride=16, gather_trace_capacity=64, active_requests=1)
     start = profile_watermark([worker])
     worker = deepcopy(worker)
     worker["gather_link"].update(launch_sequence=228, first_sequence=240, last_sequence=240)
