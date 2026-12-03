@@ -13,10 +13,11 @@ struct UmdkAccessOperator::Impl {
                    config.batch_get_mode == "direct"),
         slot_sized_staging(config.slot_sized_staging),
         async_batch_put(config.enable_async_batch_put && valid_mode),
+        direct_ranges(config.batch_get_mode == "direct"),
         session({config.kernel_json, config.workers,
                  config.peer_link, config.local_eid}),
         get(session, config.token_bytes, /*direct_addresses=*/false,
-            /*direct_ranges=*/config.batch_get_mode == "direct"),
+            direct_ranges),
         put(session) {
 #if defined(KVAF_ENABLE_AICPU_CPU_PUSH)
     if (config.batch_get_mode == "cpu_push_scatter") {
@@ -29,6 +30,7 @@ struct UmdkAccessOperator::Impl {
   bool valid_mode;
   bool slot_sized_staging;
   const bool async_batch_put;
+  const bool direct_ranges;
   aicpu_urma::UmdkSession session;
   aicpu_urma::BatchGetTransport get;
   aicpu_urma::BatchPutTransport put;
@@ -90,6 +92,13 @@ Status UmdkAccessOperator::ExecuteBatchGet(const BatchGetExecRequest& exec) {
   if (impl_->push) return impl_->push->Execute(exec);
 #endif
   return impl_->get.Execute(exec);
+}
+bool UmdkAccessOperator::CanEnqueueRangeGetWhileWriting(MutableBufferView output,
+                                                       void* stream) const {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return impl_->initialized && impl_->direct_ranges && output.device == DeviceKind::kNpu &&
+         impl_->session.CanReadWhileWriting(impl_->region.base, output.data, output.bytes,
+                                            static_cast<aclrtStream>(stream));
 }
 Status UmdkAccessOperator::ExecuteBatchGetRanges(const BatchGetRangesExecRequest& exec) {
   std::lock_guard<std::mutex> lock(impl_->mutex);

@@ -137,25 +137,40 @@ Status UmdkSession::Load() {
   return Status::OK();
 }
 
+bool UmdkSession::HasRegisteredBuffer(void* buffer, std::size_t bytes) const {
+  const auto address = reinterpret_cast<std::uint64_t>(buffer);
+  for (const auto& registered : registered_buffers_) {
+    if (address >= registered.first && address - registered.first <= registered.second &&
+        bytes <= registered.second - (address - registered.first))
+      return true;
+  }
+  return false;
+}
+
+bool UmdkSession::CanReadWhileWriting(std::uint64_t region_base, void* output,
+                                    std::size_t output_bytes, aclrtStream stream) const {
+  return !failed_ && connected_ && stream && pending_ == stream &&
+         args_.op == UmdkControlOp::kWrite && args_.remote_address == region_base &&
+         HasRegisteredBuffer(output, output_bytes);
+}
+
 Status UmdkSession::Ensure(std::uint64_t region_base, void* output, std::size_t output_bytes,
-                           const char* buffer_role, bool prepared_only) {
+                           const char* buffer_role, bool prepared_only, aclrtStream read_stream) {
+  // An ordered read of a registered buffer needs no session control work.
+  if (CanReadWhileWriting(region_base, output, output_bytes, read_stream)) return Status::OK();
   if (failed_ || pending_)
     return Status::InvalidState("UMDK session failed; shut down before reuse");
   auto& link = *config_.peer_link;
   const auto workers = config_.workers;
   if (connected_ && args_.remote_address == region_base && args_.worker_count == workers) {
-    const auto address = reinterpret_cast<std::uint64_t>(output);
-    for (const auto& buffer : registered_buffers_)
-      if (address >= buffer.first && address - buffer.first <= buffer.second &&
-          output_bytes <= buffer.second - (address - buffer.first))
-        return Status::OK();
+    if (HasRegisteredBuffer(output, output_bytes)) return Status::OK();
     if (prepared_only)
       return Status::InvalidState("AICPU BatchGet output is not registered; warm up outside capture");
-    args_.local_buffer = address;
+    args_.local_buffer = reinterpret_cast<std::uint64_t>(output);
     args_.buffer_bytes = output_bytes;
     UmdkControlStatus registered{};
     auto result = RunHbmRegistration(UmdkControlOp::kRegisterBuffer, registered, buffer_role);
-    if (result.ok()) registered_buffers_.push_back({address, output_bytes});
+    if (result.ok()) registered_buffers_.push_back({args_.local_buffer, output_bytes});
     return result;
   }
   if (prepared_only)

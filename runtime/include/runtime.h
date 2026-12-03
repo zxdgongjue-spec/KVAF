@@ -102,6 +102,7 @@ class RuntimeCore {
                         BatchPutExecutionOptions execution);
   Status FinishBatchPut(std::uint64_t handle, BatchPutProfile* profile = nullptr);
   Status AbortBatchPut(std::uint64_t handle);
+  bool CanEnqueueRangeGetWhileWriting(MutableBufferView output, void* stream) const;
   Status BatchGetRanges(const BatchGetRangesRequest& request,
                        const BatchGetExecutionOptions& execution = {});
   Status CheckBatchGetRangesStatus(void* stream) {

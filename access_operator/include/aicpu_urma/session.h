@@ -24,7 +24,10 @@ class UmdkSession {
   explicit UmdkSession(UmdkSessionConfig config) : config_(std::move(config)) {}
   Status Load();
   Status Ensure(std::uint64_t region_base, void* output, std::size_t output_bytes,
-                const char* buffer_role, bool prepared_only = false);
+                const char* buffer_role, bool prepared_only = false,
+                aclrtStream read_stream = nullptr);
+  bool CanReadWhileWriting(std::uint64_t region_base, void* output,
+                           std::size_t output_bytes, aclrtStream stream) const;
   Status Shutdown();
   // A failed launch/completion blocks reuse until Shutdown succeeds.
   Status Drain();
@@ -37,6 +40,7 @@ class UmdkSession {
   std::uint64_t owner_pid() const { return args_.owner_pid; }
 
  private:
+  bool HasRegisteredBuffer(void* buffer, std::size_t bytes) const;
   Status Run(UmdkControlOp op, UmdkControlStatus& status);
   Status RunHbmRegistration(UmdkControlOp op, UmdkControlStatus& status, const char* buffer_role);
   Status CompletePending(UmdkControlStatus& status);

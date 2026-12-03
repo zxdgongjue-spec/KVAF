@@ -380,10 +380,21 @@ Status RuntimeCore::BatchGet(const BatchGetRequest& request,
       BatchGetExecRequest{view, &request, execution});
 }
 
+bool RuntimeCore::CanEnqueueRangeGetWhileWriting(MutableBufferView output, void* stream) const {
+  if (!initialized_ || !submitted_put_ || !output.valid()) return false;
+  const auto& input = pending_puts_.at(submitted_put_).request.input;
+  const auto src = reinterpret_cast<std::uintptr_t>(input.data);
+  const auto dst = reinterpret_cast<std::uintptr_t>(output.data);
+  const bool overlaps = dst >= src ? dst - src < input.bytes : src - dst < output.bytes;
+  return !overlaps && access_operator_.CanEnqueueRangeGetWhileWriting(output, stream);
+}
+
 Status RuntimeCore::BatchGetRanges(const BatchGetRangesRequest& r,
                                   const BatchGetExecutionOptions& execution) {
   if (!initialized_) return Status::NotInitialized("Runtime has not been initialized");
-  if (submitted_put_) return Status::Busy("finish the current BatchPut before reading");
+  if (submitted_put_ &&
+      (execution.synchronize || !CanEnqueueRangeGetWhileWriting(r.output, execution.stream)))
+    return Status::Busy("finish the current BatchPut before reading");
   const auto* table = FindAccessTable(r.access_table);
   if (table == nullptr) return Status::NotFound("range Get requires a live AccessTable handle");
   const auto device = r.indices.device;

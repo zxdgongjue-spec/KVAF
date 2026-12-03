@@ -48,6 +48,7 @@ class AccessOperator {
     return Status::NotImplemented("split BatchPut is not supported by this operator");
   }
 
+  virtual bool CanEnqueueRangeGetWhileWriting(MutableBufferView, void*) const { return false; }
   virtual Status ExecuteBatchGetRanges(const BatchGetRangesExecRequest&) {
     return Status::NotImplemented("range Get is not implemented by this backend");
   }

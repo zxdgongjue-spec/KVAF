@@ -12,6 +12,7 @@ struct Operator : AccessOperator {
   bool split_put = false;
   bool fail_finish = false;
   bool fail_shutdown = false;
+  bool ordered_range_get = false;
   int fixed_get_calls = 0;
   Status Initialize(const RemoteRegionDesc&) override { return Status::OK(); }
   Status Shutdown() override {
@@ -35,6 +36,9 @@ struct Operator : AccessOperator {
   }
   Status FinishBatchPut(BatchPutProfile*) override {
     return fail_finish ? Status::Internal("unknown WRITE completion") : Status::OK();
+  }
+  bool CanEnqueueRangeGetWhileWriting(MutableBufferView, void*) const override {
+    return ordered_range_get;
   }
   Status ExecuteBatchGetRanges(const BatchGetRangesExecRequest& e) override {
     const auto& r = *e.request;
@@ -90,6 +94,22 @@ void TestSplitPut() {
   owned = std::make_shared<std::vector<uint8_t>>(8, 0x24);
   storage = owned;
   CHECK(runtime.SubmitBatchPut(extra, Buffer(*owned), {nullptr, owned}).ok());
+  CHECK(runtime.PrepareAccessTable({{1}}, &h).ok());
+  const std::vector<int32_t> index{0}, count{1};
+  const std::vector<int64_t> offset{0}, length{8};
+  std::vector<uint8_t> output(8, 0);
+  const MutableBufferView output_view{output.data(), output.size(), DeviceKind::kCpu};
+  const BatchGetRangesRequest read{h, Buffer(index), Buffer(offset), Buffer(length), Buffer(count),
+                                   Buffer(offset), output_view};
+  CHECK(runtime.BatchGetRanges(read).code() == StatusCode::kBusy);
+  op.ordered_range_get = true;
+  CHECK(runtime.CanEnqueueRangeGetWhileWriting(output_view, nullptr));
+  CHECK(!runtime.CanEnqueueRangeGetWhileWriting({owned->data(), 1, DeviceKind::kCpu}, nullptr));
+  CHECK(runtime.BatchGetRanges(read, {nullptr, true}).code() == StatusCode::kBusy);
+  CHECK(runtime.BatchGetRanges(read).ok() && output == std::vector<uint8_t>(8, 0x42));
+  CHECK(runtime.AbortBatchPut(extra).code() == StatusCode::kBusy);
+  CHECK(runtime.ReleaseAccessTable(h).ok());
+  op.ordered_range_get = false;
   owned.reset();
   op.fail_finish = true;
   CHECK(runtime.FinishBatchPut(extra).code() == StatusCode::kInternal);

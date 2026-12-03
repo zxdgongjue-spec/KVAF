@@ -47,14 +47,16 @@ struct BatchGetTransport::Impl {
   bool profiling{false}, profile_submitted{false};
   Status failure;
   bool initialized{false}, cpu_enabled{false};
-  Status PrepareRead(MutableBufferView output, bool capturing, GatherReadArgs& args) {
+  Status PrepareRead(MutableBufferView output, bool capturing, GatherReadArgs& args,
+                     aclrtStream range_stream = nullptr) {
     const auto workers = session.config().workers;
     if (!direct_ranges) {
       auto ready = session.Ensure(region.base, workspace, GatherWorkspaceBytes(workers),
                                   "get_workspace", capturing);
       if (!ready.ok()) return ready;
     }
-    auto ready = session.Ensure(region.base, output.data, output.bytes, "get_output", capturing);
+    auto ready = session.Ensure(region.base, output.data, output.bytes, "get_output", capturing,
+                                direct_ranges ? range_stream : nullptr);
     if (!ready.ok()) return ready;
     args.execution_control = PointerValue(control);
     args.context = {session.session(), session.owner_pid()};
@@ -425,7 +427,7 @@ Status BatchGetTransport::ExecuteRanges(const BatchGetRangesExecRequest& exec) {
   launch.kv_base = impl_->region.base;
   launch.kv_bytes = impl_->region.length;
   launch.lane_staging_bytes = impl_->lane_staging_bytes;
-  ready = impl_->PrepareRead(r.output, false, launch.gather);
+  ready = impl_->PrepareRead(r.output, false, launch.gather, stream);
   if (!ready.ok()) return ready;
   if (!impl_->range_done && aclrtCreateEvent(&impl_->range_done) != ACL_SUCCESS)
     return Internal("failed to create GatherRead range completion event");

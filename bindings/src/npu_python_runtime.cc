@@ -646,6 +646,13 @@ class NpuPythonRuntime final {
                  output_indices, output, stream, synchronize, profile, hbm_region);
   }
 
+  bool CanEnqueueRangeGetWhileWriting(const py::object& output, const py::object& stream) const {
+    if (!Initialized()) return false;
+    const auto view = GetNpuTensorView(output, "BatchGetRanges output");
+    return native_->core().CanEnqueueRangeGetWhileWriting(
+        {view.data, view.bytes, DeviceKind::kNpu}, ResolveStream(stream));
+  }
+
   py::object BatchGetRanges(const DeviceAccessTable& table, const py::object& indices,
                             const py::object& source_offsets, const py::object& lengths,
                             const py::object& request_count, const py::object& output_offsets,
@@ -886,6 +893,9 @@ void BindNpuPythonRuntime(py::module_& module) {
       "Read variable byte ranges on AIV URMA, AICPU GatherRead, or Host CPU RoCE in eager mode. "
       "Caller owns Tensor lifetimes and disjoint output ranges. On AICPU URMA, a nonzero profile_id "
       "returns host timings and tags the device timing emitted at completion.")
+      .def("can_enqueue_range_get_while_writing", &NpuPythonRuntime::CanEnqueueRangeGetWhileWriting,
+           py::arg("output"), py::arg("stream") = py::none(),
+           "Check whether an asynchronous range Get can enqueue behind the pending write.")
       .def("check_batch_get_ranges_status", &NpuPythonRuntime::CheckBatchGetRangesStatus,
            py::arg("stream") = py::none(), "Wait and check the latest range Get on its execution stream.");
   runtime.def("link_to", &NpuPythonRuntime::LinkTo, py::arg("address"),

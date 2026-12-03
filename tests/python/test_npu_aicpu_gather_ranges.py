@@ -120,6 +120,23 @@ def main(argv=None):
         verify(exact, targets, used)
         print("AICPU_GATHER_RANGES_CASE_PASS exact_lane_capacity", flush=True)
 
+        if args.mode == "direct":
+            pending_key = 505
+            pending = rt.prepare_put([pending_key], [0], [16])
+            rt.submit_put(pending, source, stream=stream)
+            assert rt.can_enqueue_range_get_while_writing(output, stream=stream)
+            cold_output = torch.empty_like(output)
+            assert not rt.can_enqueue_range_get_while_writing(cold_output, stream=stream)
+            assert not rt.can_enqueue_range_get_while_writing(output, stream=torch.npu.Stream())
+            requests = [(0, 0, 17)]
+            targets, used = submit(requests, sync=False)
+            assert not rt.abort_put(pending)
+            rt.check_batch_get_ranges_status(stream)
+            verify(requests, targets, used)
+            rt.finish_put(pending)
+            rt.batch_free([pending_key])
+            print("AICPU_GATHER_RANGES_CASE_PASS direct_get_behind_pending_put", flush=True)
+
         overflow = small + [(1, 0, 32 * MIB), (2, 0, 32 * MIB), (0, 0, 1)]
         if args.mode == "direct":
             targets, used = submit(overflow, sync=False, chunk=4 * MIB)

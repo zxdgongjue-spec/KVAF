@@ -145,7 +145,9 @@ AICPU GatherRead 支持把 Put 拆成三个调用。`prepare_put(keys, input_off
 允许一笔 WRITE 在途和一笔下一批预留。提交后保留源内容，直到 `finish_put` 成功或
 Runtime 完成关闭。用于 URMA 注册的 storage 地址和大小须保持稳定直至会话关闭。
 `abort_put` 可取消未提交的预留；返回 `False`
-表示 Runtime 仍须保留可能被设备访问的资源。Get 前应完成该 Runtime 上的在途 Put。
+表示 Runtime 仍须保留可能被设备访问的资源。异步 Direct Range GET 可以在同一 stream 上排到
+已提交的 WRITE 后面，条件是 GET 的 Key 已提交、输出 HBM 已注册，且输出与 WRITE 源区间
+不重叠。该 WRITE 的状态仍由 `finish_put` 校验，其他 GET 路径需要先收尾在途 PUT。
 `batch_put` 仍可作同步调用。
 
 在 `prepare_put(..., profile=True)` 时，`finish_put` 返回微秒级阶段耗时。
