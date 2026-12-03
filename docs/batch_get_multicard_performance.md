@@ -77,7 +77,7 @@ BASH
 | 入口 | 测量方式 | profiling |
 |---|---|---|
 | `run_remote_cpu_batch_get_perf.sh` | eager/graph 逐次采样，输出延迟分位数和带宽 | 默认采集算子时间；`--kernel-profile` 增加分段明细 |
-| `run_remote_cpu_batch_get_multicard_perf.sh` | 持续回放一张 ACL 图，每次回放同步一次，按时间窗口计算独立/并发吞吐 | 关闭设备 profiling，不在循环内回读 profile |
+| `run_remote_cpu_batch_get_multicard_perf.sh` | 持续回放一张 ACL 图，每次回放同步一次，按时间窗口计算独立/并发吞吐 | 默认关闭；`--kernel-profile` 启用设备记录，在窗口结束后回读末次回放的末节点 |
 
 多卡控制器调用单卡入口的持续回放 worker；两者复用负载准备、建表和数据校验。
 公共参数/校验在 `tests/python/utils/get_options.py`，图输入更新、捕获与租约释放在
@@ -87,6 +87,39 @@ BASH
 单卡入口支持动态输入校验；多卡入口固定各节点的请求，校验在测量窗口外。
 单卡和多卡均默认使用 ACL Graph。单卡的其他后端可通过 `--graph-api torch` 切换图接口，AICPU Scatter 固定使用 ACL Graph。
 持续吞吐包含回放、等待及循环控制成本，与单卡 `scope=kernel` 的带宽口径不同。
+
+## 多卡设备打点
+
+`--kernel-profile` 可用于 `aiv`、`ubmem`、`gather_read`、`cpu_push_scatter` 和
+`aiv_scatter`。`aiv_gather` 的设备打点目前只支持单卡 eager sync-call，多卡图模式会明确报错。
+AIV 用 `--kernel-profile-clock-mhz` 指定计时频率，默认 1000 MHz；AICPU 使用纳秒时间戳，
+不使用此参数。开启后设备计时本身的开销计入带宽，须与不带开关的基线分开比较。
+
+分析 AICPU Gather 要选择 `--backend gather_read`；`--backend aiv` 是 AIV Direct，
+不会执行 CPU Gather，也就不会产生 CPU Gather 指标。下面以卡 6、7 为例，CPU 地址需替换：
+
+```bash
+bash tests/run_remote_cpu_batch_get_multicard_perf.sh "$PWD/build-npu" \
+  --backend gather_read --devices 6 7 --peer CPU_IP:21110 \
+  --requests 8192 --token-bytes 656 --table-capacity 8192 --tokens-per-block 128 \
+  --graph-calls 8 --seconds 2 --kernel-profile \
+  --output reports/gather-profile-6-7
+```
+
+可继续使用 `--graph-calls 256`；短诊断用较小图便于减少预热、图准备和 CPU profile 样本消耗。
+独立和并发阶段均保存以下文件，例如 `concurrent/device_6.profile.json`：
+
+- `device_N.profile.json`：最终一轮图回放、末个 Get 节点的完整设备快照，Gather 附关键 worker 分解和线程时间线。
+- `device_N.profile.csv`：分段时间与每个 worker/core 的指标。
+- `device_N.log`：原有详细计时文本，新增 `MULTICARD_PROFILE_CONTRACT` 标记范围。
+
+快照读取发生在吞吐测量结束后、图租约释放前，不在回放循环中追加 Host 回读。
+它代表一个 Get 节点，不是整张图的 256 次 Get 合计，也不是测量窗口的平均或 p99。
+`config.json`、设备原始结果和汇总报告均记录是否开启 profiling，避免混用两种带宽结果。
+
+CPU 服务的 `KVAF_GATHER_PROFILE=1` 独立开启，仍按 lane 保存前 512 个请求并在会话释放时
+输出；它是早期样本，不能与 NPU 末节点快照按序号逐请求配对。需要逐次采样时使用
+[单卡 Gather 定界入口](aicpu_gather_read.md#跨机-ak--多-fe-性能定界)。
 
 ## 查看帮助和结果
 

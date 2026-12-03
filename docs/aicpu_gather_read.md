@@ -95,6 +95,10 @@ read   = read_setup + wr_build + ready_wait + post + cq_wait + read_other
 
 ## 跨机 A+K / 多 FE 性能定界
 
+本节命令使用单卡 `run_remote_cpu_batch_get_perf.sh`。多卡控制器也支持
+`--kernel-profile`，但只在窗口结束后读取末次回放的末节点，见
+[多卡设备打点](batch_get_multicard_performance.md#多卡设备打点)。
+
 先固定请求数、随机种子、源/输出分布、worker 和线程预算，分别测单 FE A、单 FE B、
 双 FE A+B。双 FE 不一定缩短整个请求：完成时间由最后完成的 worker 决定，CPU 内存、
 CPU 线程和 FE 的能力也可能不同。用初始化日志 `GET_FE_SELECTION` 确认生效的 FE，

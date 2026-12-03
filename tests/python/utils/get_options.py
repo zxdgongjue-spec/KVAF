@@ -34,6 +34,15 @@ def environment_int(name, default):
     return default if value is None else int(value)
 
 
+def add_kernel_profile_arguments(parser):
+    parser.add_argument("--kernel-profile", action="store_true",
+                        help="add device stage/worker diagnostics (instrumentation overhead included)")
+    parser.add_argument("--kernel-profile-clock-mhz", type=int,
+                        default=environment_int("KVAF_BATCH_GET_PERF_KERNEL_PROFILE_CLOCK_MHZ",
+                            environment_int("KVAF_RUNTIME_PERF_KERNEL_PROFILE_CLOCK_MHZ", 1000)),
+                        help="AIV clock for converting cycles to time; unused by AICPU")
+
+
 def environment_bool(name, default=False):
     value = os.environ.get(name)
     if value is None:

@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 from copy import deepcopy
+import json
 import os
 from pathlib import Path
 import statistics
@@ -43,13 +44,14 @@ from typing import Sequence
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from utils.backend import detect_torch_backend
-from utils.batch_get_csv import BatchGetCsv
+from utils.batch_get_csv import BatchGetCsv, write_csv
 from utils.batch_get_workload import generate_request_plan, sort_request_plan_prefix, token_pattern
 from utils.dsa_keys import build_dsa_keys
 from utils.get_graph import (GraphInputs, captured_get, captured_get_nodes,
                              captured_get_resources, validate_aiv_gather_scatter_graphs, validate_graph_inputs)
 from utils.get_options import (
-    AIV_SEQUENTIAL_BACKENDS, MAX_JETTYS_PER_CORE, add_backend_arguments, add_workload_arguments, configure_backend_help,
+    AIV_SEQUENTIAL_BACKENDS, MAX_JETTYS_PER_CORE, add_backend_arguments, add_kernel_profile_arguments,
+    add_workload_arguments, configure_backend_help,
     environment_int, resolve_backend, uses_aicpu, validate_workload, gather_read_wave_settings,
 )
 from utils.perf_execution import BenchmarkExecution, add_execution_metadata
@@ -65,15 +67,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     add_backend_arguments(parser)
     parser.add_argument("--iterations", type=int,
                         default=environment_int("KVAF_BATCH_GET_PERF_ITERATIONS", 100))
-    parser.add_argument("--kernel-profile", action="store_true",
-                        help="add stage/worker details, including UBMEM address/MTE/drain timings")
+    add_kernel_profile_arguments(parser)
     parser.add_argument("--output-dir", type=Path, help="directory for summary.csv and, with --kernel-profile, "
                         "profile.csv and the gather_read worker_timeline.csv, kernel_breakdown.csv "
                         "(default: reports/batch-get/<timestamp>-<backend>-d<device>)")
-    parser.add_argument("--kernel-profile-clock-mhz", type=int,
-                        default=environment_int("KVAF_BATCH_GET_PERF_KERNEL_PROFILE_CLOCK_MHZ",
-                            environment_int("KVAF_RUNTIME_PERF_KERNEL_PROFILE_CLOCK_MHZ", 1000)),
-                        help="AIV clock for converting cycles to time; unused by AICPU")
     parser.add_argument("--build-dir", type=Path,
                         help="build directory containing python/kvaf and, for AIV/UBMEM, bin/*.o")
     parser.add_argument("--device-id", type=int, default=environment_int("DEVICE_ID", 0))
@@ -120,7 +117,7 @@ def validate_args(args: argparse.Namespace) -> str | None:
     if args.iterations <= 0:
         return "iterations must be positive"
     if args.backend == "aiv_gather" and args.kernel_profile and (
-            args.execution != "eager" or args.get_timing != "sync-call"):
+            args.contention_control_dir is not None or args.execution != "eager" or args.get_timing != "sync-call"):
         return "AIV Gather device profiling requires --execution eager --get-timing sync-call"
     if profile_methods(args) and not uses_aicpu(args) and args.kernel_profile_clock_mhz <= 0:
         return "kernel-profile-clock-mhz must be positive"
@@ -133,8 +130,6 @@ def validate_args(args: argparse.Namespace) -> str | None:
             return "contention worker uses its own graph execution; omit --execution"
         if args.contention_result is None or args.miss_count <= 0:
             return "contention mode requires a result path and positive miss-count"
-        if args.kernel_profile:
-            return "contention mode measures sustained graph throughput without device profiling"
     return None
 
 
@@ -147,7 +142,7 @@ def runtime_options(args):
 
 def profile_methods(args):
     """Return the start, snapshot and stop methods for this run."""
-    if args.contention_control_dir is not None:
+    if args.contention_control_dir is not None and not args.kernel_profile:
         return ()
     if args.backend == "aiv_gather":
         if args.execution == "graph" or args.get_timing != "sync-call":
@@ -470,6 +465,38 @@ def gather_worker_timeline(execution, profiles):
                              start_us=(start - first) / 1000, finish_us=(finish - first) / 1000,
                              ready_wait_us=p["stages"]["ready_wait_us"], last=int(finish == last)))
     return rows
+
+
+def write_contention_profile(args, runtime, lease):
+    """Read the last completed graph node outside the sustained timing window."""
+    snapshot = profile_snapshot(args, runtime, graph_lease=lease)
+    metadata = dict(device=args.device_id, backend=args.backend, execution="graph",
+                    profile_scope="last_node_last_replay", graph_node=args.contention_graph_calls - 1,
+                    profiling_overhead_included=True, host_readback_in_measurement=False)
+    print("MULTICARD_PROFILE_CONTRACT " + format_fields(metadata), flush=True)
+    details = []
+    record = dict(metadata, snapshot=snapshot)
+    if uses_aicpu(args):
+        print_aicpu_details(args, "graph", [snapshot], details)
+        if args.backend == "gather_read":
+            print_gather_kernel_breakdown("graph", [snapshot], None)
+            record["kernel_breakdown"] = gather_kernel_breakdown("graph", 1, snapshot)
+            record["worker_timeline"] = gather_worker_timeline("graph", [snapshot])
+    elif args.backend == "aiv_scatter":
+        print_aiv_scatter_profile(args, "graph", [snapshot], details)
+    else:
+        print_kernel_profile([snapshot], 0, args.kernel_profile_clock_mhz, args.parallelism,
+                             args.jettys_per_core, args.request_length, args.miss_count,
+                             args.token_bytes, args.transport, details)
+    json_path = args.contention_result.with_suffix(".profile.json")
+    csv_path = args.contention_result.with_suffix(".profile.csv")
+    record["kernel_profile_clock_mhz"] = None if uses_aicpu(args) else args.kernel_profile_clock_mhz
+    json_path.write_text(json.dumps(record, indent=2) + "\n")
+    labels = {name: metadata[name] for name in ("device", "backend", "execution", "profile_scope")}
+    write_csv(csv_path, (*labels, "kind", "name", "metric", "value"),
+              [dict(labels, kind=kind, name=name, metric=metric, value=value)
+               for kind, name, metric, value in details])
+    return dict(profile_scope=metadata["profile_scope"], profile_json=str(json_path), profile_csv=str(csv_path))
 
 
 def check_multiple_graphs(args, runtime, torch, kvaf, make_plan, device_table,
@@ -1321,6 +1348,14 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
             if not valid:
                 raise AssertionError(f"BatchGet output mismatch: backend={args.backend}, miss_count={count}")
 
+        if methods:
+            if args.backend in AIV_SEQUENTIAL_BACKENDS:
+                getattr(runtime, methods[0])()
+            else:
+                runtime.start_batch_get_kernel_profile(detailed=args.kernel_profile and args.backend == "ubmem")
+            kernel_profile_started = True
+            print("BATCH_GET_KERNEL_PROFILE_ENABLED units=" + ("ns" if uses_aicpu(args) else "cycles"))
+
         if args.contention_control_dir is not None:
             from utils.multicard import run_worker
 
@@ -1333,16 +1368,9 @@ def run_case(args, torch, kvaf, kernel, batch_put_kernel, remote_cpu_service, re
                 check_output(plan, args.miss_count, full=False)
 
             run_worker(kvaf, torch, args, runtime, execution, output,
-                       create_request_plan, submit, check)
+                       create_request_plan, submit, check,
+                       collect_profile=lambda lease: write_contention_profile(args, runtime, lease))
             return 0
-
-        if methods:
-            if args.backend in AIV_SEQUENTIAL_BACKENDS:
-                getattr(runtime, methods[0])()
-            else:
-                runtime.start_batch_get_kernel_profile(detailed=args.kernel_profile and args.backend == "ubmem")
-            kernel_profile_started = True
-            print("BATCH_GET_KERNEL_PROFILE_ENABLED units=" + ("ns" if uses_aicpu(args) else "cycles"))
 
         kernel_contract = ("kernel=first_worker_entry_to_last_worker_exit kernel_includes_cpu_and_network_waits=1 "
                            if methods else "")

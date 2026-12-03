@@ -15,7 +15,8 @@ import sys
 import time
 
 from utils.get_options import (
-    AIV_SEQUENTIAL_BACKENDS, add_backend_arguments, add_workload_arguments, configure_backend_help,
+    AIV_SEQUENTIAL_BACKENDS, add_backend_arguments, add_kernel_profile_arguments,
+    add_workload_arguments, configure_backend_help,
     gather_read_wave_settings, parallelism_field,
     resolve_backend, validate_workload, workload_command,
 )
@@ -56,6 +57,8 @@ def run_group(args, devices, directory):
                 "--contention-result", str(directory / f"device_{device}.json"),
                 "--contention-graph-calls", str(args.graph_calls),
             ]
+            if args.kernel_profile:
+                command += ["--kernel-profile", "--kernel-profile-clock-mhz", str(args.kernel_profile_clock_mhz)]
             process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT,
                                        start_new_session=True)
             children.append((device, process, log_path))
@@ -126,6 +129,7 @@ def write_summary(directory, isolated, concurrent, config=None):
             "backend": config.get("backend", "ubmem" if config.get("transport") == "ubmem" else "aiv"),
             "execution_mode": config.get("execution_mode", "unified"),
             "device": solo["device"], "graphs": config.get("graphs", 1),
+            "profiling_enabled": config.get("kernel_profile", False),
             "isolated_GBps": solo["bandwidth_GBps"],
             "concurrent_GBps": shared["bandwidth_GBps"],
             "retained_percent": ratio * 100, "drop_percent": (1 - ratio) * 100,
@@ -174,6 +178,7 @@ def write_summary(directory, isolated, concurrent, config=None):
         "seconds", "graphs", "graph_calls", "graph_api", "graph_replays", "warmup", "seed", "source_access_pattern", "output_access_pattern", "sort_input_indices", "peer", "ddr_bytes_per_device", "peak_concurrent_ddr_bytes",
         "jettys_per_core", "max_inflight_total", "gather_ddr_bytes", "scatter_hbm_bytes", "gather_read_wave_wrs",
         "jettys_per_worker",
+        "kernel_profile", "kernel_profile_clock_mhz", "profile_scope",
     ) if key in config}
     if config.get("backend") == "gather_read":
         metadata.update(gather_read_wave_settings(argparse.Namespace(**config)))
@@ -208,6 +213,8 @@ def write_summary(directory, isolated, concurrent, config=None):
             ("预热", f"{config['warmup']} 轮，每轮回放全部图后同步一次"),
             ("访问模式 / 随机种子", f"source={config.get('source_access_pattern', 'random')} output={config.get('output_access_pattern', 'contiguous')} sort={config.get('sort_input_indices', False)} seed={config['seed']}"),
             ("CPU service", config["peer"]),
+            ("设备 profiling", "开启，吞吐包含打点开销；窗口外回读末次回放的末节点"
+             if config.get("kernel_profile") else "关闭"),
         ]
         if backend == "gather_read":
             settings += [("数据链 / worker", config.get("jettys_per_worker", 1)),
@@ -240,6 +247,11 @@ def write_summary(directory, isolated, concurrent, config=None):
                "测量窗口共同覆盖时长取各卡主机测量窗口的交集。", ""]
     if aggregate["overlap_percent"] < 95:
         report += ["测量窗口重叠率不足 95%，需检查子进程日志后再判断带宽竞争。", ""]
+    if config.get("kernel_profile"):
+        report += ["## 设备 profile", "",
+                   "各阶段目录的 device_N.profile.json 保存最后一轮回放末节点的原始快照，",
+                   "device_N.profile.csv 保存分段和 worker/core 指标，详细文本见 device_N.log。",
+                   "快照在测量窗口结束后、图租约释放前回读；不是整个测量窗口的分位数统计。", ""]
     (directory / "report.md").write_text("\n".join(report))
     print("MULTICARD_AGGREGATE " + " ".join(f"{k}={v:.3f}" for k, v in aggregate.items()))
     print(f"MULTICARD_REPORT path={directory / 'report.md'}")
@@ -300,6 +312,7 @@ def main(argv=None):
         request_length=4096, table_capacity=4096, tokens_per_block=128, token_bytes=656,
         miss_count=None, warmup=3, seed=20260903), request_aliases=("--requests",))
     add_backend_arguments(parser, sweep=True)
+    add_kernel_profile_arguments(parser)
     parser.add_argument("--devices", nargs="+", type=int, default=list(range(8)))
     parser.add_argument("--seconds", type=float, default=10, help="measurement window per phase")
     parser.add_argument("--graph-calls", type=int, default=256, help="Get calls in each device's ACL graph (default: 256)")
@@ -319,6 +332,10 @@ def main(argv=None):
             return 1
         return 0
     resolve_backend(args, parser, default_backend="ubmem", sweep=True)
+    if args.kernel_profile and args.backend == "aiv_gather":
+        parser.error("AIV Gather does not support device profiling in sustained graphs; use eager sync-call")
+    if args.kernel_profile and args.backend not in ("gather_read", "cpu_push_scatter") and args.kernel_profile_clock_mhz <= 0:
+        parser.error("kernel-profile-clock-mhz must be positive")
     field = parallelism_field(args.backend)
     counts = args.parallelism
     if not counts or len(set(counts)) != len(counts):
@@ -342,7 +359,8 @@ def main(argv=None):
     directory = (args.output or Path.cwd() / time.strftime(f"kvaf_multicard_{args.backend}_%Y%m%d_%H%M%S")).resolve()
     directory.mkdir(parents=True)
     config = vars(args).copy()
-    config.update(graph_api="acl", graphs=1)
+    config.update(graph_api="acl", graphs=1,
+                  profile_scope="last_node_last_replay" if args.kernel_profile else "off")
     config.pop("summarize")
     config.pop("parallelism")
     config.pop("aicpu_workers" if field == "aiv_cores" else "aiv_cores")
@@ -361,7 +379,8 @@ def main(argv=None):
           f"devices={args.devices} {field}={counts} graph_api=acl graph_calls={args.graph_calls} "
           f"ddr_bytes_per_device={config['ddr_bytes_per_device']} "
           f"peak_concurrent_ddr_bytes={config['peak_concurrent_ddr_bytes']} "
-          "timing=sustained_graph_replay_to_completion profiling_enabled=0 units=decimal_GBps", flush=True)
+          f"timing=sustained_graph_replay_to_completion profiling_enabled={int(args.kernel_profile)} "
+          f"profile_scope={config['profile_scope']} units=decimal_GBps", flush=True)
     print(f"MULTICARD_RESULTS path={directory}", flush=True)
     try:
         for count in counts:
