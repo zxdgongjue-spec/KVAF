@@ -4,7 +4,8 @@ BASE_PORT=34555
 NUM_PROCESSES=8
 LOG_DIR="./logs"
 PID_DIR="./pids"
-nodes=(0 0 1 1 1 2 2 2)
+nodes=(2 2 3 3 0 0 1 1)
+ubdevices=(udmac1d1e2 udmac1d1e3 udmac1d1e4 udmac1d1e5 udmac0d1e2 udmac0d1e3 udmac0d1e4 udmac0d1e5)
 
 mkdir -p $LOG_DIR $PID_DIR
 
@@ -16,6 +17,7 @@ start_services() {
         PID_FILE="$PID_DIR/service_${i}.pid"
         LOG_FILE="$LOG_DIR/service_${i}.log"
         node=${nodes[i]}
+        ubdevice=${ubdevices[i]}
 
         # 检查是否已经在运行
         if [ -f "$PID_FILE" ]; then
@@ -34,6 +36,7 @@ start_services() {
             --port $PORT \
             --gather-threads 12 \
             --gather-mode active \
+	        --ub-device "$ubdevice" \
             > "$LOG_FILE" 2>&1 &
 
         echo $! > "$PID_FILE"
