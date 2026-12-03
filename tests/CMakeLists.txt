@@ -1,6 +1,14 @@
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 find_package(Threads REQUIRED)
 
+add_executable(kvaf_cpu_gather_profile_test cpu_gather_profile_test.cc
+  ${PROJECT_SOURCE_DIR}/runtime/cpu_service/gather/cpu_gather_executor.cc)
+target_include_directories(kvaf_cpu_gather_profile_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/runtime/include ${PROJECT_SOURCE_DIR}/common/include)
+target_link_libraries(kvaf_cpu_gather_profile_test PRIVATE Threads::Threads)
+add_test(NAME cpu_gather_profile COMMAND kvaf_cpu_gather_profile_test)
+set_tests_properties(cpu_gather_profile PROPERTIES TIMEOUT 30)
+
 foreach(test npu_runtime_config runtime_cleanup)
   add_executable(kvaf_${test}_test ${test}_test.cc)
   target_link_libraries(kvaf_${test}_test PRIVATE kvaf_runtime)

@@ -41,10 +41,14 @@ void FinishGatherCopy(GatherControl& control, std::uint64_t sequence, bool succe
 enum class GatherWaitMode { kActive, kAdaptive, kPassive };
 enum class GatherReadMode { kAicpu, kAiv };
 
-// CPU steady-clock timestamps only; they do not share the AIV clock.
+// CPU steady-clock timestamps only; they do not share the NPU clock.
 struct alignas(64) CpuGatherThreadProfile {
   std::uint64_t ready_ns{}, start_ns{}, copy_done_ns{}, done_ns{};
   std::uint64_t thread_cpu_ns{}, bytes{}, tid{}, progress_publications{};
+  // Disjoint parts of ProcessSource: source traversal/copy, unpublished
+  // addresses, and the coordinator's wait for other stripes in a pull group.
+  std::uint64_t source_copy_ns{}, address_wait_ns{}, group_wait_ns{};
+  std::uint64_t copy_ranges{}, memcpy_calls{}, address_waits{};
   int cpu{-1};
   bool wait_path{}, cpu_time_valid{};
 };
@@ -154,12 +158,13 @@ class CpuGatherExecutor {
     return ((address + 63U) & ~std::uintptr_t{63U}) - reinterpret_cast<std::uintptr_t>(staging_);
   }
 
-  std::uint64_t CopyRange(std::uint64_t offset, std::uint64_t end);
-  std::uint64_t CopyPublishedRange(std::uint64_t offset, std::uint64_t end) const;
-  bool WaitPublishedAddresses(std::uint64_t end);
+  std::uint64_t CopyRange(std::uint64_t offset, std::uint64_t end, CpuGatherThreadProfile* profile);
+  std::uint64_t CopyPublishedRange(std::uint64_t offset, std::uint64_t end,
+                                 CpuGatherThreadProfile* profile) const;
+  bool WaitPublishedAddresses(std::uint64_t end, CpuGatherThreadProfile* profile);
 
   std::uint64_t ProcessSource(std::size_t worker);
-  std::uint64_t CopyDynamicChunks();
+  std::uint64_t CopyDynamicChunks(std::size_t worker);
   void PublishTaskReady();
   void PublishCooperativeReady();
   void AdvanceReadyPrefix(std::uint64_t observed, std::uint64_t ready);

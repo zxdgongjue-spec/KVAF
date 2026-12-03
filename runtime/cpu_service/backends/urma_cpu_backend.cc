@@ -503,13 +503,25 @@ class CpuGatherWorker {
     for (std::size_t index = 0U; index < profile_count_; ++index) {
       const auto& sample = profile_samples_[index];
       const auto& copy = sample.copy;
+      uint64_t source_copy_max_ns = 0U, address_wait_max_ns = 0U, group_wait_max_ns = 0U;
+      uint64_t memcpy_calls = 0U, address_waits = 0U;
+      for (std::size_t worker = 0U; worker < sample.active_threads; ++worker) {
+        const auto& thread = sample.threads[worker];
+        source_copy_max_ns = std::max(source_copy_max_ns, thread.source_copy_ns);
+        address_wait_max_ns = std::max(address_wait_max_ns, thread.address_wait_ns);
+        group_wait_max_ns = std::max(group_wait_max_ns, thread.group_wait_ns);
+        memcpy_calls += thread.memcpy_calls;
+        address_waits += thread.address_waits;
+      }
       Log("CPU_GATHER_PROFILE session=%" PRIu64 " lane=%u sequence=%" PRIu64
           " rows=%u bytes=%u active_threads=%zu prepare_ns=%" PRIu64
           " copy_ns=%" PRIu64 " ack_ns=%" PRIu64 " total_ns=%" PRIu64
           " observed_ns=%" PRIu64 " done_ns=%" PRIu64
           " start_ack_ns=%" PRIu64 " notify_poll_window_ns=%" PRIu64
           " notify_poll_window_valid=%u dispatch_to_copy_ns=%" PRIu64
-          " join_wait_ns=%" PRIu64 " result=%s\n",
+          " join_wait_ns=%" PRIu64 " source_copy_max_ns=%" PRIu64
+          " address_wait_max_ns=%" PRIu64 " group_wait_max_ns=%" PRIu64
+          " memcpy_calls=%" PRIu64 " address_waits=%" PRIu64 " result=%s\n",
           session_id_, lane_, sample.sequence, sample.header.span_count, sample.header.total_bytes,
           sample.active_threads, sample.prepare_ns, sample.copy_ns, sample.ack_ns,
           sample.done_ns - sample.observed_ns, sample.observed_ns, sample.done_ns,
@@ -517,6 +529,7 @@ class CpuGatherWorker {
           sample.notify_poll_window_valid ? 1U : 0U,
           sample.valid ? copy.begin_ns - copy.publish_ns : 0U,
           sample.valid ? copy.done_ns - copy.coordinator_done_ns : 0U,
+          source_copy_max_ns, address_wait_max_ns, group_wait_max_ns, memcpy_calls, address_waits,
           sample.valid ? "ok" : "error");
       for (std::size_t worker = 0U; worker < sample.active_threads; ++worker) {
         const auto& thread = sample.threads[worker];
@@ -525,13 +538,17 @@ class CpuGatherWorker {
             " ready_ns=%" PRIu64 " start_ns=%" PRIu64 " done_ns=%" PRIu64
             " ready_delay_ns=%" PRIu64 " start_delay_ns=%" PRIu64
             " copy_ns=%" PRIu64 " barrier_ns=%" PRIu64 " work_ns=%" PRIu64
-            " thread_cpu_ns=%" PRIu64 " cpu_time_valid=%u progress_publications=%" PRIu64 "\n",
+            " thread_cpu_ns=%" PRIu64 " cpu_time_valid=%u progress_publications=%" PRIu64
+            " source_copy_ns=%" PRIu64 " address_wait_ns=%" PRIu64 " group_wait_ns=%" PRIu64
+            " copy_ranges=%" PRIu64 " memcpy_calls=%" PRIu64 " address_waits=%" PRIu64 "\n",
             session_id_, lane_, sample.sequence, worker, thread.tid, thread.cpu,
             thread.wait_path ? 1U : 0U, thread.bytes, thread.ready_ns, thread.start_ns, thread.done_ns,
             thread.ready_ns - copy.publish_ns, thread.start_ns - copy.begin_ns,
             thread.copy_done_ns - thread.start_ns, thread.done_ns - thread.copy_done_ns,
             thread.done_ns - thread.start_ns, thread.thread_cpu_ns,
-            thread.cpu_time_valid ? 1U : 0U, thread.progress_publications);
+            thread.cpu_time_valid ? 1U : 0U, thread.progress_publications,
+            thread.source_copy_ns, thread.address_wait_ns, thread.group_wait_ns,
+            thread.copy_ranges, thread.memcpy_calls, thread.address_waits);
       }
     }
   }

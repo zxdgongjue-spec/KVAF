@@ -2,6 +2,8 @@
 
 #include <ctime>
 
+#include "batch_get_profile.h"
+
 #if defined(__linux__)
 #include <sched.h>
 #include <sys/syscall.h>
@@ -200,13 +202,15 @@ void FinishGatherCopy(GatherControl& control, std::uint64_t sequence, bool succe
   if (terminal) __atomic_store_n(&header->ready_bytes, final_progress, __ATOMIC_RELEASE);
 }
 
-bool CpuGatherExecutor::WaitPublishedAddresses(std::uint64_t end) {
+bool CpuGatherExecutor::WaitPublishedAddresses(std::uint64_t end, CpuGatherThreadProfile* profile) {
   // Chunked requests publish a row count. Legacy requests publish their
   // sequence when the whole suffix is available.
   const auto needed = chunked_addresses_ ? (end + span_bytes_ - 1U) / span_bytes_ : sequence_;
   const auto limit = chunked_addresses_ ? span_count_ : sequence_;
   const auto available = [needed, limit](std::uint64_t value) { return value >= needed && value <= limit; };
   if (available(__atomic_load_n(suffix_sequence_, __ATOMIC_ACQUIRE))) return true;
+  BatchGetProfileScope timer(profile ? &profile->address_wait_ns : nullptr);
+  if (profile) ++profile->address_waits;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
   for (unsigned polls = 0;; ++polls) {
     const auto observed = __atomic_load_n(suffix_sequence_, __ATOMIC_ACQUIRE);
@@ -221,17 +225,22 @@ bool CpuGatherExecutor::WaitPublishedAddresses(std::uint64_t end) {
   }
 }
 
-std::uint64_t CpuGatherExecutor::CopyRange(std::uint64_t offset, std::uint64_t end) {
-  if (!suffix_sequence_ || end <= head_bytes_ || offset >= end) return CopyPublishedRange(offset, end);
+std::uint64_t CpuGatherExecutor::CopyRange(std::uint64_t offset, std::uint64_t end,
+                                        CpuGatherThreadProfile* profile) {
+  if (!suffix_sequence_ || end <= head_bytes_ || offset >= end)
+    return CopyPublishedRange(offset, end, profile);
   const auto split = std::max(offset, head_bytes_);
-  const auto copied = CopyPublishedRange(offset, split);
-  if (!WaitPublishedAddresses(end)) return copied;
-  return copied + CopyPublishedRange(split, end);
+  const auto copied = CopyPublishedRange(offset, split, profile);
+  if (!WaitPublishedAddresses(end, profile)) return copied;
+  return copied + CopyPublishedRange(split, end, profile);
 }
 
 // Copy only this thread's staging range, combining adjacent source spans into one memcpy.
-std::uint64_t CpuGatherExecutor::CopyPublishedRange(std::uint64_t offset, std::uint64_t end) const {
+std::uint64_t CpuGatherExecutor::CopyPublishedRange(std::uint64_t offset, std::uint64_t end,
+                                                 CpuGatherThreadProfile* profile) const {
   if (offset >= end) return 0U;
+  BatchGetProfileScope timer(profile ? &profile->source_copy_ns : nullptr);
+  if (profile) ++profile->copy_ranges;
   const auto begin = offset;
   const auto index_for_offset = span_bytes_ != 0U
       ? offset / span_bytes_
@@ -262,18 +271,20 @@ std::uint64_t CpuGatherExecutor::CopyPublishedRange(std::uint64_t offset, std::u
     }
     const auto* source = memory_ + (source_address - base_);
     std::memcpy(staging_ + offset, source, bytes);
+    if (profile) ++profile->memcpy_calls;
     offset += bytes;
   }
   return offset - begin;
 }
 
 std::uint64_t CpuGatherExecutor::ProcessSource(std::size_t worker) {
+  auto* profile = thread_profiles_.empty() ? nullptr : &thread_profiles_[worker];
   if (pull_groups_) return CopyGroups(worker);
   if (pipeline_ready_ == nullptr) {
-    return CopyRange(Boundary(worker), Boundary(worker + 1U));
+    return CopyRange(Boundary(worker), Boundary(worker + 1U), profile);
   }
   if (read_mode_ == GatherReadMode::kAicpu)
-    return first_chunk_bytes_ ? CopySizedChunks(worker) : CopyDynamicChunks();
+    return first_chunk_bytes_ ? CopySizedChunks(worker) : CopyDynamicChunks(worker);
   if (cooperative_) {
     std::uint64_t copied = 0;
     for (std::uint32_t chunk = 0; chunk < cooperative_count_; ++chunk) {
@@ -303,7 +314,7 @@ std::uint64_t CpuGatherExecutor::ProcessSource(std::size_t worker) {
       // multiples: a chunk may span two balanced tasks and two CPU threads.
       const auto boundary = (offset / pipeline_chunk_bytes_ + 1U) * pipeline_chunk_bytes_;
       const auto next = std::min(end, boundary);
-      copied += CopyRange(offset, next);
+      copied += CopyRange(offset, next, profile);
       if (suffix_failed_.load(std::memory_order_relaxed)) return copied;
       // This writer must finish its payload stores before advertising partial
       // progress. The task's remaining bytes can then be copied independently.
@@ -316,14 +327,15 @@ std::uint64_t CpuGatherExecutor::ProcessSource(std::size_t worker) {
   return copied;
 }
 
-std::uint64_t CpuGatherExecutor::CopyDynamicChunks() {
+std::uint64_t CpuGatherExecutor::CopyDynamicChunks(std::size_t worker) {
+  auto* profile = thread_profiles_.empty() ? nullptr : &thread_profiles_[worker];
   std::uint64_t copied = 0U;
   for (;;) {
     const auto chunk = next_chunk_.fetch_add(1U, std::memory_order_relaxed);
     if (chunk >= chunk_done_.size()) return copied;
     const auto begin = static_cast<std::uint64_t>(chunk) * pipeline_chunk_bytes_;
     const auto end = std::min(begin + pipeline_chunk_bytes_, total_bytes_);
-    const auto count = CopyRange(begin, end);
+    const auto count = CopyRange(begin, end, profile);
     copied += count;
     if (count != end - begin) return copied;
     GatherBarrier();
@@ -405,7 +417,8 @@ bool CpuGatherExecutor::CopyStripe(std::size_t worker, std::uint64_t begin,
   const auto lines = (end - begin + 63) / 64;
   const auto lo = std::min(end, begin + 64 * (lines * worker / active_threads_));
   const auto hi = std::min(end, begin + 64 * (lines * (worker + 1) / active_threads_));
-  if (hi != lo && CopyRange(lo, hi) != hi - lo) return false;
+  auto* profile = thread_profiles_.empty() ? nullptr : &thread_profiles_[worker];
+  if (hi != lo && CopyRange(lo, hi, profile) != hi - lo) return false;
   copied += hi - lo;
   return true;
 }
@@ -422,9 +435,13 @@ std::uint64_t CpuGatherExecutor::CopyGroups(std::size_t worker) {
     GatherBarrier();
     __atomic_add_fetch(&chunk_done_[i], 1U, __ATOMIC_ACQ_REL);
     if (worker) continue;
-    while (__atomic_load_n(&chunk_done_[i], __ATOMIC_ACQUIRE) != active_threads_) {
-      if (GroupStopped()) return copied;
-      GatherSpinPause();
+    {
+      BatchGetProfileScope timer(active_threads_ > 1U && !thread_profiles_.empty()
+                                     ? &thread_profiles_[worker].group_wait_ns : nullptr);
+      while (__atomic_load_n(&chunk_done_[i], __ATOMIC_ACQUIRE) != active_threads_) {
+        if (GroupStopped()) return copied;
+        GatherSpinPause();
+      }
     }
     __atomic_store_n(pipeline_ready_, end, __ATOMIC_RELEASE);
   }

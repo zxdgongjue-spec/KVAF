@@ -258,8 +258,22 @@ def print_aicpu_details(args, execution, samples, details=None):
         print_profile_row("BATCH_GET_PROFILE", dict(backend=args.backend, execution=execution, stage=stage),
                           metrics, details, "stage", stage)
     for worker in range(args.parallelism):
-        metrics = {f"{field}_mean": f"{statistics.mean(float(sample[worker]['stages'][field]) for sample in samples):.6f}"
+        worker_stages = [sample[worker]["stages"] for sample in samples]
+        metrics = {f"{field}_mean": f"{statistics.mean(float(stage[field]) for stage in worker_stages):.6f}"
                    for field in fields}
+        if args.backend == "gather_read":
+            for count in ("ready_queries", "read_wqes", "post_calls"):
+                metrics[f"{count}_mean"] = f"{statistics.mean(stage[count] for stage in worker_stages):.3f}"
+            posts = sum(stage["post_calls"] for stage in worker_stages)
+            if posts:
+                wrs = sum(stage["read_wqes"] for stage in worker_stages)
+                metrics["read_wrs_per_post"] = f"{wrs / posts:.3f}"
+            grouped = [stage for stage in worker_stages
+                       if stage["post_calls"] and "ready_advances" in stage and "planned_groups" in stage]
+            if grouped:
+                metrics["pull_worker_samples"] = len(grouped)
+                no_advance = [stage["ready_queries"] - stage["ready_advances"] for stage in grouped]
+                metrics["ready_no_advance_mean"] = f"{statistics.mean(no_advance):.3f}"
         print_profile_row("BATCH_GET_PROFILE_WORKER", dict(backend=args.backend, execution=execution, worker=worker),
                           metrics, details, "worker", worker)
 

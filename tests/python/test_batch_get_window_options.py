@@ -33,6 +33,32 @@ def workload(backend, count):
 
 
 class WindowOptions(unittest.TestCase):
+    def test_gather_worker_counts_keep_fe_workers_separate(self):
+        fields = ("request", "descriptor_cache", "source_write", "notify", "read", "read_setup",
+                  "wr_build", "ready_wait", "post", "cq_wait", "scatter", "ack")
+
+        def sample(queries, advances, posts, wrs):
+            return {"stages": dict({field + "_us": 1.0 for field in fields},
+                                   ready_queries=queries, ready_advances=advances, planned_groups=4,
+                                   post_calls=posts, read_wqes=wrs)}
+
+        profiles = [[sample(6, 2, 2, 8), sample(12, 3, 4, 16), sample(0, 0, 0, 0)],
+                    [sample(8, 2, 4, 12), sample(20, 3, 4, 24), sample(0, 0, 0, 0)]]
+        details = []
+        with redirect_stdout(StringIO()):
+            perf.print_aicpu_details(SimpleNamespace(backend="gather_read", parallelism=3),
+                                     "eager", profiles, details)
+        rows = {(name, metric): value for kind, name, metric, value in details if kind == "worker"}
+        self.assertEqual(rows[(0, "ready_queries_mean")], "7.000")
+        self.assertEqual(rows[(1, "ready_queries_mean")], "16.000")
+        self.assertEqual(rows[(0, "ready_no_advance_mean")], "5.000")
+        self.assertEqual(rows[(1, "ready_no_advance_mean")], "13.000")
+        self.assertEqual(rows[(0, "read_wrs_per_post")], "3.333")
+        self.assertEqual(rows[(1, "read_wrs_per_post")], "5.000")
+        self.assertEqual(rows[(2, "post_calls_mean")], "0.000")
+        self.assertNotIn((2, "read_wrs_per_post"), rows)
+        self.assertNotIn((2, "ready_no_advance_mean"), rows)
+
     def test_direct_budget_passes_through_to_runtime(self):
         kvaf = SimpleNamespace(PutExecutionConfig=lambda *a: a, GetExecutionConfig=lambda *a: a,
                                ExecutionResources=lambda **kw: kw)

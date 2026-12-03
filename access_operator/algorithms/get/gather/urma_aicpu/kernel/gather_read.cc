@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cstdio>
 
 #include "cpu_gather.h"
 #include "gather_pull_plan.h"

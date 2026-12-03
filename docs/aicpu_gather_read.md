@@ -93,5 +93,90 @@ read   = read_setup + wr_build + ready_wait + post + cq_wait + read_other
 `cq_wait` 是数据 READ 完成等待，当前流水的 `ack` 为零。
 `BATCH_GET_PROFILE` 的阶段分别取 worker 最大值，不能直接相加；原始配对数据见 `kernel_breakdown.csv`。
 
+## 跨机 A+K / 多 FE 性能定界
+
+先固定请求数、随机种子、源/输出分布、worker 和线程预算，分别测单 FE A、单 FE B、
+双 FE A+B。双 FE 不一定缩短整个请求：完成时间由最后完成的 worker 决定，CPU 内存、
+CPU 线程和 FE 的能力也可能不同。用初始化日志 `GET_FE_SELECTION` 确认生效的 FE，
+用 `GATHER_ROUTE worker=... cpu_eid=...` 核对多 FE 的 worker 路由。
+CPU 日志中的 `lane` 对应 AICPU worker；`CPU_GATHER_THREAD_PROFILE` 的 `worker`
+则是该 lane 内的 CPU 拷贝线程编号，不是 FE 编号。
+
+### 采集两侧数据
+
+CPU 服务复用已有开关 `KVAF_GATHER_PROFILE=1`。下面的 NUMA 节点 0、CPU 地址、
+NPU 卡号和 FE 名称均须替换为实际部署值，NUMA 节点应与 CPU UB 设备匹配。
+
+```bash
+KVAF_GATHER_PROFILE=1 numactl --cpunodebind=0 --membind=0 \
+  ./build-cpu/runtime/kvaf_cpu_service --listen 0.0.0.0 --port 21111 \
+  --gather-threads 6 --gather-mode active > cpu-gather-two-fe.log 2>&1
+```
+
+在 NPU 主机运行小批量诊断，先用 eager 定界，再用同样配置验证 graph：
+
+```bash
+KVAF_CPU_SERVICE_ADDR=192.0.2.10:21111 DEVICE_ID=0 \
+bash tests/run_remote_cpu_batch_get_perf.sh build-npu \
+  --backend gather_read --execution eager \
+  --aicpu-workers 6 --jettys-per-worker 1 --peer-ub-device devA,devB \
+  --request-length 8192 --table-capacity 4096 --miss-count 8192 \
+  --token-bytes 656 --tokens-per-block 128 --gather-read-wave-wrs 64 \
+  --seed 20260903 --no-sort-input-indices \
+  --source-access-pattern random --output-access-pattern contiguous \
+  --warmup 10 --iterations 50 --kernel-profile \
+  --output-dir reports/gather-two-fe > npu-gather-two-fe.log 2>&1
+```
+
+单 FE 对照只替换 `--peer-ub-device devA` / `devB` 及输出文件名，其余参数保持一致。
+这里显式固定每波 WR 上限，避免自动策略在 `miss_count=8192/8193` 边界切换造成混淆。
+正式带宽再单独测去掉 `--kernel-profile`、CPU 不设置 `KVAF_GATHER_PROFILE` 的结果，
+评估打点开销；诊断耗时包含计时本身的开销。
+
+CPU 侧不在请求热路径打印日志，每个 lane 预分配保存前 512 个样本，在会话释放或服务
+正常关闭时输出 `CPU_GATHER_PROFILE` 和 `CPU_GATHER_THREAD_PROFILE`。
+压测退出并正常释放 Runtime 后再收集日志；强制杀进程可能丢失尚未输出的样本。
+检查 `CPU_GATHER_PROFILE_BUFFER` 的 `dropped`，必要时缩短运行。一次 Get 有多个内存窗时，
+每个窗都会产生 CPU 请求，CPU `sequence` 不能直接当作压测的 sample 编号。
+
+### 如何判读
+
+| 打点 | 范围与定位方向 |
+| --- | --- |
+| NPU `request` / `publish` | 源地址查表、清单构建及地址 WRITE 的提交/等待；高时先排查地址发布链路。 |
+| NPU `wr_build` / `post` | READ WQE 构建及提交；高时排查 AICPU 指令、缓存访问和提交开销。 |
+| NPU `ready_wait` | Ready 查询提交和 CQ 收取的暴露时间，包含控制链路开销；需结合 CPU 数据，不能直接归因于 CPU memcpy。 |
+| NPU `cq_wait` | 已提交数据 READ 的 CQ 等待；CPU 供数快但这里高时，对照单/双 FE、Jetty 和在途窗口，继续检查数据路径。 |
+| CPU `prepare` / `dispatch_to_copy` / `join_wait` | 描述符准备、派发到开始拷贝、协调线程结束工作后等待 helper；用于排查线程启动、调度及负载不均。 |
+| CPU thread `source_copy_ns` | 已发布地址的遍历、预取、合并与 memcpy，不包含等待后续地址和 group 协调；高时对照源随机性、NUMA 和线程 CPU 时间。 |
+| CPU thread `address_wait_ns` / `address_waits` | 后续源地址尚未发布时的等待及次数；高说明 CPU 在等 AICPU 地址流水，需结合 NPU `request` / `publish`。 |
+| CPU thread `group_wait_ns` | pull-group 协调线程等待其他线程完成当前 group；只有 coordinator 记录，用于区分自身拷贝慢和等待 helper。 |
+| CPU thread `copy_ranges` / `memcpy_calls` | 非空拷贝范围数与实际 memcpy 调用数；结合 `bytes` 判断源地址是否碎片化、是否发生连续源合并。 |
+
+原 CPU thread `copy_ns` 是整个 `ProcessSource` 的墙钟耗时，包含地址等待、group 协调及
+其他推进开销。新增三项是其中互不嵌套的部分，同一线程内可以相加，但不一定覆盖整个
+`copy_ns`。它们也是墙钟时间，仍可能包含线程被调度出去的时间；`thread_cpu_ns`
+包含自旋工作，不能当作纯 memcpy 时间。
+
+CPU 请求汇总增加 `source_copy_max_ns`、`address_wait_max_ns`、`group_wait_max_ns`
+三个线程最大值和 `memcpy_calls`、`address_waits` 的线程总和。三个最大值可能来自不同
+线程，不能相加当作一次请求耗时。已有分析脚本会自动统计新增耗时字段，例如：
+
+```bash
+python tests/python/analyze_gather_cpu_profile.py cpu-gather-two-fe.log --sgl 6 \
+  --fields prepare copy join_wait source_copy_max address_wait_max group_wait_max \
+  -o reports/gather-two-fe/cpu-summary.csv
+```
+
+CPU 按 `(session, lane, sequence)` 查原始线程日志；NPU 先看 `kernel_breakdown.csv`
+的 `last_worker` 和 `worker_timeline.csv` 的起止偏移，再对照
+`BATCH_GET_PROFILE_WORKER`。该日志和 `profile.csv` 还按 worker 输出
+`ready_queries_mean`、`ready_no_advance_mean`（grouped 有效样本）、`read_wqes_mean`、
+`post_calls_mean` 和 `read_wrs_per_post`，可判断某 FE 的查询是否频繁但无新数据、提交是否碎片化。
+若同一 FE 对应的多个 worker 持续偏慢，优先做该 FE 的单路
+对照；若所有 worker 的 CPU `source_copy` 都高，则优先检查共享内存/NUMA 路径。
+这些现象用于缩小范围，不能单靠一项计时判定硬件故障。CPU 与 NPU 的时钟不共享，
+禁止直接相减两侧的绝对时间戳。
+
 完整 Tensor 接口、Graph、输出绑定和生命周期见 [实现与使用](cache_transport_execution_implementation.md)；
 更多压测参数见 [统一 Get 性能测试](batch_get_performance.md)。
